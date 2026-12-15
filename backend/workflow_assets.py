@@ -170,11 +170,24 @@ def builtin_templates():
     discussion["nodes"].insert(1, dict(id="discussion", module="discussion", agents=[], name="讨论方案"))
     discussion["edges"][0]["target"] = "discussion"
     discussion["edges"].append(dict(id="consensus", source="discussion", outcome="consensus", target="implement"))
+    quick = copy.deepcopy(discussion)
+    steps = {node["id"]: node for node in quick["nodes"]}
+    steps["discussion"]["task"] = "明确目标、范围和验收条件。只补充新证据或实质分歧，方向一致就确认。"
+    steps["implement"]["task"] = "按确定的方案和最新交接实现。返修时逐项复现、修复、回归并交接验证结果。"
+    steps["review"].update(module="quick_review", name="快速审查")
+    quick["nodes"].append(dict(
+        id="discussion_2", module="discussion", name="返工决策", agents=[], max_rounds=1,
+        outputs=["consensus", "round_limit"], pause_outputs=["round_limit"],
+        task="只处理审查提出的取舍。能决定就用 agree 交接选择、依据和验收条件。需要用户决定时用 refine 列明问题。"))
+    quick["edges"].extend([
+        dict(id="clarify", source="review", outcome="design_conflict", target="discussion_2"),
+        dict(id="decided", source="discussion_2", outcome="consensus", target="implement", loop=True)])
     return {key: dict(id=key, name=name, description=description, scope="global", project_id=None,
                       builtin=True, revision=1, graph=graph, created_at=None, updated_at=None)
             for key, name, description, graph in (
                 ("implement_review", "实现与审查", "指定执行和审查席位后开始实现，审查打回可修订。", base),
-                ("discussion_implement", "讨论、实现与审查", "达成共识后实现，审查打回时继续修订。", discussion))}
+                ("discussion_implement", "讨论、实现与审查", "达成共识后实现，审查打回时继续修订。", discussion),
+                ("quick_rework", "快速返修", "讨论后由主实现席位开发并自审。明确缺陷直接修，方案分歧只讨论一轮。", quick))}
 
 
 class WorkflowAssets:
@@ -261,7 +274,7 @@ class WorkflowAssets:
             for node in graph["nodes"]:
                 if node["id"] == "discussion":
                     node["agents"] = speakers
-                elif node["id"] == "implement":
+                elif node["id"] in ("implement", "discussion_2") or node.get("module") == "quick_review":
                     node["agents"] = [writer]
                 elif node["id"] == "review":
                     node.update(agents=[reviewer], exclude_previous_writer=reviewer != writer)

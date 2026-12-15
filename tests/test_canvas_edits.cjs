@@ -243,3 +243,12 @@ test('applying a template in the old chat cannot rename or replace a new draft',
   assert.equal(ui.requests[0].graph.name, 'B');
   assert.equal(ui.requests[0].graph.nodes[0].task, 'second');
 });
+
+test('quick review is available as a draggable built-in step', async t => {
+  const ui = editor(t, {
+    listWorkflowModules: async () => ({ modules: [{ id: 'quick_review', name: '快速审查', builtin: true, mode: 'review_panel' }] }),
+  });
+  await ui.select('A');
+  assert.ok(ui.root.innerHTML.includes('data-wf-drag-mod="quick_review"'));
+  assert.ok(ui.root.innerHTML.includes('data-wf-add-mod="quick_review"'));
+});

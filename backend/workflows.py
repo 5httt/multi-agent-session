@@ -46,6 +46,15 @@ MODULES = {
     "review": dict(name="再次审查", mode="review_panel", agents=[],
                    prompt="核对上游产物，列出具体问题，按本块出口条件选择通过、返工或其他去向。",
                    permissions=READ, outputs=["approved", "changes_requested"], exclude_previous_writer=False),
+    "quick_review": dict(
+        name="快速审查", mode="review_panel", agents=[], permissions=READ, exclude_previous_writer=False,
+        prompt="对照需求逐项验证交付结果。只报告新增问题、复验结论和证据。非阻塞建议列入遗留项。",
+        outputs=["approved", "changes_requested", "design_conflict"],
+        output_labels=dict(approved="通过", changes_requested="直接返修", design_conflict="方案分歧"),
+        output_conditions=dict(
+            approved="全部必需项已验收，说明完成依据、证据、遗留问题和未验证范围。",
+            changes_requested="有明确缺陷、漏做或缺少必要验证。交接复现条件、预期结果和回归要求。",
+            design_conflict="仅当需求本身冲突或必须先确定验收标准时，优先选此出口。交接待决定的问题与备选方案。")),
     "approval": dict(name="人工确认门", mode="human", agents=[], permissions=permissions.EMPTY,
                      prompt="", outputs=["approved", "rejected"]),
 }

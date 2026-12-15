@@ -3253,7 +3253,7 @@ function renderFloatingMenuHtml() {
     </div>`;
   }
   if (m.kind === 'spawn') {
-    const quickMods = ['implement', 'parallel_implement', 'review', 'discussion', 'approval']
+    const quickMods = ['implement', 'parallel_implement', 'review', 'quick_review', 'discussion', 'approval']
       .map((id) => wf.modulesById.get(id))
       .filter(Boolean);
     return `
@@ -3484,7 +3484,7 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
   const vp = graph.viewport || { x: 40, y: 40, zoom: 1 };
 
   // Categorize modules cleanly: common built-ins, scoped directory built-ins, user-saved steps
-  const commonBuiltinIds = ['implement', 'parallel_implement', 'discussion', 'review', 'approval'];
+  const commonBuiltinIds = ['implement', 'parallel_implement', 'discussion', 'review', 'quick_review', 'approval'];
   const scopedBuiltinIds = ['write_frontend', 'write_backend', 'write_fullstack'];
   const commonMods = commonBuiltinIds.map((id) => wf.modulesById.get(id)).filter(Boolean);
   const scopedMods = scopedBuiltinIds.map((id) => wf.modulesById.get(id)).filter(Boolean);

@@ -50,12 +50,66 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(nodes["discussion"]["agents"], ["gpt"])
         self.assertEqual(nodes["implement"]["agents"], ["gemini"])
         self.assertEqual(nodes["review"]["agents"], ["gpt"])
+        quick = apply(2, "quick_rework")
+        self.assertEqual(quick["discussion"]["agents"], ["gpt"])
+        for step in ("implement", "review", "discussion_2"):
+            self.assertEqual(quick[step]["agents"], ["gemini"])
         rid = self.service.workbench.group_chats(pid, dict(agent_ids=["gpt"]))["id"]
         base = "/api/chats/" + rid
         nodes = apply(0, "implement_review")
         self.assertEqual(nodes["review"]["agents"], ["gpt"])
         self.assertFalse(nodes["review"]["exclude_previous_writer"])
         self.assertEqual(self.call("GET", "/api/workflows/discussion_implement")["graph"], preset)
+
+    def run_quick_rework(self, *results):
+        self.api("PATCH", "/discussion", dict(order=["gemini", "gpt"], assignments={"backend": "gpt", "review": "gemini"}))
+        draft = self.api("POST", "/workflow/apply", dict(workflow_id="quick_rework", revision=0))
+        self.assertFalse(draft["unbound_nodes"])
+        script = iter(results)
+
+        def reply(actor, role, prompt, native, *args, **kwargs):
+            self.calls.append((actor, prompt))
+            return "核查记录\n[[WORKFLOW_RESULT " + json.dumps(next(script)) + "]]", native or actor
+
+        self.service.runner = reply
+        run = self.api("POST", "/workflow/runs", dict(request_id="run-quick", revision=draft["revision"]))
+        path = f'/workflow/runs/{run["id"]}'
+        self.wait(lambda _: self.api("GET", path)["status"] != "running")
+        return self.api("GET", path)
+
+    def test_quick_review_chooses_one_path_and_publishes_a_final_report(self):
+        agree = dict(outcome="agree", proposal_version=1)
+        done = dict(outcome="completed")
+        report = dict(reason="验收完成", evidence=["回归通过"], remaining=[], unverified=[])
+        run = self.run_quick_rework(agree, agree, done,
+            dict(outcome="changes_requested", handoff="修正空值处理"), done,
+            dict(outcome="design_conflict", handoff="两种协议不兼容"), agree, done,
+            dict(outcome="approved", completion=report))
+        self.assertEqual(run["status"], "completed", run["error"])
+        self.assertEqual([e["node_id"] for e in run["entries"]], [
+            "discussion", "implement", "review", "implement", "review", "discussion_2", "implement", "review"])
+        self.assertEqual([actor for actor, _ in self.calls], ["gemini"] + ["gpt"] * 8)
+        self.assertIn("修正空值处理", self.calls[4][1])
+        self.assertIn("两种协议不兼容", self.calls[6][1])
+        self.assertEqual(run["completion"]["reviews"], [dict(report, agent="gpt")])
+
+    def test_quick_review_cannot_finish_without_evidence(self):
+        agree = dict(outcome="agree", proposal_version=1)
+        invalid = dict(outcome="approved", completion=dict(reason="完成", evidence=[], remaining=[], unverified=[]))
+        run = self.run_quick_rework(agree, agree, dict(outcome="completed"), invalid, invalid)
+        self.assertEqual(run["status"], "waiting_human")
+        self.assertEqual(run["entries"][-1]["node_id"], "review")
+        self.assertIn("证据", run["error"])
+        self.assertFalse(run.get("completion"))
+
+    def test_quick_review_pauses_if_the_decision_needs_user_input(self):
+        agree = dict(outcome="agree", proposal_version=1)
+        run = self.run_quick_rework(agree, agree, dict(outcome="completed"), dict(outcome="design_conflict"),
+                                    dict(outcome="refine", proposal_version=1, proposal="需要确认兼容范围"))
+        self.assertEqual(run["status"], "waiting_human")
+        last = run["entries"][-1]
+        self.assertEqual((last["node_id"], last["outcome"], last["round_no"]), ("discussion_2", "round_limit", 1))
+        self.assertEqual(len(self.calls), 5)
 
     def test_workflow_crud_revision_and_builtin_protection(self):
         initial = self.call("GET", "/api/workflows")["workflows"]
