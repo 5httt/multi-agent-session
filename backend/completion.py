@@ -1,0 +1,103 @@
+"""Immutable, room-scoped delivery records. A workflow can finish more than once."""
+
+import hashlib
+import json
+import re
+
+from backend.workbench import ApiError
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS completion_reports(
+ id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+ room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+ entry_id INTEGER UNIQUE REFERENCES workflow_entries(id) ON DELETE CASCADE,
+ report TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS room_completions ON completion_reports(room_id,id);
+"""
+
+INSTRUCTION = (
+    "核对本次运行目标、用户补充、各阶段交接与实际结果，逐项说明完成依据，引用具体测试、产物或消息编号。"
+    "区分已验证范围、未验证事项和遗留问题，写明影响与下一步。必需目标未完成、验证失败或证据不足时选 changes_requested，"
+    "只在整体目标已满足时选 approved。通过时在同一个结果 JSON 中增加 completion 对象，"
+    '格式为 \"completion\":{\"reason\":\"逐项说明为何完成\",\"evidence\":[\"验证范围、方法及真实结果\"],'
+    '\"remaining\":[\"非阻塞遗留问题及影响\"],\"unverified\":[\"未验证事项及原因\"]}。'
+    "没有遗留或未验证事项用空数组，禁止编造证据。"
+)
+
+
+def workspace_digest(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def validate(detail):
+    def meaningful(value):
+        return isinstance(value, str) and bool(value.strip()) and value.strip() not in (
+            "逐项说明为何完成", "验证范围、方法及真实结果", "非阻塞遗留问题及影响", "未验证事项及原因")
+    if not isinstance(detail, dict) or not meaningful(detail.get("reason")):
+        raise ValueError("终审通过须提交完成说明 completion，写明完成依据")
+    for key in ("evidence", "remaining", "unverified"):
+        items = detail.get(key)
+        if not isinstance(items, list) or (key == "evidence" and not items) or not all(map(meaningful, items)):
+            raise ValueError("完成说明 completion." + key + " 需为逐项说明的文本数组，证据不能为空")
+    return {k: detail[k] for k in ("reason", "evidence", "remaining", "unverified")}
+
+
+def publish(db, rid, title, *, reviews, summary, pending, basis, entry_id=None, **details):
+    from backend.framework import tagged
+    attention = len(pending) + sum(len(r["remaining"]) + len(r["unverified"]) for r in reviews)
+    text = title + (" · 有待关注事项" if attention else "")
+    seq = tagged(db, rid, "system", "system", text, event_type="workflow_completed")
+    report = dict(id=seq, title=text, basis=basis, reviews=reviews, pending=pending, summary=summary,
+                  entry_id=entry_id, **details)
+    db.execute("INSERT INTO completion_reports(id,room_id,entry_id,report) VALUES(?,?,?,?)",
+               (seq, rid, entry_id, json.dumps(report, ensure_ascii=False)))
+
+
+def workflow(db, flow, snap, eid):
+    from backend.deliveries import workflow_pending
+    entry = db.execute("SELECT * FROM workflow_entries WHERE id=?", (eid,)).fetchone()
+    reviews, summary, basis = [], "", "execution"
+    if entry:
+        node = snap["nodes"][entry["node_id"]]
+        votes = json.loads(entry["votes"])
+        manual = entry["route_actor"] == "user"
+        if node["mode"] == "review_panel" and not manual:
+            reviews = [dict(agent=v["agent"], **validate(v["completion"])) for v in votes
+                       if v.get("outcome") == entry["outcome"] and v.get("edge_id", entry["edge_id"]) == entry["edge_id"]
+                       and "completion" in v]
+        if reviews and len(reviews) == len(json.loads(entry["members"])):
+            basis = "panel"
+            summary = "；".join("@" + r["agent"] + " " + r["reason"] for r in reviews)
+        else:
+            basis = "manual" if manual or node["mode"] == "human" or not votes or node["mode"] == "review_panel" else "execution"
+            summary = (entry["route_reason"] if manual else "") or re.sub(
+                r"(?m)^\[\[WORKFLOW_RESULT .*\]\]\s*$", "", entry["result"] or "").strip()
+    publish(db, flow["room_id"], f"工作流 #{flow['workflow_id']} 已完成", basis=basis, entry_id=eid,
+            workflow_id=flow["workflow_id"], run_id=flow["id"], reviews=reviews, summary=summary,
+            goal=snap["input"], pending=workflow_pending(db, flow["id"]))
+
+
+def classic(db, room, pending):
+    rows = db.execute(
+        "SELECT e.actor,e.text,e.id,r.role FROM events e JOIN runs r ON e.run_id=r.id WHERE e.room_id=? "
+        "AND e.visibility='public' AND e.kind='message' AND e.id>? AND r.workflow_entry_id IS NULL "
+        "AND r.role IN ('review','single','frontend','backend','worktree') "
+        "AND e.id>coalesce((SELECT max(id) FROM completion_reports WHERE room_id=?),0) ORDER BY e.id",
+        (room["id"], room["contract_id"] or 0, room["id"])).fetchall()
+    summary = "\n\n".join(f"@{r['actor']} · #{r['id']}\n{r['text']}" for r in rows
+                            if r["role"] == "review" or r == rows[-1])
+    publish(db, room["id"], "基础流程已完成", basis="classic", reviews=[], summary=summary, pending=pending)
+
+
+def get(db, rid, event_id):
+    row = db.execute("SELECT report FROM completion_reports WHERE room_id=? AND id=?", (rid, event_id)).fetchone()
+    if not row:
+        raise ApiError(404, "未找到本群完成报告")
+    return json.loads(row[0])
+
+
+def history(db, rid):
+    return [dict(r) for r in db.execute(
+        "SELECT c.id,e.text AS title,e.created_at FROM completion_reports c JOIN events e ON e.id=c.id "
+        "WHERE c.room_id=? ORDER BY c.id DESC", (rid,))]

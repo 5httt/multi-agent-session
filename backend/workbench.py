@@ -1,0 +1,1290 @@
+"""Projects own working directories. Existing rooms are their public group chats."""
+
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import Future
+from contextlib import contextmanager
+from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit
+
+from backend.agents import antigravity, drivers, runner_catalog
+from backend.projects import chat_index, project_sync
+from backend.projects.folder_picker import choose_directory
+
+ACTIVE_LOGINS = ("pending", "reauthorizing")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runner_connections(runner TEXT PRIMARY KEY, mode TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, mcp_servers TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS agents(
+ id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, runner TEXT NOT NULL, core INTEGER NOT NULL DEFAULT 0,
+ model TEXT, effort TEXT NOT NULL DEFAULT 'auto', role_prompt TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS project_members(
+ project_id TEXT REFERENCES projects(id), runner TEXT NOT NULL, overrides TEXT NOT NULL DEFAULT '{}',
+ status TEXT NOT NULL DEFAULT 'pending', detail TEXT, trust TEXT, PRIMARY KEY(project_id,runner));
+CREATE TABLE IF NOT EXISTS chat_settings(
+ room_id TEXT REFERENCES rooms(id), runner TEXT NOT NULL, overrides TEXT NOT NULL,
+ PRIMARY KEY(room_id,runner));
+CREATE TABLE IF NOT EXISTS new_chat_default(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+"""
+
+PORTABLE_SEAT_OPTIONS = {"model", "effort", "temperature", "top_p", "max_tokens",
+                         "thinking_budget", "timeout_sec", "stream", "ask_user", "account_id", "provider_id"}
+
+
+class ApiError(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def fields(data, allowed):
+    unexpected = data.keys() - set(allowed)
+    if unexpected:
+        raise ApiError(400, "未知字段：" + "、".join(sorted(unexpected)))
+
+
+def label(value, kind):
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,80}", value)
+        or not value.strip()
+    ):
+        raise ApiError(400, f"{kind}需要 1 至 80 字的名称")
+    return value.strip()
+
+
+def project_name(value):
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]{1,60}', value)
+        or value.rstrip(" .") != value
+        or (
+            os.path.isreserved(value)
+            if hasattr(os.path, "isreserved")
+            else PureWindowsPath(value).is_reserved()
+        )
+    ):
+        raise ApiError(400, "项目名必须是有效的单个目录名（最多 60 字）。")
+    return value
+
+
+def absolute_folder(value):
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ApiError(400, "需要文件夹的绝对路径")
+    try:
+        return resolved_folder(value)
+    except OSError as exc:
+        raise ApiError(400, "无法解析文件夹路径") from exc
+
+
+def resolved_folder(value):
+    path = Path(value).resolve()
+    if os.name == "nt" and str(path).startswith("\\\\?\\"):
+        tail = str(path)[4:]
+        if tail.upper().startswith("UNC\\"):
+            return Path("\\\\" + tail[4:])
+        if PureWindowsPath(tail).drive.endswith(":"):
+            return Path(tail)
+    return path
+
+
+def same_folder(work, stored):
+    if work == Path(stored):
+        return True
+    try:
+        return work.samefile(stored)
+    except OSError:
+        return False
+
+
+def browse_folders(data):
+    fields(data, ("path",))
+    folder = absolute_folder(data["path"]) if "path" in data else Path.home()
+    try:
+        with os.scandir(folder) as entries:
+            folders = sorted((e.name for e in entries if e.is_dir()), key=str.casefold)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise ApiError(404, "文件夹不存在") from exc
+    except OSError as exc:
+        raise ApiError(403, "无法读取这个文件夹") from exc
+    return dict(path=str(folder), parent=str(folder.parent), folders=folders,
+                roots=os.listdrives() if os.name == "nt" else ["/"], separator=os.sep)
+
+
+def insert_project(db, pid, name, path, servers):
+    db.execute(
+        "INSERT INTO projects(id,name,path,mcp_servers) VALUES(?,?,?,?)",
+        (pid, name, str(path), json.dumps(servers)),
+    )
+    db.executemany(
+        "INSERT INTO project_members(project_id,runner) VALUES(?,?)",
+        [(pid, a) for a in chat_index.ACTORS],
+    )
+
+
+def migrate(db, root):
+    db.executemany(
+        "INSERT OR IGNORE INTO agents(id,name,runner,core) VALUES(?,?,?,1)",
+        [(a, a.upper() if a == "gpt" else a.capitalize(), a) for a in chat_index.ACTORS],
+    )
+    for r in db.execute("SELECT * FROM rooms WHERE project_id IS NULL").fetchall():
+        pid = uuid.uuid4().hex
+        work = root / "workspaces" / r["id"] / (r["project_dir"] or "")
+        insert_project(db, pid, r["project_dir"] or r["title"], work, {})
+        db.execute("UPDATE rooms SET project_id=? WHERE id=?", (pid, r["id"]))
+
+
+class Workbench:
+    def __init__(self, service):
+        self.service = service
+        self.db = service.db
+        self.creating = threading.Lock()
+        self.folder_dialog = threading.Lock()
+        self.login_locks = {actor: threading.RLock() for actor in chat_index.ACTORS}
+        self.login_attempts = {}
+        self.gemini_check = None
+        self.gemini_account_stamp = None
+        saved = self.db.execute("SELECT mode FROM runner_connections WHERE runner='gemini'").fetchone()
+        self.gemini_mode = saved[0] if saved else "gemini_cli"
+        self.switching_gemini = False
+        self.catalog = dict(runner_catalog.discover(self.gemini_mode == "account"))
+        self._include_saved_claude_aliases(self.catalog["claude"]["models"])
+        self.quota_checked = time.monotonic() if self.gemini_mode == "account" else 0
+
+    def default_account_id(self, runner):
+        if runner == "gemini":
+            return "google-quota" if self.gemini_mode == "account" else "gemini-cli"
+        return runner
+
+    def pick_folder(self, data):
+        fields(data, ("purpose", "path"))
+        purpose = data.get("purpose", "project")
+        hint = data.get("path", "")
+        titles = {"project":"选择项目文件夹", "parent":"选择新项目的父文件夹", "library":"选择资料库根文件夹",
+                  "skill":"选择要导入的 Skill 文件夹"}
+        if not isinstance(purpose, str) or purpose not in titles or not isinstance(hint, str):
+            raise ApiError(400, "purpose 需为 project、parent、library 或 skill，path 需为路径字符串")
+        initial = Path(hint)
+        if not initial.is_absolute() or not initial.is_dir():
+            initial = Path.home()
+        if not self.folder_dialog.acquire(blocking=False):
+            raise ApiError(409, "文件夹选择窗口已打开，请先完成当前选择。")
+        try:
+            chosen = choose_directory(titles[purpose], initial)
+            return {"path": str(absolute_folder(chosen)) if chosen else None}
+        except (OSError, ValueError) as exc:
+            raise ApiError(503, "无法打开系统文件夹选择框，可直接输入绝对路径。") from exc
+        finally:
+            self.folder_dialog.release()
+
+    def _include_saved_claude_aliases(self, models):
+        # Claude can list just the 1M context option until its saved short alias is selected.
+        missing = {m.removesuffix("[1m]") for m in models if m.endswith("[1m]")} - models.keys()
+        if not missing:
+            return
+        with self.service.condition:
+            saved = {row[0] for row in self.db.execute(
+                "SELECT model FROM agents WHERE runner='claude' UNION "
+                "SELECT json_extract(overrides,'$.model') FROM project_members WHERE runner='claude' UNION "
+                "SELECT json_extract(overrides,'$.model') FROM chat_settings WHERE runner='claude'")}
+        for alias in sorted(saved & missing):
+            _, verified = runner_catalog.scan_models("claude", selected=alias)
+            if alias in verified:
+                models[alias] = verified[alias]
+
+    def _set_runner(self, actor, info):
+        old = self.catalog[actor]
+        changed = any(old.get(k) != info.get(k) for k in ("model_source", "models", "default_model"))
+        self.catalog[actor] = dict(info, model_revision=old.get("model_revision", 0) + int(changed))
+
+    def _project(self, pid):
+        if not isinstance(pid, str):
+            raise ApiError(400, "project_id 需要项目 ID")
+        row = self.db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        if not row:
+            raise ApiError(404, "项目不存在")
+        if row["library_deleting"]:
+            raise ApiError(409, "项目正在清理，请从侧栏继续删除")
+        return row
+
+    def _agent(self, aid):
+        if not isinstance(aid, str):
+            raise ApiError(400, "agent_id 需要成员 ID")
+        row = self.db.execute("SELECT * FROM agents WHERE id=?", (aid,)).fetchone()
+        if not row:
+            raise ApiError(404, "成员配置不存在")
+        return row
+
+    def project(self, pid):
+        with self.service.condition:
+            project = dict(self._project(pid))
+            del project["writer_chat"]
+            project["mcp_servers"] = json.loads(project["mcp_servers"])
+            try:
+                instructions_file = project_sync.local_file(Path(project["path"]), "AGENTS.md")
+                project["instructions"] = (
+                    instructions_file.read_text("utf-8-sig")
+                    if instructions_file.is_file()
+                    else ""
+                )
+            except (OSError, ValueError):
+                project["instructions"] = ""
+            project["members"] = []
+            for member in self.db.execute(
+                "SELECT * FROM project_members WHERE project_id=? ORDER BY runner", (pid,)
+            ):
+                runner = member["runner"]
+                info = self.catalog[runner]
+                status, detail, trust = self.project_readiness(member)
+                project["members"].append(
+                    dict(
+                        runner=runner,
+                        status=status,
+                        detail=detail,
+                        trust=trust,
+                        version=info["version"],
+                        login=info["login"],
+                        path=info["path"],
+                        native_project_id=member["native_project_id"],
+                        native_project_error=member["native_project_error"],
+                        settings=self.settings(pid, runner),
+                        overrides=self._canonical(runner, json.loads(member["overrides"])),
+                    )
+                )
+            return project
+
+    def project_readiness(self, member):
+        runner = member["runner"]
+        account_mode = runner == "gemini" and self.gemini_mode == "account"
+        trust = None if account_mode else member["trust"]
+        status, detail = member["status"], member["detail"]
+        if member["prepared"]:
+            status, detail = project_sync.readiness(self.catalog[runner], trust)
+            access = self._login_fields(runner)
+            if access["cli_status"] == "blocked":
+                status, detail = "blocked", access["cli_detail"]
+            if account_mode and member["native_project_error"]:
+                status, detail = "failed", member["native_project_error"]
+        return status, detail, trust
+
+    def chat_native_issues(self, room):
+        project_members = {row["runner"]: row for row in self.db.execute(
+            "SELECT * FROM project_members WHERE project_id=?", (room["project_id"],)
+        )}
+        issues = {}
+        for member in self.db.execute("SELECT * FROM chat_participants WHERE room_id=? AND removed=0", (room["id"],)):
+            try:
+                _, src = self.service.framework.effective(self.db, room, member, {})
+            except (ApiError, OSError, ValueError):
+                continue  # An invalid model or source is reported by dispatch, not as a login failure.
+            runner = src["runner"]
+            local = src.get("local_catalog", {})
+            if (src["kind"] in ("acp", "custom_cli") and src.get("adapter") != "pi"
+                    and (local.get("dispatch_status") or local.get("login_status")) == "needs_login"):
+                aid = src["agent_id"]
+                if aid not in self.service.framework.sources.local_logins:
+                    issues[member["id"]] = dict(runner=runner, agent_id=aid, client_name=self._agent(aid)["name"],
+                                                status="needs_login", detail="客户端要求登录")
+                continue
+            if src["kind"] not in ("cli", "local_profile") or src.get("borrow_runner"):
+                continue
+            account = src.get("account", {})
+            account_id = None
+            if account and account["mode"] != "default":
+                if account["status"] == "logged_in":
+                    continue
+                account_id = account["id"]
+                status = account["status"]
+                detail = account["detail"] or f"请在 Agent 中心检查账号「{account['label']}」"
+            elif runner in project_members:
+                status, detail, _ = self.project_readiness(project_members[runner])
+            else:
+                continue
+            if status != "ready":
+                issues[member["id"]] = dict(runner=runner, account_id=account_id, status=status, detail=detail)
+        return issues
+
+    def _check_writers(self, pid, *, allow_busy=False):
+        busy = self.db.execute(
+            "SELECT 1 FROM runs JOIN rooms ON rooms.id=runs.room_id WHERE project_id=? "
+            "AND runs.role IN ('backend','review','frontend','single','worktree','direct_review') "
+            "AND (runs.exit_guard IS NOT NULL OR runs.status IN ('queued','running','stopping'))",
+            (pid,),
+        ).fetchone() is not None
+        if busy and not allow_busy:
+            raise ApiError(409, "项目正在开发或审查，请等本轮结束后再同步。")
+        return busy
+
+    def _sync(self, row, actors):
+        work = Path(row["path"])
+        for actor in actors:
+            previous = self.db.execute(
+                "SELECT applied_servers FROM project_members WHERE project_id=? AND runner=?",
+                (row["id"], actor),
+            ).fetchone()[0]
+            result = project_sync.sync_member(
+                work, actor, json.loads(row["mcp_servers"]), self.catalog[actor], json.loads(previous)
+            )
+            self.db.execute(
+                "UPDATE project_members SET status=?,detail=?,trust=?,prepared=?,applied_servers=? "
+                "WHERE project_id=? AND runner=?",
+                (*result, row["mcp_servers"] if result[3] else previous, row["id"], actor),
+            )
+        if row["git_pending"]:
+            try:
+                project_sync.initial_commit(work)
+            except ValueError as exc:
+                self.db.execute("UPDATE projects SET git_error=? WHERE id=?", (str(exc), row["id"]))
+            else:
+                self.db.execute(
+                    "UPDATE projects SET git_pending=0,git_error=NULL WHERE id=?", (row["id"],)
+                )
+
+    def edit_project(self, pid, data):
+        fields(data, ("name", "instructions", "mcp_servers"))
+        if "instructions" in data and (
+            not isinstance(data["instructions"], str) or len(data["instructions"]) > 32000
+        ):
+            raise ApiError(400, "instructions 需要 32000 字以内的文本")
+        with self.service.tx() as db:
+            project = self._project(pid)
+            name = project_name(data["name"]) if "name" in data else project["name"]
+            servers = (
+                json.dumps(project_sync.check_servers(data["mcp_servers"]))
+                if "mcp_servers" in data
+                else project["mcp_servers"]
+            )
+            if "instructions" in data or "mcp_servers" in data:
+                self._check_writers(pid)
+                work = Path(project["path"])
+                if not work.is_dir():
+                    raise ApiError(409, "项目工作目录缺失")
+                if "instructions" in data:
+                    project_sync.write_text(
+                        project_sync.local_file(work, "AGENTS.md"), data["instructions"]
+                    )
+                else:
+                    project_sync.shared_instructions(work, name, None)
+            db.execute("UPDATE projects SET name=?, mcp_servers=? WHERE id=?", (name, servers, pid))
+            if "instructions" in data or "mcp_servers" in data:
+                self._sync(self._project(pid), chat_index.ACTORS)
+            return self.project(pid)
+
+    def refresh_catalog(self, actor=None):
+        with self.service.condition:
+            before = self.catalog.copy()
+            mode = self.gemini_mode
+        if actor:
+            update = {actor: antigravity.inspect() if actor == "gemini" and mode == "account" else runner_catalog.inspect_runner(actor)}
+        else:
+            update = runner_catalog.discover(mode == "account")
+        if "claude" in update:
+            self._include_saved_claude_aliases(update["claude"]["models"])
+        with self.service.condition:
+            for runner, info in update.items():
+                if runner == "gemini" and mode != self.gemini_mode:
+                    continue
+                # A sign-in can finish while version and model discovery is still running.
+                current = self.catalog[runner]
+                if current is not before[runner]:
+                    if current["login"] != info["login"] or current.get("model_revision", 0) != before[runner].get("model_revision", 0):
+                        continue
+                    info = {**info, **{k: current[k] for k in ("login", "installed", "cli_status", "cli_detail") if k in current}}
+                elif current["login"] not in runner_catalog.READY_LOGINS and info["login"] in runner_catalog.READY_LOGINS:
+                    if self.login_attempts.get(runner) not in ACTIVE_LOGINS:
+                        self.login_attempts.pop(runner, None)
+                self._set_runner(runner, info)
+
+    def native_project_id(self, pid):
+        return self.db.execute(
+            "SELECT native_project_id FROM project_members WHERE project_id=? AND runner='gemini'", (pid,)
+        ).fetchone()[0]
+
+    def _uses_quota_project(self, pid):
+        if self.gemini_mode == "account":
+            return self.catalog["gemini"]["installed"]
+        members = self.db.execute(
+            "SELECT m.* FROM chat_participants m JOIN rooms r ON r.id=m.room_id JOIN agents a ON a.id=m.agent_id "
+            "WHERE r.project_id=? AND r.library_deleting=0 AND a.runner='gemini' AND m.removed=0", (pid,)
+        )
+        for member in members:
+            room = self.service.find(self.db, member["room_id"])
+            try:
+                _, source = self.service.framework.effective(self.db, room, member, {})
+            except (ApiError, ValueError, OSError):
+                continue  # An unavailable seat reports its own error on dispatch.
+            if source["connection"] == "account":
+                return True
+        return False
+
+    def sync(self, pid, data, *, activate=False):
+        fields(data, ("runner",))
+        actor = data.get("runner")
+        if actor is not None and actor not in chat_index.ACTORS:
+            raise ApiError(400, "未知运行器")
+        with self.service.condition:
+            work = Path(self._project(pid)["path"])
+            if self._check_writers(pid, allow_busy=activate):
+                return self.project(pid)
+        if not work.is_dir():
+            raise ApiError(409, "项目工作目录缺失")
+        if not activate:
+            self.refresh_catalog(actor)
+        with self.service.condition:
+            quota = actor in (None, "gemini") and self._uses_quota_project(pid)
+            preferred = self.native_project_id(pid) if quota else None
+        native_error = None
+        native_id = None
+        if quota:
+            try:
+                existed = antigravity._project_for_folder(work, preferred)
+                native_id = antigravity.ensure_project(work, preferred)
+            except (OSError, ValueError) as exc:
+                native_error = str(exc)
+        with self.service.tx():
+            row = self._project(pid)
+            if self._check_writers(pid, allow_busy=activate):
+                return self.project(pid)
+            if not work.is_dir():
+                raise ApiError(409, "项目工作目录缺失")
+            project_sync.shared_instructions(work, row["name"], None)
+            self._sync(row, (actor,) if actor else chat_index.ACTORS)
+            if quota:
+                if native_id and not existed:
+                    self.db.execute("UPDATE projects SET agy_owned=? WHERE id=?", (native_id, pid))
+                if native_id:
+                    from backend.agents.native_history import client_home
+                    self.service.library.track_project(self.db, pid, "antigravity", client_home("antigravity").resolve())
+                self.db.execute(
+                    "UPDATE project_members SET native_project_id=coalesce(?,native_project_id),native_project_error=? "
+                    "WHERE project_id=? AND runner='gemini'", (native_id, native_error, pid)
+                )
+            return self.project(pid)
+
+    def create_project(self, data, *, legacy=False, open_existing=False):
+        fields(data, ("name", "path", "instructions", "mcp_servers") if open_existing else
+               ("name", "path", "parent_path", "instructions", "git_url", "mcp_servers"))
+        pid, rid = uuid.uuid4().hex, uuid.uuid4().hex
+        directory = absolute_folder(data["path"]) if "path" in data else None
+        parent = absolute_folder(data["parent_path"]) if "parent_path" in data else None
+        if parent and (directory or not parent.is_dir()):
+            raise ApiError(400, "请选择已存在的父文件夹，path 和 parent_path 只能传一个")
+        if open_existing and (not directory or not directory.is_dir()):
+            raise ApiError(404, "请选择已存在的项目文件夹")
+        name = project_name(data["name"]) if data.get("name") is not None else (
+            directory.name if open_existing and directory.name else f"项目-{pid[:8]}"
+        )
+        instructions, url = data.get("instructions"), data.get("git_url")
+        if instructions is not None and (not isinstance(instructions, str) or len(instructions) > 32000):
+            raise ApiError(400, "instructions 需要 32000 字以内的文本")
+        if url is not None:
+            if not isinstance(url, str):
+                raise ApiError(400, "git_url 需要仓库地址")
+            address = urlsplit(url)
+            if not (Path(url).is_absolute() and Path(url).is_dir()) and not (
+                address.scheme in ("https", "ssh") and address.hostname and not address.password
+            ):
+                raise ApiError(400, "git_url 需要 HTTPS、SSH 地址或本机仓库绝对路径")
+        servers = project_sync.check_servers(data.get("mcp_servers", {}))
+        data_root = self.service.root
+        work = directory or (parent or data_root / "workspaces" / (rid if legacy else pid)) / name
+        if directory or parent:
+            home = Path.home().resolve()
+            config_dirs = (
+                runner_catalog.gemini_home(),
+                Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude"),
+                Path(os.environ.get("CODEX_HOME") or home / ".codex"),
+            )
+            if (
+                work in (Path(work.anchor), home, runner_catalog.gemini_home().resolve().parent)
+                or any(work.is_relative_to(d.resolve()) for d in config_dirs)
+            ):
+                raise ApiError(400, "请选择具体的项目文件夹，不能使用磁盘根目录、用户主目录或 CLI 全局配置目录。")
+            if data_root.is_relative_to(work) and work != data_root.parent:
+                raise ApiError(400, "所选目录覆盖了工作台服务数据，请选择具体的项目文件夹。")
+        with self.creating:
+            with self.service.condition:
+                existing = next(
+                    (p["id"] for p in self.db.execute("SELECT id,path FROM projects") if same_folder(work, p["path"])),
+                    None,
+                )
+            if (directory or parent) and work.is_relative_to(data_root):
+                if not (existing and work.is_relative_to(data_root / "workspaces")):
+                    raise ApiError(400, "该文件夹位于工作台服务数据目录中，请选择项目文件夹。")
+            if existing:
+                if open_existing:
+                    return dict(self.sync(existing, {}, activate=True), created=False)
+                raise ApiError(409, "此目录已经属于一个项目，可选择已有文件夹打开。")
+            if parent and (work.exists() or work.is_symlink()):
+                raise ApiError(409, "父文件夹下已有同名项目，请选择已有文件夹或更改名称。")
+            if work.exists() and not work.is_dir():
+                raise ApiError(400, "项目位置必须是目录")
+            fresh = not work.exists() or not any(work.iterdir())
+            if url and not fresh:
+                raise ApiError(409, "克隆目标需要一个空目录")
+            if not legacy:
+                self.refresh_catalog()
+            if not open_existing:
+                try:
+                    work.mkdir(exist_ok=parent is None, parents=True)
+                except FileExistsError as exc:
+                    raise ApiError(409, "目标文件夹已存在，请选择已有文件夹。") from exc
+            if url:
+                project_sync.git(work, "clone", "--", url, ".")
+            try:
+                project_sync.shared_instructions(work, name, instructions)
+            except (OSError, ValueError) as exc:
+                raise ApiError(409, f"{work} 的共享说明准备失败：{exc}") from exc
+            with self.service.tx() as db:
+                insert_project(db, pid, name, work, servers)
+                if fresh and not url:
+                    db.execute("UPDATE projects SET git_pending=1 WHERE id=?", (pid,))
+                if legacy:
+                    self._insert_chat(pid, rid, data.get("name") or "新题目", name)
+            # The index survives a failed setup so opening the same folder can retry it.
+            project = self.sync(pid, {}, activate=True)
+            project["native_project_error"] = self.service.library.register_codex(project)
+            if legacy:
+                return {"id": rid, "native_sync": self.service.library.sync(rid)}
+            return dict(project, created=True) if open_existing else project
+
+    def _insert_chat(self, pid, rid, title, legacy_dir=None, seats=None):
+        self.db.execute(
+            "INSERT INTO rooms(id,title,project_dir,project_id) VALUES(?,?,?,?)",
+            (rid, title, legacy_dir, pid),
+        )
+        self.db.execute("INSERT INTO workflow_sessions(room_id) VALUES(?)", (rid,))
+        if seats is None:
+            seats = [(a, a, a, a != "gpt") for a in chat_index.ACTORS]
+        chat_index.initial(self.db, rid, (seat[0] for seat in seats))
+        self.db.executemany(
+            "INSERT INTO chat_participants(room_id,id,agent_id,display_tag,in_discussion) VALUES(?,?,?,?,?)",
+            [(rid, *seat) for seat in seats],
+        )
+
+    def _selected_seats(self, ids):
+        if (not isinstance(ids, list) or not ids or not all(isinstance(a, str) for a in ids)
+                or len(set(ids)) != len(ids)):
+            raise ApiError(400, "请选择至少一个已注册 Agent，成员不能重复")
+        used = {"system", "user", *chat_index.ACTORS}
+        seats = []
+        for aid in ids:
+            agent = self._agent(aid)
+            tag = aid if aid in chat_index.ACTORS else agent["name"]
+            key = re.sub(r"[^\w.-]+", "-", tag.lower()).strip("-.")[:50] or "agent"
+            base, suffix = key, 1
+            while key in used and aid not in chat_index.ACTORS:
+                suffix += 1
+                key = f"{base}-{suffix}"
+            used.add(key)
+            seats.append((key, aid, tag, True))
+        return seats
+
+    def chat_defaults(self):
+        from backend.framework import DEFAULT, POLICY
+
+        row = self.db.execute("SELECT body FROM new_chat_default WHERE id=1").fetchone()
+        if row:
+            saved = json.loads(row[0])
+            participants = saved["participants"]
+
+            def missing(table, ids):
+                wanted = set(ids) - {None}
+                if not wanted:
+                    return []
+                return sorted(wanted.difference(r[0] for r in self.db.execute(f"SELECT id FROM {table}")))
+
+            return dict(saved, custom=True,
+                        missing_agent_ids=missing("agents", (p["agent_id"] for p in participants)),
+                        missing_account_ids=missing("auth_accounts", (p["overrides"].get("account_id") for p in participants)),
+                        missing_provider_ids=missing("providers", (p["overrides"].get("provider_id") for p in participants)))
+        order = ["gemini", "gpt"]
+        members = [dict(id=a, agent_id=a, display_tag=a, in_discussion=True, overrides={}, role_in_chat="") for a in order]
+        cfg = dict(DEFAULT, **POLICY, order=order, assignments=dict(synthesis="gemini", backend="gpt", review="gemini", frontend="gemini"))
+        return dict(participants=members, discussion=cfg, auto_dev=True, custom=False,
+                    missing_agent_ids=[], missing_account_ids=[], missing_provider_ids=[])
+
+    def save_chat_defaults(self, rid):
+        from backend.framework import config, seats
+
+        room = self.service.find(self.db, rid)
+        participants = []
+        for seat in seats(self.db, rid):
+            aid = seat["agent_id"]
+            options = {}
+            if aid in chat_index.ACTORS:
+                inherited = self.settings(room["project_id"], aid, rid)
+                aid = inherited["agent_id"]
+                options.update({k: inherited[k] for k in ("model", "effort") if inherited["sources"][k] != "agent"})
+            row = self.db.execute("SELECT overrides FROM agent_project_settings WHERE project_id=? AND agent_id=?",
+                                  (room["project_id"], aid)).fetchone()
+            if row:
+                options.update(json.loads(row[0]))
+            options.update(json.loads(seat["overrides"]))
+            participants.append(dict(id=seat["id"], agent_id=aid, display_tag=seat["display_tag"],
+                                     in_discussion=bool(seat["in_discussion"]), role_in_chat=seat["role_in_chat"],
+                                     overrides={k: v for k, v in options.items() if k in PORTABLE_SEAT_OPTIONS}))
+        cfg = config(room)
+        cfg.pop("skill_injections")
+        body = dict(participants=participants, discussion=cfg, auto_dev=bool(room["auto_dev"]))
+        self.db.execute("INSERT INTO new_chat_default(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                        (json.dumps(body),))
+
+    def group_chats(self, pid, data=None):
+        with self.service.condition if data is None else self.service.tx():
+            if data is None:
+                if not self.db.execute("SELECT 1 FROM projects WHERE id=?", (pid,)).fetchone():
+                    raise ApiError(404, "项目不存在")
+                rows = self.db.execute(
+                    "SELECT id,title,phase,folder_id,library_deleting FROM rooms WHERE project_id=? ORDER BY rowid", (pid,)
+                )
+                return {"chats": [dict(r) for r in rows], "folders": self.service.library.folders(pid)}
+            self._project(pid)
+            fields(data, ("title", "participants", "discussion", "agent_ids"))
+            title = label(data.get("title", "新题目"), "群聊")
+            rid = uuid.uuid4().hex
+            settings = data.get("discussion", {})
+            if not isinstance(settings, dict):
+                raise ApiError(400, "discussion 需要配置对象")
+            supplied = settings.get("assignments", {})
+            if not isinstance(supplied, dict):
+                raise ApiError(400, "分工需要对象")
+            seats = None
+            defaults = None
+            if "agent_ids" in data:
+                if "participants" in data:
+                    raise ApiError(400, "agent_ids 与 participants 只能使用一种")
+                seats = self._selected_seats(data["agent_ids"])
+                order = [s[0] for s in seats]
+                first = order[0]
+                backend = "gpt" if "gpt" in order else first
+                review = "claude" if "claude" in order else next((seat for seat in order if seat != backend), backend)
+                owners = dict(synthesis="gemini" if "gemini" in order else first, backend=backend,
+                              review=review, frontend=review)
+                settings = {"order": order, **settings, "assignments": {**owners, **supplied}}
+            elif "participants" not in data:
+                defaults = self.chat_defaults()
+                for key, kind in (("missing_agent_ids", "Agent"), ("missing_account_ids", "账号"), ("missing_provider_ids", "提供方")):
+                    if defaults[key]:
+                        raise ApiError(409, f"新群默认配置中的{kind}已删除：" + "、".join(defaults[key])
+                                       + "。请重新选择成员、恢复内置默认或从其他群保存默认配置。")
+                seats = [(p["id"], p["agent_id"], p["display_tag"], p["in_discussion"]) for p in defaults["participants"]]
+                cfg = defaults["discussion"]
+                settings = {**cfg, **settings, "assignments": {**cfg["assignments"], **supplied}}
+            self._insert_chat(pid, rid, title, seats=seats)
+            if defaults and defaults["custom"]:
+                self.db.execute("UPDATE rooms SET auto_dev=? WHERE id=?", (defaults["auto_dev"], rid))
+                self.db.executemany("UPDATE chat_participants SET overrides=?,role_in_chat=? WHERE room_id=? AND id=?",
+                                    [(json.dumps(p["overrides"]), p["role_in_chat"], rid, p["id"]) for p in defaults["participants"]])
+            if "participants" in data:
+                if not isinstance(data["participants"], list):
+                    raise ApiError(400, "participants 需要席位列表")
+                for m in data["participants"]:
+                    if not isinstance(m, dict):
+                        raise ApiError(400, "席位需要配置对象")
+                    existing = m.get("id") in chat_index.ACTORS
+                    self.service.framework.seat(
+                        self.db, self.service.find(self.db, rid), "PATCH" if existing else "POST", m.get("id"), m
+                    )
+            if settings or "discussion" in data:
+                self.service.framework.settings(self.db, self.service.find(self.db, rid), settings)
+        return {"id": rid, "project_id": pid, "title": title, "native_sync": self.service.library.sync(rid)}
+
+    def _canonical(self, runner, values):
+        values = dict(values)
+        model = values.get("model")
+        if runner not in self.catalog:
+            return values
+        if isinstance(model, str):
+            models = self.catalog[runner]["models"]
+            if runner == "gemini" and self.gemini_mode == "account":
+                base, level = antigravity.selection(model, values.get("effort", "auto"), models)
+                if base != model:
+                    values.update(model=base, effort=level)
+            elif runner == "gpt" and values.get("effort") == "max":
+                # Earlier releases displayed Codex xhigh as max when it was the highest tier.
+                if "xhigh" in models.get(model, {}) and "max" not in models[model]:
+                    values["effort"] = "xhigh"
+        return values
+
+    def settings(self, pid, runner, rid=None):
+        member = self.db.execute(
+            "SELECT overrides FROM project_members WHERE project_id=? AND runner=?", (pid, runner)
+        ).fetchone()
+        project = self._canonical(runner, json.loads(member[0]))
+        row = self.db.execute(
+            "SELECT overrides FROM chat_settings WHERE room_id=? AND runner=?", (rid, runner)
+        ).fetchone()
+        chat = self._canonical(runner, json.loads(row[0])) if row else {}
+        profile = self._canonical(runner, self._agent(chat.get("agent_id", project.get("agent_id", runner))))
+        result = {"agent_id": profile["id"], "role_prompt": profile["role_prompt"]}
+        result["sources"] = {}
+        for field in ("model", "effort"):
+            result[field] = chat.get(field, project.get(field, profile[field]))
+            result["sources"][field] = (
+                "chat" if field in chat else "project" if field in project else "agent"
+            )
+        return self._canonical(runner, result)
+
+    def validate_settings(self, runner, config):
+        model, effort = config["model"], config["effort"]
+        if model is not None and (not isinstance(model, str) or len(model) > 150
+                or not re.fullmatch(r"[\w][\w./:-]*(?:\[[\w.-]+\])?", model, re.ASCII)):
+            raise ApiError(400, "模型 ID 无效")
+        choices = self.catalog[runner]["models"].get(model, {})
+        if effort != "auto" and (not isinstance(effort, str) or effort not in choices):
+            raise ApiError(400, f"{model or 'CLI 默认模型'} 未声明支持此强度，请选择可用档位。")
+        return choices.get(effort)
+
+    def turn_settings(self, room, runner, binding):
+        project = self._project(room["project_id"])
+        member = self.db.execute(
+            "SELECT prepared,detail FROM project_members WHERE project_id=? AND runner=?",
+            (project["id"], runner),
+        ).fetchone()
+        if member["prepared"] == 0:
+            raise ApiError(409, "项目成员配置同步失败：" + member["detail"])
+        config = self.settings(project["id"], runner, room["id"])
+        seat = self.db.execute("SELECT * FROM chat_participants WHERE room_id=? AND id=? AND removed=0",
+                               (room["id"], runner)).fetchone()
+        if seat:
+            from backend.agents import native_modes
+            opts, src = self.service.framework.effective(self.db, room, seat, {})
+            cli = dict(src, runner=runner, connection="account" if binding["native_client"] == "antigravity" else "cli")
+            if permission := native_modes.effective(self.db, room, seat["id"], cli):
+                config["native_permissions"] = permission
+            config["ask_user"] = opts.get("ask_user", True)
+        config["mcp_servers"] = json.loads(project["mcp_servers"])
+        if binding["native_client"] == "antigravity":
+            config["connection_mode"] = "account"
+            config["native_project_id"] = self.native_project_id(project["id"])
+        if binding["native_client"] == "antigravity" or binding["legacy_dir"]:
+            instructions = project_sync.local_file(Path(project["path"]), "AGENTS.md")
+            if instructions.is_file():
+                config["role_prompt"] += "\n项目共享说明\n" + instructions.read_text("utf-8-sig")
+        return config
+
+    def prepare_turn_model(self, runner, config, cwd):
+        # Authorize first so even a login completed outside the workbench updates the catalog.
+        with self.service.condition:
+            selection = dict(model=config["model"], effort=config["effort"])
+            if config.get("connection_mode") == "account" and selection["model"] in (None, "auto"):
+                selection["model"] = self.catalog[runner].get("default_model")
+            selection = self._canonical(runner, selection)
+            if config.get("connection_mode") == "account" and selection["model"] not in self.catalog[runner]["models"]:
+                raise ApiError(409, "请在 Agent 中心重新扫描，并在本群聊选择 Antigravity 提供的模型。")
+            model = config["model"] = selection["model"]
+            effort = config["native_effort"] = self.validate_settings(runner, selection)
+            if runner == "gemini" and effort and config.get("connection_mode") != "account":
+                if not cwd.is_dir():
+                    raise ApiError(409, "Gemini 会话目录已不存在，请在本群聊选择新的成员绑定。")
+                project_sync.prepare(cwd, runner, {}, {model: {selection["effort"]: effort}}, {})
+
+    def validate_overrides(self, runner, pid=None):
+        projects = self.db.execute("SELECT project_id FROM project_members WHERE runner=?", (runner,))
+        for row in projects:
+            if pid and row[0] != pid:
+                continue
+            self.validate_settings(runner, self.settings(row[0], runner))
+            for chat in self.db.execute(
+                "SELECT id FROM rooms JOIN chat_settings ON room_id=id "
+                "WHERE project_id=? AND runner=?",
+                (row[0], runner),
+            ):
+                self.validate_settings(runner, self.settings(row[0], runner, chat[0]))
+
+    def member(self, kind, key, runner, patch=None):
+        if runner not in chat_index.ACTORS:
+            raise ApiError(404, "未知运行器")
+        with self.service.condition if patch is None else self.service.tx():
+            db = self.db
+            rid = key if kind == "chats" else None
+            pid = self.service.find(db, rid)["project_id"] if rid else self._project(key)["id"]
+            table, column = ("chat_settings", "room_id") if rid else ("project_members", "project_id")
+            row = db.execute(
+                f"SELECT overrides FROM {table} WHERE {column}=? AND runner=?", (key, runner)
+            ).fetchone()
+            overrides = self._canonical(runner, json.loads(row[0])) if row else {}
+            if patch is not None:
+                fields(patch, ("agent_id", "model", "effort"))
+                for field, value in patch.items():
+                    if value is None:
+                        overrides.pop(field, None)
+                    else:
+                        if field == "agent_id" and self._agent(value)["runner"] != runner:
+                            raise ApiError(400, "成员配置必须使用同一个运行器")
+                        overrides[field] = value
+                db.execute(
+                    f"INSERT INTO {table}({column},runner,overrides) VALUES(?,?,?) "
+                    f"ON CONFLICT({column},runner) DO UPDATE SET overrides=excluded.overrides",
+                    (key, runner, json.dumps(overrides)),
+                )
+                if not rid:
+                    self.validate_overrides(runner, pid)
+                if "agent_id" in patch:
+                    scope = "id" if rid else "project_id"
+                    db.execute(f"UPDATE rooms SET native_index_title=NULL WHERE {scope}=?", (key,))
+            resolved = self.settings(pid, runner, rid)
+            if patch is not None:
+                requested = patch.get("effort")
+                self.validate_settings(runner, dict(resolved, effort=requested) if requested not in (None, "auto") else resolved)
+            member = {"runner": runner, "overrides": overrides, "settings": resolved}
+            if rid:
+                if not db.execute("SELECT 1 FROM chat_participants WHERE room_id=? AND id=? AND removed=0",
+                                  (rid, runner)).fetchone():
+                    raise ApiError(404, "本群没有该席位")
+                active = db.execute(
+                    "SELECT * FROM chats WHERE room_id=? AND actor=? AND active=1", (rid, runner)
+                ).fetchone()
+                active = chat_index.binding(active, self.gemini_mode == "account") if active else None
+                last = db.execute(
+                    "SELECT status FROM runs WHERE room_id=? AND actor=? ORDER BY id DESC LIMIT 1",
+                    (rid, runner),
+                ).fetchone()
+                member.update(
+                    binding_id=active["id"] if active else None,
+                    native_session_id=active["native"] if active else None,
+                    native_client=active["native_client"] if active else None,
+                    status=last[0] if last and last[0] != "completed" else "idle",
+                )
+            return member
+
+    def save_agent(self, data, aid=None):
+        fields(
+            data,
+            (
+                ("name", "model", "effort", "role_prompt")
+                if aid
+                else ("name", "runner", "model", "effort", "role_prompt")
+            ),
+        )
+        with self.service.tx() as db:
+            if aid:
+                stored = self._agent(aid)
+                agent = self._canonical(stored["runner"], stored)
+            else:
+                agent = dict(
+                    id=uuid.uuid4().hex,
+                    core=0,
+                    name=None,
+                    runner=None,
+                    model=None,
+                    effort="auto",
+                    role_prompt="",
+                )
+            agent.update(data)
+            agent["name"] = label(agent["name"], "成员")
+            if agent["runner"] not in chat_index.ACTORS:
+                raise ApiError(400, "runner 需要 gemini、claude 或 gpt")
+            agent = self._canonical(agent["runner"], agent)
+            if not isinstance(agent["role_prompt"], str) or len(agent["role_prompt"]) > 16000:
+                raise ApiError(400, "全局角色卡需要 16000 字以内的文本")
+            requested = data.get("effort")
+            self.validate_settings(agent["runner"], dict(agent, effort=requested) if requested not in (None, "auto") else agent)
+            if db.execute(
+                "SELECT 1 FROM agents WHERE name=? AND id!=?", (agent["name"], agent["id"])
+            ).fetchone():
+                raise ApiError(409, "成员名称已存在")
+            db.execute(
+                "INSERT INTO agents(id,core,name,runner,model,effort,role_prompt) "
+                "VALUES(:id,:core,:name,:runner,:model,:effort,:role_prompt) ON CONFLICT(id) DO UPDATE SET "
+                "name=excluded.name,model=excluded.model,effort=excluded.effort,role_prompt=excluded.role_prompt",
+                agent,
+            )
+            self.validate_overrides(agent["runner"])
+            return agent
+
+    def agents(self):
+        with self.service.condition:
+            agents = []
+            for row in self.db.execute("SELECT * FROM agents ORDER BY rowid"):
+                agent = dict(self._canonical(row["runner"], row), source_config=json.loads(row["source_config"] or "{}"))
+                agent.update(self.service.framework.sources.identity(agent))
+                agents.append(agent)
+            return {
+                "agents": agents,
+                "runners": [
+                    {**{k: v for k, v in info.items() if k != "models"}, **self._login_fields(actor)}
+                    for actor, info in self.catalog.items()
+                ],
+            }
+
+    def _login_fields(self, actor):
+        attempt = self.login_attempts.get(actor)
+        access, detail = "unchecked", None
+        if actor == "gemini" and self.gemini_mode == "account":
+            access, detail = self.catalog[actor]["cli_status"], self.catalog[actor]["cli_detail"]
+        elif actor == "gemini" and self.gemini_check is not None:
+            access, detail = self.gemini_check.result() if self.gemini_check.done() else ("checking", None)
+        api_key_configured = False
+        if actor == "gemini" and self.catalog[actor]["login"] == "configured":
+            try:
+                api_key_configured = drivers.gemini_auth_method() == "gemini-api-key"
+            except (OSError, ValueError, AttributeError):
+                pass
+        pending = attempt in ACTIVE_LOGINS
+        client = "antigravity" if actor == "gemini" and self.gemini_mode == "account" else actor
+        return dict(client_id=client, client_name=runner_catalog.CLIENT_NAMES[client],
+                    login_account_id=self.default_account_id(actor),
+                    login_pending=pending, reauth_pending=attempt == "reauthorizing",
+                    login_error=None if pending else attempt, cli_status=access, cli_detail=detail,
+                    api_key_configured=api_key_configured,
+                    model_revision=self.catalog[actor].get("model_revision", 0),
+                    **({"connection_mode": self.gemini_mode} if actor == "gemini" else {}))
+
+    def _check_gemini(self, *, refresh=False):
+        # Call under the service condition. Callers waiting on the same probe share its result.
+        if self.gemini_check is None or (refresh and self.gemini_check.done()):
+            future = self.gemini_check = Future()
+
+            def probe():
+                try:
+                    future.set_result(runner_catalog.gemini_access())
+                except Exception:
+                    future.set_result(("unknown", "暂未确认 Code Assist 可用性，可重新检查。"))
+            threading.Thread(target=probe, daemon=True).start()
+        return self.gemini_check
+
+    def _login_catalog(self, actor, status, *, refresh):
+        if status not in runner_catalog.READY_LOGINS:
+            return {"models": {}, "default_model": None}
+        if not refresh and self.catalog[actor]["login"] == status:
+            return {}
+        if actor == "gemini" and self.gemini_mode == "account":
+            models, default = antigravity.model_catalog()
+            return {"models": models, "default_model": default}
+        source, models = runner_catalog.scan_models(actor)
+        if actor == "claude":
+            self._include_saved_claude_aliases(models)
+        return {"models": models, "model_source": source}
+
+    def _record_login(self, actor, status, catalog):
+        self._set_runner(actor, dict(self.catalog[actor], login=status, installed=status != "missing", **catalog))
+        if actor == "gemini" and self.gemini_mode != "account":
+            stamp = runner_catalog.gemini_account_stamp() if status == "logged_in" else None
+            if status != "logged_in" or stamp != self.gemini_account_stamp:
+                self.gemini_check = None
+            self.gemini_account_stamp = stamp
+
+    def _login_status(self, actor, refresh=False):
+        if actor != "gemini" or self.gemini_mode != "account":
+            status = runner_catalog.login_status(actor)
+            if actor == "gemini" and self.gemini_mode == "api_key" and status != "missing":
+                try:
+                    return "configured" if status == "configured" and drivers.gemini_auth_method() == "gemini-api-key" else "needs_login"
+                except (OSError, ValueError, AttributeError):
+                    return "unknown"
+            return status
+        ttl = 2 if self.login_attempts.get(actor) in ACTIVE_LOGINS else 30
+        if not refresh and time.monotonic() - self.quota_checked < ttl:
+            return self.catalog[actor]["login"]
+        status, access, detail = antigravity.quota()
+        with self.service.condition:
+            self.catalog[actor] = dict(self.catalog[actor], cli_status=access, cli_detail=detail)
+            self.quota_checked = time.monotonic()
+        return status
+
+    def _finish_login(self, actor, was_ready):
+        error = None
+        try:
+            if actor == "gemini" and self.gemini_mode == "account":
+                runner_catalog.run_login(actor, account=True)
+            else:
+                runner_catalog.run_login(actor)
+        except Exception as exc:
+            error = runner_catalog.login_failure(exc)
+        with self.login_locks[actor]:
+            status = self._login_status(actor, refresh=True)
+            catalog = self._login_catalog(actor, status, refresh=was_ready and not error)
+            with self.service.condition:
+                self._record_login(actor, status, catalog)
+                if status in runner_catalog.READY_LOGINS:
+                    self.login_attempts[actor] = error + "原账号仍可用。" if error and was_ready else None
+                    if actor == "gemini" and self.gemini_mode != "account" and status == "logged_in":
+                        self._check_gemini()
+                else:
+                    self.login_attempts[actor] = error or "登录流程已结束，尚未检测到认证，请重新登录。"
+
+    def login(self, actor, *, start=False, check_cli=False, account_id=None):
+        with self.login_locks[actor]:
+            if account_id is not None and account_id != self.default_account_id(actor):
+                return None
+            with self.service.condition:
+                previous = self.catalog[actor]["login"]
+            status = self._login_status(actor, refresh=check_cli)
+            catalog = self._login_catalog(actor, status, refresh=check_cli)
+            with self.service.condition:
+                installed = status != "missing"
+                self._record_login(actor, status, catalog)
+                if start and not installed:
+                    raise ApiError(409, "未安装此 CLI，请先安装后重新扫描。")
+                if start and actor == "gemini" and self.gemini_mode == "api_key":
+                    raise ApiError(409, "请在 Agent 中心配置 Gemini API Key。")
+                if start and self.login_attempts.get(actor) not in ACTIVE_LOGINS:
+                    was_ready = status in runner_catalog.READY_LOGINS
+                    self.login_attempts[actor] = "reauthorizing" if was_ready else "pending"
+                    if actor == "gemini":
+                        self.gemini_check = None
+                    threading.Thread(target=self._finish_login, args=(actor, was_ready),
+                                     daemon=True).start()
+                elif (previous != status and status in runner_catalog.READY_LOGINS
+                      and self.login_attempts.get(actor) not in ACTIVE_LOGINS):
+                    self.login_attempts.pop(actor, None)
+                if not start and actor == "gemini" and self.gemini_mode != "account" and status == "logged_in":
+                    self._check_gemini(refresh=check_cli)
+                return dict(runner=actor, login=status, installed=installed, **self._login_fields(actor))
+
+    def turn_login(self, actor):
+        info = self.login(actor)
+        if info["cli_status"] == "checking" and not info["reauth_pending"]:
+            with self.service.condition:
+                check = self.gemini_check
+            if check is not None:
+                check.result()
+            return self.login(actor)
+        return info
+
+    def gemini_can_resume(self):
+        info = self._login_fields("gemini")
+        login = self.catalog["gemini"]["login"]
+        return not info["reauth_pending"] and (login == "configured" or (login == "logged_in" and info["cli_status"] == "ready"))
+
+    @contextmanager
+    def _change_gemini(self):
+        with self.login_locks["gemini"]:
+            sources = self.service.framework.sources
+            with sources.login_lock:
+                if sources.logins.keys() & {"google-quota", "gemini-cli"}:
+                    raise ApiError(409, "Antigravity 或 Gemini CLI 正在登录，请完成授权后切换。")
+            with self.service.condition:
+                if self.login_attempts.get("gemini") in ACTIVE_LOGINS:
+                    raise ApiError(409, "请先结束正在进行的 Gemini 授权。")
+                if self.db.execute("SELECT 1 FROM runs WHERE actor='gemini' AND status IN ('queued','running','stopping') LIMIT 1").fetchone():
+                    raise ApiError(409, "Gemini 正在执行，请等本轮结束后切换。")
+                self.switching_gemini = True
+            try:
+                yield
+            finally:
+                with self.service.condition:
+                    self.switching_gemini = False
+                    self.service.condition.notify_all()
+
+    def _save_connection(self, mode, info):
+        with self.service.tx() as db:
+            db.execute("INSERT OR REPLACE INTO runner_connections(runner,mode) VALUES('gemini',?)", (mode,))
+            if (self.gemini_mode == "account") != (mode == "account"):
+                old = self.service.framework.sources.one("auth_accounts", self.default_account_id("gemini"))
+                db.execute("UPDATE auth_accounts SET status=?,detail=?,models=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                           (old["status"], old["detail"], json.dumps(old["models"]), old["id"]))
+            if self.gemini_mode != mode:
+                self.db.execute("UPDATE rooms SET native_index_title=NULL")
+            self.gemini_mode = mode
+            self.service.framework.sources.ensure_account_agents()
+            self._set_runner("gemini", info)
+            self.gemini_check = None
+            self.quota_checked = time.monotonic()
+            self.login_attempts.pop("gemini", None)
+            return {**{k: v for k, v in info.items() if k != "models"}, **self._login_fields("gemini")}
+
+    def select_gemini(self, data):
+        if data.keys() != {"mode"} or data["mode"] not in ("account", "api_key", "gemini_cli"):
+            raise ApiError(400, "请选择 account、api_key 或 gemini_cli。")
+        mode = data["mode"]
+        with self._change_gemini():
+            info = antigravity.inspect() if mode == "account" else runner_catalog.inspect_runner("gemini")
+            if not info["installed"]:
+                raise ApiError(409, "请先安装 Google Antigravity CLI（agy）。" if mode == "account" else "请先安装 Gemini CLI。")
+            if mode == "api_key" and (info["login"] != "configured" or drivers.gemini_auth_method() != "gemini-api-key"):
+                raise ApiError(409, "尚未配置 Gemini API Key，请先验证并保存。")
+            return self._save_connection(mode, info)
+
+    def configure_gemini_key(self, data):
+        if data.keys() != {"api_key"}:
+            raise ApiError(400, "请仅提交 api_key 字段。")
+        with self._change_gemini():
+            try:
+                runner_catalog.configure_gemini_api_key(data.get("api_key"))
+            except RuntimeError as exc:
+                raise ApiError(502, str(exc)) from None
+            info = runner_catalog.inspect_runner("gemini")
+            return self._save_connection("api_key", dict(info, login="configured", installed=True))
+
+    def models(self, aid):
+        with self.service.condition:
+            info = self.catalog[self._agent(aid)["runner"]]
+            ready = info["login"] in runner_catalog.READY_LOGINS
+            return {
+                "source": info["model_source"],
+                "revision": info.get("model_revision", 0),
+                "status": ("ready" if info["models"] else "unavailable") if ready else "needs_login",
+                "manual_efforts": ["auto"],
+                "models": runner_catalog.model_options(info["models"]) if ready else [],
+            }
+
+    def sidebar(self):
+        """List all projects and chats without loading project files or resolving Agent settings."""
+        with self.service.condition:
+            projects = [dict(r) for r in self.db.execute(
+                "SELECT id,name,path,folder_id,library_deleting FROM projects ORDER BY rowid")]
+            folders = [dict(r) for r in self.db.execute(
+                "SELECT id,name,project_id FROM sidebar_folders ORDER BY name,id")]
+            approvals = set()
+            for seq in self.service.framework.native_approvals:
+                row = self.db.execute("SELECT room_id FROM events WHERE id=? AND visibility!='private'", (seq,)).fetchone()
+                if row:
+                    approvals.add(row[0])
+            chats = []
+            for row in self.db.execute("""
+                SELECT c.id,c.title,c.phase,c.project_id,c.folder_id,c.library_deleting,
+                  w.status AS workflow_status,
+                  (SELECT max(id) FROM completion_reports f WHERE f.room_id=c.id) AS completion_id,
+                  EXISTS(SELECT 1 FROM runs r WHERE r.room_id=c.id AND r.visibility!='private'
+                         AND r.status IN ('queued','running','stopping')) AS busy,
+                  EXISTS(SELECT 1 FROM runs r WHERE r.room_id=c.id AND r.visibility!='private'
+                         AND r.status='waiting_user') AS waiting
+                FROM rooms c LEFT JOIN workflow_runs w ON w.room_id=c.id
+                  AND w.status IN ('running','waiting_human','stopping') ORDER BY c.rowid
+            """):
+                chat = dict(row)
+                attention = {"awaiting_approval": "待拍板", "paused": "已暂停",
+                             "merge_conflict": "待合并", "ready": "待开发"}.get(row["phase"])
+                if row["workflow_status"] == "waiting_human":
+                    attention = "待处理"
+                if chat.pop("waiting"):
+                    attention = "待回答"
+                if row["id"] in approvals:
+                    attention = "待授权"
+                chat["attention"] = "待清理" if row["library_deleting"] else attention
+                chat["busy"] = bool(row["busy"] or row["workflow_status"] in ("running", "stopping"))
+                chats.append(chat)
+            return dict(projects=projects, folders=folders, chats=chats)
+
+    def route(self, method, path, data, *, after=None):
+        parts = path.strip("/").split("/")
+        if parts[:1] != ["api"]:
+            return None
+        managed = self.service.library.route(method, parts[1:], data)
+        if managed:
+            return managed
+        match method, parts[1:]:
+            case "GET", ["sidebar"]:
+                return 200, self.sidebar()
+            case ("GET" | "POST" | "DELETE"), ["chat-defaults"]:
+                with self.service.condition if method == "GET" else self.service.tx():
+                    if method == "POST":
+                        fields(data, ("chat_id",))
+                        if not isinstance(data.get("chat_id"), str):
+                            raise ApiError(400, "请选择要保存配置的群聊")
+                        self.save_chat_defaults(data["chat_id"])
+                    elif method == "DELETE":
+                        self.db.execute("DELETE FROM new_chat_default WHERE id=1")
+                    return 200, self.chat_defaults()
+            case "POST", ["project-folders"]:
+                return 200, browse_folders(data)
+            case "POST", ["project-folders", "pick"]:
+                return 200, self.pick_folder(data)
+            case "GET", ["projects"]:
+                with self.service.condition:
+                    return 200, {
+                        "projects": [
+                            dict(r) for r in self.db.execute("SELECT id,name,path,folder_id,library_deleting FROM projects ORDER BY rowid")
+                        ],
+                        "folders": self.service.library.folders(),
+                    }
+            case "POST", ["projects"]:
+                return 201, self.create_project(data)
+            case "POST", ["projects", "open"]:
+                project = self.create_project(data, open_existing=True)
+                return (201 if project["created"] else 200), project
+            case "POST", ["projects", pid, "activate"]:
+                fields(data, ())
+                return 200, self.sync(pid, {}, activate=True)
+            case "GET", ["projects", pid]:
+                return 200, self.project(pid)
+            case "PATCH", ["projects", pid]:
+                return 200, self.edit_project(pid, data)
+            case "POST", ["projects", pid, "sync"]:
+                return 200, self.sync(pid, data)
+            case ("GET" | "POST"), ["projects", pid, "chats"]:
+                return (201 if method == "POST" else 200), self.group_chats(
+                    pid, data if method == "POST" else None
+                )
+            case "GET", ["chats", rid]:
+                with self.service.condition:
+                    snap = self.service.snapshot(rid, after=after)
+                    for turn in snap["runs"]:
+                        turn["binding_id"] = turn.pop("chat_id")
+                        turn["chat_id"] = rid
+                    participants = self.service.framework.seat(
+                        self.db, self.service.find(self.db, rid), "GET", None, {}
+                    )["participants"]
+                    return 200, dict(
+                        chat=snap["room"],
+                        native_issues=self.chat_native_issues(snap["room"]) if not after and not any(
+                            e["kind"] not in ("delta", "reasoning_delta") for e in snap["events"]
+                        ) else {},
+                        members=[self.member("chats", rid, p["id"]) for p in participants
+                                 if p["id"] == p["agent_id"] and p["id"] in chat_index.ACTORS],
+                        participants=participants,
+                        proposals=self.service.framework.route("GET", f"/api/chats/{rid}/proposals", {})[1][
+                            "proposals"
+                        ],
+                        bindings=snap["chats"],
+                        events=snap["events"],
+                        runs=snap["runs"],
+                        attachment_deliveries=snap["attachment_deliveries"],
+                    )
+            case "POST", ["chats", rid, "messages"]:
+                return 200, self.service.post(
+                    rid, {"text": data.get("text"), "client_id": data.get("client_request_id")}
+                )
+            case ("GET" | "PATCH"), [("projects" | "chats") as kind, key, "members", runner]:
+                return 200, self.member(kind, key, runner, data if method == "PATCH" else None)
+            case "GET", ["agents"]:
+                return 200, self.agents()
+            case "POST", ["agents"]:
+                return 201, self.save_agent(data)
+            case "GET", ["agents", aid]:
+                with self.service.condition:
+                    agent = self.service.framework.sources.one("agents", aid)
+                    return 200, self._canonical(agent["runner"], agent)
+            case "POST", ["agents", "discover"]:
+                fields(data, ("project_id",))
+                with self.service.condition:
+                    work = (
+                        Path(self._project(data["project_id"])["path"]) if "project_id" in data else None
+                    )
+                self.refresh_catalog()
+                return 200, dict(self.agents(), candidates=runner_catalog.local_profiles(work))
+            case "PATCH", ["agents", aid]:
+                return 200, self.save_agent(data, aid)
+            case "GET", ["agents", aid, "models"]:
+                with self.service.condition:
+                    return 200, self.service.framework.sources.agent_catalog(aid)
+            case "POST", ["agents", "gemini", "api-key"]:
+                return 200, self.configure_gemini_key(data)
+            case "POST", ["agents", "gemini", "connection"]:
+                return 200, self.select_gemini(data)
+            case ("GET" | "POST"), ["agents", aid, "login"]:
+                fields(data, ("method_id",) if method == "POST" else ())
+                return 200, self.service.framework.sources.agent_login(aid, start=method == "POST", method_id=data.get("method_id"))
+            case "POST", ["agents", aid, "check"]:
+                fields(data, ())
+                return 200, self.service.framework.sources.agent_login(aid, check=True)
+            case "GET", ["runs", run_id] if run_id.isascii() and run_id.isdigit():
+                with self.service.condition:
+                    row = self.db.execute("SELECT * FROM node_runs WHERE id=?", (run_id,)).fetchone()
+                    if not row or row["visibility"] == "private":
+                        raise ApiError(404, "运行不存在")
+                    result = dict(row)
+                    for key in ("effective_params", "token_usage", "supplement_ids", "injected_skill_ids"):
+                        if result[key]:
+                            result[key] = json.loads(result[key])
+                    return 200, result
+        return None

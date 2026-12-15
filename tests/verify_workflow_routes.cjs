@@ -1,0 +1,133 @@
+// Run via verify_web.py with an isolated draft, simulated reviewer and real pointer events.
+const assert = require('node:assert/strict');
+
+module.exports = async function verifyWorkflowRoutes(page, cid, shot) {
+  const openCanvas = async () => {
+    await page.reload();
+    await page.waitForSelector('#sse-indicator.live', {state:'attached'});
+    await page.click('#tab-mode-workflow');
+    await page.waitForSelector('[data-wf-node="frontend"]');
+  };
+  // Hold at the selected destination so the single transition remains observable.
+  await page.evaluate(async id => {
+    const {api} = await import('/js/api.js');
+    const {revision} = await api.getWorkflowDraft(id);
+    await api.saveWorkflowDraft(id, {revision, graph: {
+      viewport:{x:10,y:14,zoom:0.8},
+      nodes:[
+        {id:'start',kind:'start',position:{x:35,y:98}},
+        {id:'review',module:'review',agents:['gemini'],task:'画布单线验收',position:{x:218,y:68}},
+        {id:'end',kind:'end',position:{x:575,y:98}},
+        {id:'backend',mode:'human',name:'后端修复',outputs:['completed'],position:{x:45,y:305}},
+        {id:'frontend',mode:'human',name:'前端修复',outputs:['completed'],position:{x:414,y:305}},
+      ],
+      edges:[
+        {id:'go',source:'start',target:'review',outcome:'next'},
+        {id:'ok',source:'review',target:'end',outcome:'approved'},
+        {id:'fix',source:'review',target:'backend',outcome:'changes_requested',condition:'后端需修改',loop:true},
+        {id:'back',source:'backend',target:'review',outcome:'completed'},
+        {id:'front',source:'frontend',target:'review',outcome:'completed'},
+      ],
+    }});
+  }, cid);
+  await openCanvas();
+  const closeInspector = async () => {
+    if (await page.isVisible('#wfi-close')) await page.click('#wfi-close');
+  };
+  const wire = async () => {
+    await closeInspector();
+    await page.hover('[data-wf-node="review"]');
+    await page.dragAndDrop('[data-wf-handle="review:bottom"]', '[data-wf-node="frontend"]');
+    await page.waitForSelector('[data-wf-pick-out="changes_requested"]');
+  };
+  await wire();
+  await shot('workflow-route-menu');
+  assert.ok(await page.isVisible('[data-wf-pick-new-branch]'), 'review must allow new branches while dragging');
+  await page.click('[data-wf-pick-new-branch]');
+  await page.fill('#wf-branch-name', '打回修改');
+  await page.click('#wf-branch-save');
+  await page.locator('#wf-branch-error').filter({hasText:'同名'}).waitFor();
+  await page.fill('#wf-branch-name', '布局返工');
+  await page.fill('#wf-branch-condition', '只有页面布局需要调整');
+  await page.click('#wf-branch-save');
+  const edges = page.locator('#wf-edges-layer [data-wf-edge]');
+  await edges.filter({hasText:'布局返工'}).waitFor();
+  assert.equal(await edges.count(), 6);
+
+  // A second reason may go to the same node. One reason may have two destinations.
+  await wire();
+  assert.ok(await page.locator('[data-wf-pick-out]').filter({hasText:'布局返工'}).isDisabled());
+  assert.match(await page.innerText('[data-wf-replace-edge="fix"]'), /后端修复/);
+  await page.click('[data-wf-pick-out="changes_requested"]');
+  await edges.nth(6).waitFor();
+  await closeInspector();
+  await page.click('#wf-edges-layer [data-wf-edge]:not([data-wf-edge="fix"]) .wf-edge-label:text("打回修改")');
+  await page.fill('#wfi-edge-condition', '前端请求参数需修改');
+  await page.locator('#wfi-edge-condition').blur();
+  await closeInspector();
+  await page.click('[data-wf-node="review"]');
+  assert.equal(await page.inputValue('#wfi-route-policy'), 'auto');
+  assert.match(await page.innerText('[data-wfi-route="fix"]'), /后端修复.*后端需修改/s);
+  await page.selectOption('#wfi-route-policy', 'manual');
+  const saved = page.waitForResponse(r => r.url().endsWith('/workflow') && r.request().method() === 'PUT');
+  await page.click('#wf-btn-save');
+  assert.ok((await saved).ok());
+  await openCanvas();
+  const {graph, validation} = await page.evaluate(async id => {
+    const {api} = await import('/js/api.js');
+    const {graph} = await api.getWorkflowDraft(id);
+    return {graph, validation:await api.validateWorkflow(id, {graph})};
+  }, cid);
+  const review = graph.nodes.find(node => node.id === 'review');
+  assert.equal(review.route_policy, 'manual');
+  const custom = review.outputs.find(id => review.output_labels[id] === '布局返工');
+  assert.ok(custom);
+  assert.equal(review.output_conditions[custom], '只有页面布局需要调整');
+  const routes = out => graph.edges.filter(edge => edge.source === 'review' && edge.outcome === out);
+  assert.deepEqual(routes('approved').map(e => e.target), ['end']);
+  const fixes = routes('changes_requested');
+  assert.deepEqual(fixes.map(e => [e.target,e.condition]), [['backend','后端需修改'],['frontend','前端请求参数需修改']]);
+  assert.deepEqual(routes(custom).map(e => e.target), ['frontend']);
+  assert.equal(await edges.count(), 7);
+  assert.equal(await edges.filter({hasText:'打回修改'}).count(), 2);
+  const curve = e => page.getAttribute('[data-wf-edge="' + e.id + '"] .wf-edge-path', 'd');
+  assert.notEqual(await curve(fixes[1]), await curve(routes(custom)[0]), 'parallel returns must stay distinct');
+  await shot('workflow-route-saved');
+  assert.ok(validation.valid, JSON.stringify(validation.errors));
+
+  // The simulated reviewer suggests "fix" (backend), but manual routing must honor the other choice.
+  await page.click('#wf-btn-start');
+  await page.click('#wfs-submit');
+  const choices = page.locator('[data-wf-select="changes_requested"]');
+  await choices.nth(1).waitFor();
+  assert.match(await page.innerText('.wf-route-recommendations'), /后端修复.*建议先改后端/s);
+  const second = fixes[1].id;
+  const pick = page.locator('[data-wf-select="changes_requested"][data-wf-edge-id="' + second + '"]');
+  assert.match(await pick.innerText(), /前端修复.*前端请求参数需修改/s);
+  await page.fill('#wf-act-note', '只调整前端请求参数');
+  await shot('workflow-route-choice');
+  const action = page.waitForResponse(r => r.url().endsWith('/actions') && r.request().method() === 'POST');
+  await pick.click();
+  const response = await action;
+  assert.equal(response.request().postDataJSON().edge_id, second);
+  assert.ok(response.ok());
+  const {id} = await response.json();
+  const run = await page.evaluate(async ({cid,id}) =>
+    (await import('/js/api.js')).api.getWorkflowRun(cid,id), {cid,id});
+  assert.deepEqual(run.entries.map(e => e.node_id), ['review','frontend']);
+  assert.deepEqual(run.entries[0].votes.map(v => v.edge_id), ['fix']);
+  assert.equal(run.entries[0].edge_id, second);
+  assert.equal(run.entries[0].target_node_id, 'frontend');
+  assert.equal(run.entries[0].route_state, 'traversed');
+  assert.equal(run.entries[0].route_actor, 'user');
+  assert.equal(run.entries[0].handoff, '只调整前端请求参数');
+  const checkSelected = async () => {
+    assert.match(await page.innerText('[data-wf-chosen="' + second + '"]'), /前端修复/);
+    await page.waitForSelector('#wf-edges-layer [data-wf-taken="' + second + '"]');
+    assert.equal(await page.locator('[data-wf-taken="fix"]').count(), 0);
+  };
+  await checkSelected();
+  await openCanvas();
+  await checkSelected();
+  await shot('workflow-route-taken');
+};

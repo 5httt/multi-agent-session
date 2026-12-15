@@ -1,0 +1,509 @@
+// Run with python -B -m tests.verify_web against an isolated, seeded workbench.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const cfg = JSON.parse(fs.readFileSync(0, 'utf8'));
+
+function hold() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return {promise,resolve};
+}
+
+async function verifyDownloads(page) {
+  // Use the real local catalog, but never query a publisher or start a client here.
+  const checks = [];
+  const clients = new Map();
+  const checkRoute = '**/api/client-releases/check';
+  await page.route(checkRoute, route => {
+    const request = route.request();
+    const {ids} = request.postDataJSON();
+    checks.push([request.method(), ids]);
+    return route.fulfill({json:{clients:ids.map(id => ({
+      ...clients.get(id), installed:true, version:'1.0.0', latest:'1.1.0', status:'update',
+      download_url:'https://example.invalid/' + id + '.tgz', download_label:'下载 npm 包（TGZ）',
+    }))}});
+  });
+  const inventory = page.waitForResponse('**/api/client-releases');
+  await page.click('[data-hub-tab="downloads"]');
+  const response = await inventory;
+  assert.equal(response.request().method(), 'GET');
+  assert.ok(response.ok());
+  for (const item of (await response.json()).clients) clients.set(item.id, item);
+  await page.waitForSelector('[data-release="dsh"]');
+  assert.equal(await page.locator('[data-release]').count(), clients.size);
+  assert.deepEqual(checks, []);
+  assert.equal(await page.getAttribute('[data-release-download="codex"]', 'href'), clients.get('codex').official_url);
+  await page.click('[data-release-details="codex"]');
+  await page.waitForSelector('[data-release-copy="codex"]');
+  assert.ok((await page.innerText('[data-release="codex"]')).includes(clients.get('codex').install_command));
+  await page.click('[data-release-check="codex"]');
+  await page.waitForSelector('[data-release-download="codex"][download]');
+  assert.equal(await page.getAttribute('[data-release-download="codex"]', 'href'), 'https://example.invalid/codex.tgz');
+  assert.match(await page.innerText('[data-release="codex"]'), /有更新/);
+  await page.check('[data-release-select="pi"]');
+  await page.check('[data-release-select="dsh"]');
+  await page.click('[data-release-batch]');
+  await page.waitForSelector('[data-release-download="dsh"][download]');
+  assert.deepEqual(checks, [['POST', ['codex']], ['POST', ['pi', 'dsh']]]);
+  assert.equal(await page.locator('[data-release-download][download]').count(), 3);
+  assert.ok(await page.isVisible('[data-release-copy="codex"]'));
+  await page.route('**/api/agents/discover', route => route.fulfill({json:{profiles:[]}}), {times:1});
+  const scan = page.waitForResponse('**/api/agents/discover');
+  await page.click('[data-release-scan]');
+  assert.ok((await scan).ok());
+  await page.waitForSelector('#btn-hub-discover-go:enabled');
+  assert.ok(await page.isVisible('[data-hub-tab="discover"][aria-selected="true"]'));
+  await page.unroute(checkRoute);
+}
+
+(async () => {
+  const browser = await chromium.launch({ channel: cfg.channel, headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 850 } });
+    const errors = [];
+    const requests = [];
+    page.on('pageerror', e => { errors.push(e.message); console.error(e.stack); });
+    page.on('request', req => {
+      const url = new URL(req.url());
+      if (url.pathname.startsWith('/api/')) requests.push(url.pathname);
+    });
+    page.setDefaultTimeout(10000);
+    const shot = async name => {
+      if (!cfg.screenshots) return;
+      fs.mkdirSync(cfg.screenshots, { recursive: true });
+      await page.screenshot({ path: path.join(cfg.screenshots, name + '.png'), animations:'disabled' });
+    };
+    await page.goto(cfg.url);
+    await page.locator('#timeline').getByText('第 30 组已通过。', {exact:false}).first().waitFor();
+    await page.waitForSelector('#sse-indicator.live', {state:'attached'});
+    console.log(JSON.stringify(await page.evaluate(() => ({
+      readyMs: Math.round(performance.now()), elements: document.querySelectorAll('#timeline *').length,
+      width: document.documentElement.scrollWidth,
+      transfer: performance.getEntriesByType('resource').reduce((n, r) => n + (r.name.includes('/api/') ? r.encodedBodySize : 0), 0),
+    }))), 'API requests', requests.length);
+    await shot('chat');
+    const measure = await page.evaluate(async rid => {
+      const chat = '/api/chats/' + rid;
+      const sample = async url => {
+        const t = performance.now();
+        const request = await fetch(url);
+        const buf = await request.arrayBuffer();
+        const obj = JSON.parse(new TextDecoder().decode(buf));
+        return { ms: Math.round(performance.now() - t), bytes: buf.byteLength, events: obj.events.length, cursor: obj.cursor };
+      };
+      const legacy = await sample(chat);
+      const current = await sample(chat + '/view');
+      const tail = await sample(chat + '/view?after=' + current.cursor);
+      return { legacy, current, tail };
+    }, cfg.room);
+    console.log(JSON.stringify(measure));
+    assert.equal(measure.tail.events, 0);
+    await page.setViewportSize({width:390, height:844});
+    await page.waitForTimeout(250); // wait for the drawer transition
+    await shot('mobile');
+    if (cfg.measure_only) return;
+    const fits = () => page.evaluate(() => ['.topbar','.chat-primary-col','.composer-foot'].every(s => {
+      const el = document.querySelector(s);
+      return el.clientWidth >= el.scrollWidth - 1;
+    }));
+    assert.ok(await fits(), 'mobile controls overflow');
+    await page.setViewportSize({width:1366, height:850});
+    assert.equal(await page.locator('[data-worker-call]').count(), 0, 'closed traces should be lazy');
+    await page.locator('[data-worker-run] summary').last().click();
+    await page.locator('[data-worker-call]').last().waitFor();
+    assert.equal(await page.locator('[data-worker-call]').count(), 10);
+    await page.locator('[data-worker-call] summary').last().click();
+    await shot('tools');
+    await page.locator('[data-worker-run] > summary').last().click();
+    await page.locator('#scroll-view').evaluate(el => { el.scrollTop = 0; });
+    await page.click('#jump-latest');
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#scroll-view');
+      return el.scrollHeight - el.scrollTop - el.clientHeight < 10;
+    });
+    await require('./verify_triggers.cjs')(page, cfg);
+    await require('./verify_coordination.cjs')(page, cfg);
+    await require('./verify_navigation.cjs')(page, cfg, shot);
+    await require('./verify_decisions.cjs')(page, cfg, hold);
+    const activateCount = () => requests.filter(path => path.endsWith('/activate')).length;
+    const initialCount = activateCount();
+    await page.locator('[data-toggle-proj]').last().click();
+    assert.equal(activateCount(), initialCount);
+    await page.click('[data-nav-filter="attention"]');
+    assert.equal(await page.locator('[data-open-chat]').count(), 1);
+    assert.match(await page.innerText('#project-tree'), /检查发布清单/);
+    await page.click('[data-nav-filter="all"]');
+    await page.click('[data-comp-target="gpt"]');
+    await page.click('#btn-composer-vis');
+    await page.fill('#draft','只发给本群 GPT');
+    // A second window saves newer text while the first is idle. Passive UI
+    // updates in the first window must not write its stale text back to disk.
+    const draftKey = 'workbench.composer.' + cfg.room;
+    await page.evaluate(key => {
+      const draft = JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key, JSON.stringify({...draft, text:'另一个窗口正在编辑'}));
+    },draftKey);
+    await page.click('#tab-mode-code');
+    await page.click('#tab-mode-chat');
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).text,draftKey),'另一个窗口正在编辑');
+    assert.equal(await page.inputValue('#draft'), '只发给本群 GPT');
+    await page.click('#btn-composer-options');
+    await page.fill('#once-model', 'fixture');
+    await page.setInputFiles('#composer-file-input', {
+      name:'notes.txt', mimeType:'text/plain', buffer:Buffer.from('project notes'),
+    });
+    await page.waitForSelector('#composer-attachments .att-chip');
+    await page.keyboard.press('Control+k');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'nav-search');
+    await page.fill('#nav-search','接口');
+    await page.press('#nav-search', 'Enter');
+    await page.waitForFunction(() => document.querySelector('#crumb-chat').textContent === '整理接口约定' &&
+      document.querySelector('[data-comp-target="gpt"]'));
+    assert.equal(await page.inputValue('#draft'), '');
+    assert.equal(await page.inputValue('#once-model'), '');
+    assert.equal(await page.locator('#composer-attachments .att-chip').count(),0);
+    await page.click('[data-open-chat="' + cfg.room + '"]');
+    await page.waitForSelector('#timeline .msg-agent');
+    assert.equal(await page.inputValue('#draft'), '只发给本群 GPT');
+    assert.equal(await page.inputValue('#once-model'), 'fixture');
+    assert.equal(await page.innerText('#btn-composer-vis'), '私聊');
+    assert.ok(await page.isVisible('[data-comp-target="gpt"].selected'));
+    const publicStream = '**/api/chats/' + cfg.room + '/events?*';
+    const streamRequests = () => requests.filter(path => path === '/api/chats/' + cfg.room + '/events').length;
+    const streamBefore = streamRequests();
+    await page.route(publicStream, route => route.fulfill({contentType:'text/event-stream',body:': close\n\n'}), {times:1});
+    await page.reload();
+    await page.waitForSelector('#sse-indicator.reconnecting', {state:'attached'});
+    await page.waitForSelector('#sse-indicator.live', {state:'attached'});
+    await page.waitForSelector('#connection-bar[hidden]', {state:'attached'});
+    assert.equal(streamRequests(), streamBefore + 2);
+    await page.waitForSelector('#timeline .msg-agent');
+    assert.equal(await page.innerText('#btn-composer-vis'), '私聊');
+    assert.match(await page.innerText('#composer-attachments'), /notes\.txt/);
+    await page.click('[data-draft-att-del]');
+    await page.evaluate(async () => {
+      const {openPrivateDrawer} = await import('/js/inspector.js');
+      await openPrivateDrawer('gpt');
+    });
+    await page.fill('#private-input','GPT 的单独草稿');
+    await page.evaluate(async () => {
+      const {api} = await import('/js/api.js');
+      const original = api.uploadChatAttachment;
+      const waiting = new Promise(done => { window.releaseAttachment = done; });
+      api.uploadChatAttachment = async (...args) => {
+        api.uploadChatAttachment = original;
+        const receipt = await original(...args);
+        await waiting;
+        return receipt;
+      };
+    });
+    await page.setInputFiles('#private-file-input', {
+      name:'private.txt', mimeType:'text/plain', buffer:Buffer.from('whisper only'),
+    });
+    assert.ok(await page.isDisabled('#btn-private-send'));
+    await page.route('**/participants/gemini/private?*', route => route.abort(), {times:1});
+    await page.evaluate(async () => (await import('/js/inspector.js')).openPrivateDrawer('gemini'));
+    await page.evaluate(() => window.releaseAttachment());
+    assert.equal(await page.inputValue('#private-input'), '');
+    assert.ok(await page.isVisible('[data-private-retry]'));
+    await page.click('[data-private-retry]');
+    await page.waitForSelector('#private-timeline .ins-empty');
+    assert.equal(await page.locator('[data-priv-att-del]').count(),0);
+    await page.evaluate(async () => (await import('/js/inspector.js')).openPrivateDrawer('gpt'));
+    assert.equal(await page.inputValue('#private-input'), 'GPT 的单独草稿');
+    await page.locator('#private-attachments').getByText('private.txt').waitFor();
+    await page.click('[data-priv-att-del]');
+    const privateReads = () => requests.filter(path => path.endsWith('/participants/gpt/private')).length;
+    const readsBefore = privateReads();
+    await page.click('#btn-private-send');
+    await page.waitForSelector('#private-timeline [data-native-choice="2"]');
+    assert.ok(privateReads() - readsBefore < 6, 'private text chunks should not each load the history');
+    assert.equal(await page.locator('#timeline [data-native-question]').count(), 0);
+    await page.click('#private-timeline [data-native-choice="2"]');
+    await page.locator('#private-timeline').getByText('测试请求已处理，选项 2').first().waitFor();
+    await page.click('#btn-private-close');
+    await page.route('**/api/chats/'+cfg.room+'/view*', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.participants = json.participants.filter(s => s.id !== 'gpt');
+      await route.fulfill({response, json});
+    }, {times:1});
+    await page.reload();
+    await page.waitForSelector('.target-warning');
+    assert.ok(await page.isDisabled('#btn-send'));
+    assert.equal(await page.inputValue('#draft'), '只发给本群 GPT');
+    await page.reload();
+    await page.waitForSelector('#timeline .msg-agent');
+    assert.equal(await page.innerText('#btn-composer-vis'), '私聊');
+    await page.click('#btn-composer-vis');
+    await page.fill('#draft','验证公开点名');
+    await page.click('#btn-send');
+    await page.waitForSelector('#running-bar [data-focus-question]');
+    await page.click('#running-bar [data-focus-question]');
+    await page.waitForSelector('#timeline [data-native-choice="1"]');
+    assert.equal(await page.innerText('#phase-badge'), '待授权');
+    assert.doesNotMatch(await page.innerText('#timeline'), /已派发 direct/);
+    assert.ok(!await page.isVisible('#live-streams .stream-caret'));
+    await shot('approval');
+    await page.click('#timeline [data-native-choice="1"]');
+    await page.locator('#timeline').getByText('测试请求已处理，选项 1').first().waitFor();
+    await page.waitForSelector('#running-bar [data-focus-question]', {state:'hidden'});
+    await page.locator('#phase-badge').filter({hasText:'已完成'}).waitFor();
+    assert.doesNotMatch(await page.innerText('#timeline'), /GPT 的单独草稿|测试请求已处理，选项 2/);
+    assert.equal(await page.inputValue('#once-model'), '');
+    await page.click('[data-new-chat="' + cfg.pid + '"]');
+    await page.waitForFunction(() => document.querySelector('#crumb-chat').textContent === '新题目' &&
+      document.querySelectorAll('[data-comp-target]').length === 2);
+    await shot('empty');
+    assert.equal(await page.inputValue('#draft'), '');
+    await page.click('[data-open-tab="flow"]');
+    await page.waitForSelector('#inspector-body #fl-manual');
+    await page.click('#btn-close-inspector');
+    await page.click('#btn-theme');
+    await shot('dark');
+    await page.getByRole('button',{name:'切为仅讨论',exact:true}).click();
+    await page.getByRole('button',{name:'恢复自动开发',exact:true}).click();
+    await page.getByRole('button',{name:'切为仅讨论',exact:true}).waitFor();
+    assert.equal((await page.innerText('#timeline')).match(/只讨论/g)?.length, 1);
+    assert.equal((await page.innerText('#timeline')).match(/恢复自动开发/g)?.length, 1);
+    await page.fill('#draft','只记录一次的旁白');
+    await page.click('#btn-composer-options');
+    await page.selectOption('#composer-mode', 'note');
+    const ids = [];
+    await page.route('**/messages', async route => {
+      ids.push(route.request().postDataJSON().client_request_id);
+      const response = await route.fetch();
+      if (ids.length === 1) return route.fulfill({status:200, body:'{'});
+      if (ids.length === 2) return route.fulfill({status:200, json:{}});
+      await route.fulfill({response});
+    });
+    await page.click('#btn-send');
+    await page.waitForSelector('#notice-bar:not([hidden])');
+    assert.equal(await page.inputValue('#draft'), '只记录一次的旁白');
+    await page.click('#btn-send');
+    await page.waitForFunction(() => document.querySelector('#notice-bar').textContent.includes('回执'));
+    assert.equal(await page.inputValue('#draft'), '只记录一次的旁白');
+    const sharedKey = 'workbench.composer.' + await page.getAttribute('[data-open-chat].active', 'data-open-chat');
+    await page.evaluate(key => {
+      const draft = JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key, JSON.stringify({...draft, text:'另一窗口的新私聊', targets:['gpt'],
+        visibility:'private', attachments:[{id:9999,name:'other-window.txt'}]}));
+    },sharedKey);
+    await page.click('#btn-send');
+    await page.waitForFunction(() => !document.querySelector('#draft').value);
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).text,sharedKey),'另一窗口的新私聊');
+    assert.equal(await page.locator('#composer-attachments .att-chip').count(),0);
+    assert.ok(await page.isDisabled('#btn-send'));
+    assert.equal(ids.length,3);
+    assert.equal(new Set(ids).size,1);
+    const note = page.locator('#timeline .msg-user').filter({hasText:'只记录一次的旁白'});
+    await note.first().waitFor();
+    assert.equal(await note.count(),1);
+    await page.fill('#draft','临时断线草稿');
+    await page.route('**/api/sidebar', route => route.abort(), {times:1});
+    await page.reload();
+    await page.waitForSelector('#connection-bar:not([hidden])');
+    await page.click('#retry-connection');
+    await page.waitForSelector('#connection-bar[hidden]', {state:'attached'});
+    await page.waitForSelector('#timeline .msg-user');
+    assert.equal(await page.inputValue('#draft'), '临时断线草稿');
+    const cid = await page.getAttribute('[data-open-chat].active', 'data-open-chat');
+    const release = hold();
+    const committed = page.waitForRequest(req => req.url().endsWith('/messages'));
+    await page.route('**/messages', async route => {
+      const response = await route.fetch();
+      await release.promise;
+      await route.fulfill({response});
+    }, {times:1});
+    await page.click('#btn-send');
+    const receipt = (await committed).response();
+    await page.fill('#draft','下一条旁白');
+    await page.click('[data-open-chat="' + cfg.room + '"]');
+    await page.waitForSelector('#timeline .msg-agent');
+    await page.fill('#draft','另一个群的文字');
+    release.resolve();
+    assert.ok((await receipt).ok());
+    assert.equal(await page.inputValue('#draft'),'另一个群的文字');
+    await page.click('[data-open-chat="' + cid + '"]');
+    await page.locator('#timeline .msg-user').filter({hasText:'临时断线草稿'}).first().waitFor();
+    assert.equal(await page.inputValue('#draft'), '下一条旁白');
+    const flow = await page.evaluate(async id => {
+      const {api} = await import('/js/api.js');
+      const {revision} = await api.getWorkflowDraft(id);
+      const graph = {
+        nodes:[{id:'start',kind:'start'},{id:'gate',module:'approval'},{id:'end',kind:'end'}],
+        edges:[{id:'a',source:'start',target:'gate',outcome:'next'},
+          {id:'b',source:'gate',target:'end',outcome:'approved'},
+          {id:'c',source:'gate',target:'end',outcome:'rejected'}],
+      };
+      await api.saveWorkflowDraft(id,{revision,graph});
+      return api.startWorkflowRun(id,{request_id:'test-wait'});
+    }, cid);
+    assert.equal(flow.status,'waiting_human');
+    await page.route('**/api/chats/' + cid + '/events?*', route => route.abort(), {times:1});
+    await page.reload();
+    await page.waitForSelector('#sse-indicator.reconnecting', {state:'attached'});
+    await page.click('#retry-connection');
+    await page.waitForSelector('#sse-indicator.live', {state:'attached'});
+    await page.waitForSelector('#connection-bar[hidden]', {state:'attached',timeout:3000});
+    await page.locator('#phase-badge').filter({hasText:'工作流待处理'}).waitFor();
+    await page.waitForSelector('[data-open-workflow-view]');
+    assert.equal(await page.innerText('#workflow-mode-badge'),'待人工');
+    assert.equal(await page.locator('[data-ctrl]').count(),0);
+    assert.equal(await page.inputValue('#draft'), '下一条旁白');
+    await shot('waiting');
+    await page.click('[data-nav-filter="attention"]');
+    assert.ok(await page.isVisible('[data-open-chat="' + cid + '"]'));
+    const runs = await page.evaluate(async id => (await import('/js/api.js')).api.listWorkflowRuns(id), cid);
+    assert.deepEqual(runs.runs.map(r => [r.id, r.status]), [[flow.id,'waiting_human']]);
+    const catalog = hold();
+    await page.route('**/api/accounts', async route => {
+      await catalog.promise;
+      await route.continue();
+    }, {times:1});
+    await page.reload();
+    try {
+      await page.locator('#timeline .msg-user').first().waitFor({timeout:3000});
+      assert.equal(await page.inputValue('#draft'), '下一条旁白');
+      await page.fill('#draft','账号加载期间的草稿');
+    } finally {
+      catalog.resolve();
+    }
+    await page.waitForSelector('#sidebar-runner-dots > *');
+    assert.equal(await page.inputValue('#draft'), '账号加载期间的草稿');
+    await page.setViewportSize({width:360,height:780});
+    assert.ok(await fits(), 'workflow waiting state must fit a narrow window');
+    assert.ok(await page.locator('#crumb-chat').evaluate(el => el.clientWidth >= Math.min(65,el.scrollWidth)), 'chat title squeezed by status');
+    await shot('mobile-waiting');
+    await page.evaluate(async ({cid,flow}) => (await import('/js/api.js')).api.workflowRunAction(cid, flow.id, {
+      request_id:'finish-via-gate', entry_id:flow.current_entry_id, action:'select', outcome:'approved', note:'人工验收'
+    }), {cid,flow});
+    await page.waitForSelector('#delivery-toast:not([hidden])');
+    assert.match(await page.innerText('#delivery-toast'),/工作流.*已完成/);
+    await page.click('#delivery-toast [data-report-view]');
+    await page.locator('[data-report-body]').filter({hasText:'人工'}).waitFor();
+    await page.click('[data-close-reports]');
+    await page.waitForSelector('#timeline [data-completion-id]');
+    assert.equal(await page.inputValue('#draft'), '账号加载期间的草稿');
+    await page.setViewportSize({width:1366,height:850});
+    await page.click('#nav-hub');
+    await page.waitForSelector('#view-hub:not([hidden])');
+    await verifyDownloads(page);
+    await page.click('[data-new-chat="' + cfg.pid + '"]');
+    await page.waitForSelector('#view-chat:not([hidden]) [data-open-tab="flow"]', {timeout:3000});
+    assert.notEqual(await page.getAttribute('[data-open-chat].active', 'data-open-chat'),cid);
+    assert.equal(await page.inputValue('#draft'), '');
+    await require('./verify_inspector.cjs')(page, cfg);
+    await require('./verify_coordination.cjs').verifyCompletion(page, cfg);
+    await page.click('[data-custom-chat="' + cfg.pid + '"]');
+    await page.click('#chat-form summary');
+    await page.uncheck('[name="cm-agent"][value="gpt"]');
+    await page.click('#cm-submit');
+    await page.waitForFunction(() => document.querySelectorAll('[data-comp-target]').length === 1);
+    const onlyGemini = await page.getAttribute('[data-open-chat].active', 'data-open-chat');
+    await page.evaluate(async id => {
+      const {api} = await import('/js/api.js');
+      const {revision} = await api.getWorkflowDraft(id);
+      const graph = {
+        nodes:[{id:'start',kind:'start'}, {id:'review',module:'review',agents:['gemini']}, {id:'end',kind:'end'}],
+        edges:[{id:'go',source:'start',target:'review',outcome:'next'},
+               {id:'ok',source:'review',target:'end',outcome:'approved'},
+               {id:'no',source:'review',target:'end',outcome:'changes_requested'}],
+      };
+      await api.saveWorkflowDraft(id,{revision,graph});
+    },onlyGemini);
+    await page.reload();
+    await page.waitForSelector('#sse-indicator.live', {state:'attached'});
+    await page.click('#tab-mode-workflow');
+    await page.dblclick('[data-wf-node="review"]');
+    await page.locator('[data-wfi-join-agent="gpt"]').filter({hasText:'Codex'}).click();
+    assert.equal(await page.inputValue('#sf-agent'),'gpt');
+    await page.click('#sf-submit');
+    await page.locator('[data-wfi-toggle-seat="gpt"]').filter({hasText:'Codex'}).waitFor();
+    // The same Codex client may occupy multiple seats in one block.
+    await page.click('#wfi-add-chat-seat');
+    assert.match(await page.innerText('#sf-agent option[value="gpt"]'), /Codex/);
+    await page.selectOption('#sf-agent', 'gpt');
+    assert.equal(await page.inputValue('#sf-id'), 'gpt-2');
+    await page.selectOption('#sf-model','fixture');
+    await page.click('#sf-submit');
+    await page.waitForSelector('[data-wfi-toggle-seat="gpt-2"][aria-pressed="true"]');
+    await page.locator('[data-wfi-expand-seat="gpt-2"]').filter({hasText:'fixture'}).waitFor();
+    await page.click('[data-wfi-join-agent="claude"]');
+    assert.equal(await page.inputValue('#sf-agent'),'claude');
+    await page.click('#sf-submit');
+    await page.waitForSelector('[data-wfi-toggle-seat="claude"][aria-pressed="true"]');
+    const saved = page.waitForResponse(r => r.url().endsWith('/workflow') && r.request().method() === 'PUT');
+    await page.click('#wf-btn-save');
+    assert.ok((await saved).ok());
+    const savedAgents = await page.evaluate(async id =>
+      (await (await import('/js/api.js')).api.getWorkflowDraft(id)).graph.nodes.find(n => n.id === 'review').agents,
+      onlyGemini);
+    assert.deepEqual(savedAgents,['gemini','gpt','gpt-2','claude']);
+    await shot('workflow-seats');
+    await require('./verify_workflow_routes.cjs')(page, onlyGemini, shot);
+    const pi = await page.evaluate(async () => {
+      const {api} = await import('/js/api.js');
+      const provider = await api.createProvider({name:'Fixture Provider', protocol:'openai_compatible', base_url:location.origin});
+      const agent = await api.createAgent({name:'Pi', source_kind:'custom_cli', command:['mock-pi'], adapter:'pi'});
+      return {aid:agent.id, pid:provider.id};
+    });
+    await page.route('**/api/agents/' + pi.aid + '/models/refresh', route => route.fulfill({json:{
+      agent_id:pi.aid, client_name:'Pi', source:'pi', login_agent_id:pi.aid, auth_methods:[],
+      can_refresh_models:true, catalog_loaded:true, models:{'local/demo':{}}
+    }}));
+    await page.reload();
+    await page.click('#nav-hub');
+    await page.click('[data-select-api="' + pi.aid + '"]');
+    await page.waitForSelector('#ag-model-sel option[value="local/demo"]', {state:'attached'});
+    assert.equal(await page.locator('[data-local-auth="' + pi.aid + '"]').count(),0);
+    await page.selectOption('#ag-provider',pi.pid);
+    await page.selectOption('#ag-model-sel','__custom__');
+    await page.fill('#ag-model','fixture-model');
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    await page.click('[data-hub-tab="agents"]');
+    await page.click('[data-edit-agent="' + pi.aid + '"]');
+    await page.waitForSelector('#ag-provider');
+    assert.equal(await page.inputValue('#ag-provider'),pi.pid);
+    assert.equal(await page.inputValue('#ag-model'),'fixture-model');
+    assert.ok(!requests.includes('/api/agents/' + pi.aid + '/login'));
+    await shot('pi-provider');
+    await page.click('.modal-foot [data-close-modal]');
+    await page.click('#btn-hub-add-agent');
+    await page.fill('#ag-name','DeepSeek Harness');
+    await page.selectOption('#ag-kind','custom_cli');
+    await page.selectOption('#ag-adapter','dsh');
+    await page.fill('#ag-cmd','mock-dsh');
+    assert.equal(await page.inputValue('#ag-model-sel'),'');
+    const created = page.waitForResponse(r => r.url().endsWith('/api/agents') && r.request().method() === 'POST');
+    await page.click('#ag-submit');
+    const harness = await created;
+    assert.ok(harness.ok(), await harness.text());
+    const {id: dsh} = await harness.json();
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    await page.route('**/api/agents/' + dsh + '/models/refresh', route => route.fulfill({json:{
+      agent_id:dsh, client_name:'DeepSeek Harness', source:'dsh', auth_methods:[],
+      can_refresh_models:true, catalog_loaded:true, models:{'local/example':{}}
+    }}));
+    await page.click('[data-edit-agent="' + dsh + '"]');
+    await page.click('#ag-acp-models');
+    await page.waitForSelector('#ag-model-sel option[value="local/example"]', {state:'attached'});
+    assert.equal(await page.locator('[data-local-auth="' + dsh + '"], #ag-login-btn').count(),0);
+    await page.selectOption('#ag-model-sel','__custom__');
+    assert.equal(await page.getAttribute('#ag-model','placeholder'),'provider/model');
+    await page.selectOption('#ag-model-sel','local/example');
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    const updated = await page.evaluate(async id => (await import('/js/api.js')).api.getAgent(id), dsh);
+    assert.equal(updated.source_config.adapter, 'dsh');
+    assert.equal(updated.model, 'local/example');
+    assert.ok(!requests.includes('/api/agents/' + dsh + '/login'));
+    assert.deepEqual(errors, []);
+    console.log('PASS: layout, activity, search, draft isolation, defaults, retry, reconnect, workflow, routes, downloads, DSH');
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

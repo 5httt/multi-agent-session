@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Agent Workbench · 多模型讨论与执行工作台</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('workbench.theme');
+          if (t === 'dark' || t === 'light') {
+            document.documentElement.dataset.theme = t;
+          } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            document.documentElement.dataset.theme = 'dark';
+          } else {
+            document.documentElement.dataset.theme = 'light';
+          }
+        } catch (_) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/js/app.js"></script>
+  </head>
+  <body>
+    <div id="scrim" class="scrim" hidden></div>
+
+    <div class="shell">
+      <!-- ==================== LEFT SIDEBAR (MINIMAL) ==================== -->
+      <aside id="sidebar" class="sidebar" aria-label="项目与群聊导航">
+        <div class="sidebar-head">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+                <polyline points="2 17 12 22 22 17"></polyline>
+                <polyline points="2 12 12 17 22 12"></polyline>
+              </svg>
+            </span>
+            <span class="brand-title">Workbench</span>
+          </div>
+          <div class="sidebar-head-actions">
+            <button id="btn-theme" class="icon-btn" type="button" title="切换浅色 / 深色主题" aria-label="切换主题"></button>
+            <button id="btn-collapse-sidebar" class="icon-btn desktop-only" type="button" title="收起侧栏" aria-label="收起侧栏">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar-action">
+          <button id="btn-open-folder" class="btn btn-primary btn-sm" type="button">打开目录</button>
+          <button id="btn-new-project" class="btn btn-secondary btn-sm" type="button">新建项目</button>
+        </div>
+
+        <div class="nav-tools">
+          <label class="nav-search">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
+            </svg>
+            <input type="search" id="nav-search" placeholder="搜索项目或群聊" aria-label="搜索项目、文件夹或群聊" autocomplete="off" />
+            <kbd>Ctrl K</kbd>
+          </label>
+          <div class="nav-filters" role="group" aria-label="筛选群聊">
+            <button type="button" data-nav-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-nav-filter="attention" aria-pressed="false">待处理 <span id="nav-attention"></span></button>
+            <button type="button" data-nav-filter="busy" aria-pressed="false">运行中 <span id="nav-busy"></span></button>
+          </div>
+        </div>
+        <div class="sidebar-scroll">
+          <div class="section-head" id="project-head">
+            <span>项目</span>
+            <span class="library-controls">
+              <span id="project-count" class="count-pill">0</span>
+              <button id="new-library-folder" class="library-action always-show" type="button" title="新建整理文件夹" aria-label="新建整理文件夹">＋</button>
+            </span>
+          </div>
+          <nav id="project-tree" class="project-tree" aria-label="项目列表"></nav>
+        </div>
+
+        <div class="sidebar-foot">
+          <button id="nav-hub" class="foot-link" type="button" title="管理账号登录、API 与本地 Agent">
+            <span class="foot-link-label">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>模型与账号</span>
+            </span>
+            <span id="sidebar-runner-dots" class="dot-group" aria-label="运行器状态"></span>
+          </button>
+          <button id="nav-project-settings" class="icon-btn" type="button" title="项目设置（AGENTS.md / MCP）" aria-label="项目设置">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+        </div>
+      </aside>
+
+      <!-- ==================== MAIN: CHAT WORKSPACE ==================== -->
+      <main id="view-chat" class="workspace">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="btn-mobile-nav" class="icon-btn nav-expand-btn" type="button" title="展开侧栏" aria-label="展开侧栏">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+            </button>
+            <div class="breadcrumbs">
+              <button id="crumb-project" class="crumb-project" type="button">选择项目</button>
+              <span class="crumb-sep" aria-hidden="true">/</span>
+              <h1 id="crumb-chat" class="crumb-chat">新群聊</h1>
+            </div>
+            <span id="phase-badge" class="phase-badge" hidden></span>
+            <span id="sse-indicator" class="sse-dot" title="实时事件流状态" hidden></span>
+          </div>
+
+          <div class="topbar-center">
+            <div id="workspace-mode-switch" class="workspace-mode-switch" role="tablist" aria-label="工作区视图切换">
+              <button id="tab-mode-chat" class="ws-mode-btn active" data-ws-mode="chat" role="tab" aria-selected="true" type="button">
+                讨论
+              </button>
+              <button id="tab-mode-code" class="ws-mode-btn" data-ws-mode="code" role="tab" aria-selected="false" type="button">
+                代码实现
+                <span id="code-mode-badge" class="ws-mode-badge" hidden></span>
+              </button>
+              <button id="tab-mode-workflow" class="ws-mode-btn" data-ws-mode="workflow" role="tab" aria-selected="false" type="button">
+                工作流
+                <span id="workflow-mode-badge" class="ws-mode-badge" hidden></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="topbar-right">
+            <div id="contextual-controls" class="contextual-controls"></div>
+            <div class="topbar-utils">
+            <button id="btn-find-message" type="button" class="icon-btn" title="查找本群消息 (Ctrl+F)" aria-label="查找本群消息" aria-controls="message-find" aria-expanded="false" hidden>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+            </button>
+            <button id="btn-plan-history" class="btn btn-secondary btn-sm" type="button" title="查看本群历次定稿" hidden>定稿</button>
+            <button id="btn-coordination" class="btn btn-secondary btn-sm" type="button" title="协作任务、触发器、完成报告" hidden>协作</button>
+            <button id="btn-toggle-files" class="btn btn-secondary btn-sm" type="button" title="浏览与预览项目文件">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              <span>文件</span>
+            </button>
+            <button id="btn-toggle-inspector" class="btn btn-secondary btn-sm config-trigger" type="button" title="打开右侧成员、流程与项目配置">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+              <span>配置</span>
+              <span id="config-seat-count" class="count-pill" hidden></span>
+            </button>
+            </div>
+          </div>
+        </header>
+
+        <div id="connection-bar" class="connection-bar" role="status" hidden>
+          <span id="connection-text"></span>
+          <button id="retry-connection" type="button" class="btn btn-secondary btn-xs">重新连接</button>
+        </div>
+        <!-- Chat Stage + Side-by-Side File Preview Split -->
+        <div class="chat-body-split">
+          <div class="chat-primary-col">
+            <!-- Shared Session Timeline -->
+            <div id="message-find" role="search" aria-label="查找本群消息" hidden>
+              <div class="find-inner">
+                <select id="message-author" class="mini-select" aria-label="发言人"><option value="">所有人</option></select>
+                <input id="message-query" type="search" aria-label="关键词或消息编号" placeholder="关键词或 #编号" autocomplete="off" />
+                <span id="message-count" role="status"></span>
+                <button type="button" class="icon-btn" id="message-older" title="上一条 (Enter)" aria-label="上一条">↑</button>
+                <button type="button" class="icon-btn" id="message-newer" title="下一条 (Shift+Enter)" aria-label="下一条">↓</button>
+                <button type="button" class="icon-btn" id="message-find-close" title="关闭 (Esc)" aria-label="关闭查找">×</button>
+              </div>
+            </div>
+            <div id="scroll-view" class="scroll-view">
+              <div id="empty-state" class="empty-state" hidden></div>
+              <section id="timeline" class="timeline" aria-label="会话共享储存库时间线"></section>
+              <section id="live-streams" class="live-streams" aria-label="当前想法" hidden></section>
+              <section id="decision-gate" class="decision-gate" aria-label="方案拍板闸门" hidden></section>
+              <section id="merge-banner" class="decision-gate" aria-label="工作树合并冲突" hidden></section>
+            </div>
+
+            <!-- Dedicated Code Implementation View (UML Activity Diagram + Split Multi-Agent Panes) -->
+            <section id="code-workspace" class="code-workspace" aria-label="代码实现分栏界面" hidden></section>
+
+            <!-- Dedicated Editable UML Workflow Canvas Studio -->
+            <section id="workflow-workspace" class="workflow-workspace" aria-label="可编辑 UML 工作流画布" hidden></section>
+
+            <!-- Clean Minimal Composer -->
+            <div id="composer-shell" class="composer-shell">
+              <div class="composer-inner">
+                <div class="history-nav">
+                  <button id="back-to-read" type="button" class="btn btn-secondary btn-sm" hidden>↩ 返回原处</button>
+                  <button id="jump-latest" type="button" class="btn btn-secondary btn-sm" hidden>↓ 回到最新</button>
+                </div>
+                <div id="running-bar" class="running-bar" role="status" hidden></div>
+                <div id="notice-bar" class="notice-bar" role="alert" hidden></div>
+
+                <form id="composer" class="composer">
+                  <div id="composer-attachments" class="composer-attachments" hidden></div>
+                  <input id="composer-file-input" type="file" multiple hidden />
+                  <label for="draft" class="visually-hidden">给当前群聊或指定 Agent 发言</label>
+                  <textarea
+                    id="draft"
+                    rows="2"
+                    placeholder="输入需求开始讨论，拖放/粘贴文件，或点下方 @席位 单独下令…"
+                  ></textarea>
+
+                  <!-- Collapsible Options Drawer inside Composer (hidden by default) -->
+                  <div id="composer-options-tray" class="composer-options-tray" hidden>
+                    <div class="composer-opt-row">
+                      <span class="once-label">发送方式</span>
+                      <select id="composer-mode" class="mini-select" title="普通发送默认沿当前流程补充，不重开讨论">
+                        <option value="soft">补充继续（不重开）</option>
+                        <option value="interrupt">中断当前并重新讨论</option>
+                        <option value="note">仅写入背景旁白</option>
+                      </select>
+                      <button id="btn-insert-contract" type="button" class="mini-pill-btn" hidden></button>
+                    </div>
+                    <div class="composer-opt-row">
+                      <span class="once-label">临时覆盖</span>
+                      <input id="once-model" class="mini-input mono" type="text" placeholder="模型 ID（留空继承）" />
+                      <input id="once-effort" class="mini-input mono" type="text" placeholder="强度 low/medium/high" style="width:136px" />
+                      <input id="once-temp" class="mini-input mono" type="number" step="0.1" min="0" max="2" placeholder="温度" style="width:68px" />
+                      <button id="btn-once-clear" type="button" class="link-btn">清空</button>
+                    </div>
+                  </div>
+
+                  <!-- Single Sleek Bottom Bar -->
+                  <div class="composer-foot">
+                    <div class="composer-foot-left">
+                      <div id="composer-targets" class="composer-targets"></div>
+                      <select id="composer-task" class="mini-select" title="定向指令任务类型" hidden>
+                        <option value="direct">对话</option>
+                        <option value="write">写代码</option>
+                        <option value="review">审查</option>
+                      </select>
+                      <button id="btn-composer-vis" type="button" class="mini-pill-btn" title="切换公开定向 / 私聊耳语" hidden>公开</button>
+                    </div>
+                    <div class="composer-submit">
+                      <button id="btn-composer-attach" type="button" class="mini-pill-btn" title="上传附件到当前消息（支持拖放和粘贴）">附件</button>
+                      <button id="btn-composer-library" type="button" class="mini-pill-btn" title="从项目资料库选择已有资料引用">资料库</button>
+                      <button id="btn-composer-skills" type="button" class="mini-pill-btn" title="按席位和阶段分发 Skill 文件夹">技能</button>
+                      <button id="btn-composer-options" type="button" class="mini-pill-btn" title="发送方式与临时模型覆盖">选项</button>
+                      <button id="btn-send" class="btn btn-primary btn-send" type="submit" disabled>
+                        <span id="send-label">发送</span>
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <!-- Side-by-Side Project File Browser & Line-Anchored Preview Panel -->
+          <aside id="file-preview-pane" class="file-preview-pane" aria-label="项目文件浏览与预览" hidden></aside>
+        </div>
+      </main>
+
+      <!-- ==================== MAIN: AGENT / PROVIDER / ACCOUNT HUB ==================== -->
+      <main id="view-hub" class="hub-view" hidden>
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="btn-mobile-nav-hub" class="icon-btn nav-expand-btn" type="button" title="展开侧栏" aria-label="展开侧栏">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+            </button>
+            <button id="btn-back-chat" class="btn btn-ghost btn-sm" type="button">← 返回</button>
+            <h1 class="crumb-chat">模型与账号中心</h1>
+          </div>
+          <div class="topbar-right">
+            <button id="btn-hub-discover" class="btn btn-secondary btn-sm" type="button">扫描本机</button>
+            <button id="btn-hub-add-provider" class="btn btn-secondary btn-sm" type="button">＋ API</button>
+            <button id="btn-hub-add-agent" class="btn btn-primary btn-sm" type="button">＋ 新建 Agent</button>
+          </div>
+        </header>
+
+        <div class="hub-tabs" role="tablist">
+          <button class="hub-tab active" data-hub-tab="accounts" role="tab" type="button">账号登录</button>
+          <button class="hub-tab" data-hub-tab="providers" role="tab" type="button">API 提供方</button>
+          <button class="hub-tab" data-hub-tab="agents" role="tab" type="button">Agent 列表</button>
+          <button class="hub-tab" data-hub-tab="discover" role="tab" type="button">本机识别</button>
+          <button class="hub-tab" data-hub-tab="downloads" role="tab" type="button">下载与更新</button>
+          <button class="hub-tab" data-hub-tab="library" role="tab" type="button">资料库</button>
+        </div>
+
+        <div id="hub-body" class="hub-body"></div>
+      </main>
+
+      <!-- ==================== RIGHT CONFIG DRAWER (ON-DEMAND, 3 CLEAN TABS) ==================== -->
+      <aside id="inspector" class="inspector" aria-label="群聊与项目配置">
+        <div class="inspector-head">
+          <div class="inspector-tabs" role="tablist">
+            <button class="ins-tab active" data-tab="seats" role="tab" aria-selected="true" type="button">成员</button>
+            <button class="ins-tab" data-tab="flow" role="tab" aria-selected="false" type="button">流程</button>
+            <button class="ins-tab" data-tab="project" role="tab" aria-selected="false" type="button">项目</button>
+          </div>
+          <button id="btn-close-inspector" class="icon-btn" type="button" title="收起配置抽屉" aria-label="收起配置抽屉">✕</button>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </aside>
+    </div>
+
+    <!-- ==================== PRIVATE WHISPER DRAWER ==================== -->
+    <aside id="private-drawer" class="private-drawer" aria-label="单 Agent 私聊耳语频道" hidden>
+      <div class="private-head">
+        <div id="private-title" class="private-title"></div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <button id="btn-private-sessions" class="btn btn-ghost btn-xs" type="button" title="新建私聊独立原生会话">新会话</button>
+          <button id="btn-private-close" class="icon-btn" type="button" aria-label="关闭私聊抽屉">✕</button>
+        </div>
+      </div>
+      <div class="private-banner">
+        私聊仅该成员可见；点击任意回复可「公开到群聊」。
+      </div>
+      <div id="private-timeline" class="private-timeline"></div>
+      <form id="private-form" class="private-form">
+        <div id="private-attachments" class="composer-attachments" hidden></div>
+        <input id="private-file-input" type="file" multiple hidden />
+        <textarea id="private-input" rows="2" placeholder="发送私密指令或粘贴/拖放附件…"></textarea>
+        <div class="private-form-foot">
+          <div style="display:flex;align-items:center;gap:6px">
+            <button id="btn-private-attach" type="button" class="mini-pill-btn">附件</button>
+            <span class="phase-tip">Enter 发送</span>
+          </div>
+          <button id="btn-private-send" class="btn btn-primary btn-sm" type="submit" disabled>发送</button>
+        </div>
+      </form>
+    </aside>
+
+    <!-- ==================== MODAL HOST ==================== -->
+    <div id="modal-backdrop" class="modal-backdrop" hidden>
+      <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true"></div>
+    </div>
+    <dialog id="action-confirm" class="action-confirm" aria-labelledby="confirm-title" aria-describedby="confirm-message" closedby="any">
+      <form method="dialog">
+        <div class="modal-head"><h2 id="confirm-title" class="modal-title"></h2></div>
+        <div id="confirm-message" class="modal-body"></div>
+        <div class="modal-foot">
+          <button type="submit" value="cancel" class="btn btn-secondary" autofocus>取消</button>
+          <button type="submit" value="confirm" id="confirm-submit" class="btn btn-danger"></button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ==================== TOAST ==================== -->
+    <aside id="delivery-toast" role="status" aria-live="polite" hidden>
+      <span aria-hidden="true">✓</span><strong></strong>
+      <button type="button" class="btn btn-sm btn-secondary" data-report-view>查看报告</button>
+      <button type="button" class="icon-btn" aria-label="关闭完成提示" data-report-close>✕</button>
+    </aside>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>
