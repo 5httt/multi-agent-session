@@ -16,9 +16,9 @@ import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Callable
-from urllib.parse import unquote, urlsplit
 
 from backend import ROOT
+from backend.paths import RUNTIME, file_reference, resolved_folder
 from backend.room_context import LIBRARY_COMMAND
 from backend.agents import antigravity, skill_reader, workflow_tools
 
@@ -72,7 +72,7 @@ def _launcher(actor, *, standalone=False):
         if os.name == "nt" and (native := _windows_store_codex() or shutil.which("codex.exe")):
             return [native]
     command = shutil.which(name)
-    roots = [ROOT / ".runtime" / "node_modules", ROOT / "node_modules"]
+    roots = [ROOT / RUNTIME / "node_modules", ROOT / "node_modules"]
     # Execute npm's JS entry point directly. Windows command shims invoke cmd.exe.
     if command:
         path = Path(command)
@@ -346,7 +346,7 @@ class Turn:
     def __init__(self, actor, role, cwd, notify, account=False, *, workflow=False):
         self.actor = actor
         self.role = role
-        self.cwd = cwd.resolve()
+        self.cwd = resolved_folder(cwd)
         self.notify = notify
         self.session = None
         self.model = None
@@ -406,19 +406,9 @@ class Turn:
                 self.notify("delta", sep + text)
 
     def project_path(self, raw):
-        if not isinstance(raw, str) or not raw:
-            return None
         try:
-            if raw.lower().startswith("file:"):
-                url = urlsplit(raw)
-                if url.netloc not in ("", "localhost"):
-                    return None
-                raw = unquote(url.path)
-            if os.name == "nt" and re.match(r"^/[A-Za-z]:/", raw):
-                raw = raw[1:]
-            if raw.startswith(("//", "\\\\")):
-                return None
-            return (self.cwd / raw).resolve().relative_to(self.cwd).as_posix()
+            path, *_ = file_reference(self.cwd, raw)
+            return path.relative_to(self.cwd).as_posix()
         except (OSError, ValueError, RuntimeError):
             return None
 

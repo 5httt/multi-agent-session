@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from backend.agents import antigravity, drivers
+from backend.paths import resolved_folder
 
 
 def client_home(client, config=None):
@@ -29,7 +30,7 @@ def client_home(client, config=None):
 
 
 def same_path(path, work):
-    return bool(path) and Path(str(path).removeprefix("\\\\?\\")).resolve() == work.resolve()
+    return bool(path) and resolved_folder(path) == resolved_folder(work)
 
 
 def within(path, root):

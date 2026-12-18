@@ -8,6 +8,7 @@ import uuid
 from pathlib import PurePosixPath, PureWindowsPath
 
 from backend.workbench import ApiError, fields
+from backend.workflow_presets import bind_seats, builtin_templates
 
 
 SCHEMA = """
@@ -17,6 +18,7 @@ CREATE TABLE IF NOT EXISTS workflow_templates(
  builtin INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1, graph TEXT NOT NULL,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
  CHECK((scope='global' AND project_id IS NULL) OR (scope='project' AND project_id IS NOT NULL)));
+CREATE INDEX IF NOT EXISTS project_workflows ON workflow_templates(project_id,updated_at DESC,id);
 """
 OUTPUT_LABELS = dict(next="下一步", completed="完成后", consensus="达成共识", round_limit="达到讨论轮数",
                      approved="通过", rejected="否决", changes_requested="打回修改")
@@ -157,37 +159,7 @@ def module_body(raw):
     return body
 
 
-def builtin_templates():
-    base = dict(nodes=[dict(id="start", kind="start", name="开始"),
-                      dict(id="implement", module="implement", agents=[], name="代码实现"),
-                      dict(id="review", module="review", agents=[], name="代码审查", inputs=["implement"]),
-                      dict(id="end", kind="end", name="结束")],
-                edges=[dict(id="start-build", source="start", outcome="next", target="implement"),
-                       dict(id="build-review", source="implement", outcome="completed", target="review"),
-                       dict(id="pass", source="review", outcome="approved", target="end"),
-                       dict(id="rework", source="review", outcome="changes_requested", target="implement", loop=True)])
-    discussion = copy.deepcopy(base)
-    discussion["nodes"].insert(1, dict(id="discussion", module="discussion", agents=[], name="讨论方案"))
-    discussion["edges"][0]["target"] = "discussion"
-    discussion["edges"].append(dict(id="consensus", source="discussion", outcome="consensus", target="implement"))
-    quick = copy.deepcopy(discussion)
-    steps = {node["id"]: node for node in quick["nodes"]}
-    steps["discussion"]["task"] = "明确目标、范围和验收条件。只补充新证据或实质分歧，方向一致就确认。"
-    steps["implement"]["task"] = "按确定的方案和最新交接实现。返修时逐项复现、修复、回归并交接验证结果。"
-    steps["review"].update(module="quick_review", name="快速审查")
-    quick["nodes"].append(dict(
-        id="discussion_2", module="discussion", name="返工决策", agents=[], max_rounds=1,
-        outputs=["consensus", "round_limit"], pause_outputs=["round_limit"],
-        task="只处理审查提出的取舍。能决定就用 agree 交接选择、依据和验收条件。需要用户决定时用 refine 列明问题。"))
-    quick["edges"].extend([
-        dict(id="clarify", source="review", outcome="design_conflict", target="discussion_2"),
-        dict(id="decided", source="discussion_2", outcome="consensus", target="implement", loop=True)])
-    return {key: dict(id=key, name=name, description=description, scope="global", project_id=None,
-                      builtin=True, revision=1, graph=graph, created_at=None, updated_at=None)
-            for key, name, description, graph in (
-                ("implement_review", "实现与审查", "指定执行和审查席位后开始实现，审查打回可修订。", base),
-                ("discussion_implement", "讨论、实现与审查", "达成共识后实现，审查打回时继续修订。", discussion),
-                ("quick_rework", "快速返修", "讨论后由主实现席位开发并自审。明确缺陷直接修，方案分歧只讨论一轮。", quick))}
+_BUILTINS = builtin_templates()
 
 
 class WorkflowAssets:
@@ -217,8 +189,8 @@ class WorkflowAssets:
         return merged
 
     def template(self, db, wid):
-        if wid in builtin_templates():
-            return builtin_templates()[wid]
+        if wid in _BUILTINS:
+            return copy.deepcopy(_BUILTINS[wid])
         row = db.execute("SELECT * FROM workflow_templates WHERE id=?", (wid,)).fetchone()
         if not row:
             raise ApiError(404, "已保存工作流不存在")
@@ -259,25 +231,16 @@ class WorkflowAssets:
         prior = self.w.draft(db, room["id"])
         if revision(data.get("revision")) != prior["revision"]:
             raise ApiError(409, "草稿已被修改，请刷新后载入")
-        graph = copy.deepcopy(value["graph"])
+        graph = value["graph"]
         graph["source_workflow_id"] = value["id"]
         valid = [row[0] for row in db.execute(
             "SELECT id FROM chat_participants WHERE room_id=? AND removed=0 ORDER BY rowid", (room["id"],))]
-        if value["builtin"] and valid:
+        if value["builtin"]:
             from backend.framework import config
 
-            cfg = config(room)
-            speakers = [sid for sid in cfg["order"] if sid in valid] or valid
-            roles = cfg["assignments"]
-            writer = roles["backend"] if roles["backend"] in valid else speakers[0]
-            reviewer = roles["review"] if roles["review"] in valid else next((sid for sid in valid if sid != writer), writer)
-            for node in graph["nodes"]:
-                if node["id"] == "discussion":
-                    node["agents"] = speakers
-                elif node["id"] in ("implement", "discussion_2") or node.get("module") == "quick_review":
-                    node["agents"] = [writer]
-                elif node["id"] == "review":
-                    node.update(agents=[reviewer], exclude_previous_writer=reviewer != writer)
+            graph["name"] = value["name"]
+            if valid:
+                bind_seats(graph, valid, config(room))
         modules = self.modules(db)
         unbound, cleared = [], []
         for node in graph["nodes"]:
@@ -355,15 +318,24 @@ class WorkflowAssets:
                 scope, project_id = query.get("scope"), query.get("project_id")
                 if scope is not None and scope not in ("global", "project"):
                     raise ApiError(400, "scope 必须是 global 或 project")
-                values = list(builtin_templates().values())
-                values.extend(self.template(db, row[0]) for row in db.execute("SELECT id FROM workflow_templates ORDER BY updated_at DESC,id"))
                 summaries = []
-                for value in values:
-                    if scope and value["scope"] != scope:
-                        continue
-                    if project_id and value["scope"] == "project" and value["project_id"] != project_id:
-                        continue
-                    summaries.append(dict((k, v) for k, v in dict(value, node_count=len(value["graph"]["nodes"])).items() if k != "graph"))
+                if scope != "project":
+                    for value in _BUILTINS.values():
+                        summary = value.copy()
+                        summary["node_count"] = len(summary.pop("graph")["nodes"])
+                        summaries.append(summary)
+                sql = ("SELECT id,name,description,scope,project_id,builtin,revision,created_at,updated_at,"
+                       "json_array_length(graph,'$.nodes') AS node_count FROM workflow_templates")
+                params = ()
+                if scope == "global":
+                    sql += " WHERE project_id IS NULL"
+                elif project_id:
+                    sql += " WHERE project_id=?" if scope == "project" else " WHERE project_id IS NULL OR project_id=?"
+                    params = (project_id,)
+                elif scope == "project":
+                    sql += " WHERE project_id IS NOT NULL"
+                summaries.extend(dict(row, builtin=bool(row["builtin"])) for row in db.execute(
+                    sql + " ORDER BY updated_at DESC,id", params))
                 return 200, dict(workflows=summaries)
             if method == "POST" and wid is None:
                 if "revision" in data:

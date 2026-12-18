@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote
 
+from backend.paths import legacy_attachment
 from backend.projects import library_storage
 from backend.workbench import ApiError
 
@@ -81,8 +82,8 @@ def migrate(db, root):
         db.execute("DROP TABLE old_media_deliveries")
         db.execute("DROP TABLE old_media_files")
     for row in db.execute("SELECT id,room_id,size,sha256 FROM attachments WHERE stored=0").fetchall():
-        path = root / "attachments" / (row["room_id"] or "") / row["id"]
-        if not row["room_id"] or path.resolve() != path or not path.is_relative_to(root / "attachments"):
+        path = legacy_attachment(root, row["room_id"] or "", row["id"])
+        if not path:
             continue
         try:
             with path.open("rb") as stream:

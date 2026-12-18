@@ -81,10 +81,12 @@ def excerpt(s, limit):
 
 
 HISTORY_PAGE_SIZE = 30
+PUBLIC_TURNS = "visibility!='private' AND (kind IN ('user','message','contract') OR event_type='stage_advance')"
+PUBLIC_MESSAGES = PUBLIC_TURNS + " AND kind IN ('user','message')"
 
 
 def list_messages(db, room_id, page):
-    public = "FROM events WHERE room_id=? AND kind IN ('user','message')"
+    public = "FROM events WHERE room_id=? AND " + PUBLIC_MESSAGES
     count = db.execute("SELECT count(*) " + public, (room_id,)).fetchone()[0]
     pages = (count + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE
     if not 1 <= page <= pages:
@@ -113,8 +115,7 @@ def list_messages(db, room_id, page):
 
 def build_prompt(db, run, room, chat=None):
     records = db.execute(
-        "SELECT id,actor,text,kind,event_type FROM events WHERE room_id=? AND visibility!='private' "
-        "AND (kind IN ('user','message','contract') OR event_type='stage_advance') ORDER BY id",
+        "SELECT id,actor,text,kind,event_type FROM events WHERE room_id=? AND " + PUBLIC_TURNS + " ORDER BY id",
         (room["id"],),
     ).fetchall()
     by_id = {e["id"]: e for e in records}
@@ -179,7 +180,7 @@ def build_prompt(db, run, room, chat=None):
         ),
         "contract": room["contract_id"],
         "scope": room["scope"],
-        "history_pages": (len(records) + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE,
+        "history_pages": (sum(e["kind"] in ("user", "message") for e in records) + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE,
         "prior_excerpts": digest,
         "messages": [selected[k] for k in sorted(selected)],
     }
@@ -191,7 +192,8 @@ def build_prompt(db, run, room, chat=None):
         if failed:
             retry = dict(failed)
             reply = db.execute(
-                "SELECT id,actor,text FROM events WHERE room_id=? AND run_id=? AND kind='message' ORDER BY id DESC LIMIT 1",
+                "SELECT id,actor,text FROM events WHERE room_id=? AND run_id=? AND kind='message' "
+                "AND visibility!='private' ORDER BY id DESC LIMIT 1",
                 (room["id"], failed["id"]),
             ).fetchone()
             if reply:

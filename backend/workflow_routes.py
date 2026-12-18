@@ -32,10 +32,10 @@ def validate_policy(node):
         raise ValueError("agree、refine 保留给讨论投票，请更换出口标识")
 
 
-def routes(snapshot, node):
+def routes(snapshot, node, outgoing=None):
     from backend.workflow_assets import OUTPUT_LABELS
     groups = {}
-    for edge in snapshot["graph"]["edges"]:
+    for edge in snapshot["graph"]["edges"] if outgoing is None else outgoing:
         if edge["source"] == node["id"]:
             groups.setdefault(edge["outcome"], []).append(edge)
     choices = []

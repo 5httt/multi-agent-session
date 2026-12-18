@@ -295,6 +295,26 @@ test('a selected run shows its own public process including user decisions and i
   assert.match(live,/data-jump-msg="15"/);
 });
 
+test('visible code panes index only the selected public run and keep seat order', t => {
+  const {renderSplitPaneHtml, renderSplitPanesHtml} = require('../web/js/code_view.js');
+  const {state} = require('../web/js/state.js');
+  const previous = state.chatData;
+  t.after(() => { state.chatData = previous; });
+  const runs = [
+    {id:1, actor:'gpt', role:'single', status:'succeeded'},
+    {id:2, actor:'gpt', participant_id:'qa', role:'review', status:'running'},
+    {id:3, actor:'gpt', role:'single', status:'running'},
+    {id:4, actor:'gpt', role:'direct', status:'running', visibility:'private'},
+  ];
+  state.chatData = {chat:{phase:'workflow'}, runs, participants:[]};
+  const events = runs.map(r => ({id:r.id, run_id:r.id, actor:r.actor, kind:'delta', text:'pane-result-' + r.id}));
+  const ids = ['qa', 'gpt', 'claude'], names = new Map();
+  const html = renderSplitPanesHtml(ids, runs, events, names);
+  assert.equal(html, ids.map(id => renderSplitPaneHtml(id, runs, events, names)).join(''));
+  assert.match(html, /pane-result-2[\s\S]*pane-result-3/);
+  assert.doesNotMatch(html, /pane-result-[14]/);
+});
+
 test('worker activity interleaves public messages with the exact calls, and combines their status updates', () => {
   const { workerSteps, workerStepsHtml } = require('../web/js/worker_activity.js');
   const row = (id,kind,text,extra={}) => ({id,run_id:43,actor:'gpt',kind,event_type:kind,text,...extra});

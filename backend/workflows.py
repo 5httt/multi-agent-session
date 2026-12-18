@@ -25,6 +25,10 @@ def packed(value):
 
 READ = dict(read=["."], write=[], terminal=False)
 MODULES = {
+    "inspect": dict(name="调查取证", mode="single", agents=[], permissions=READ,
+                    prompt="只核对事实并交接可复查的证据，不改动项目文件。条件不足时写明缺项并选择暂停。",
+                    outputs=["completed", "needs_input"], output_labels=dict(needs_input="缺少条件"),
+                    output_conditions=dict(needs_input="无法得到可靠证据，需补充输入或环境。"), pause_outputs=["needs_input"]),
     "implement": dict(name="代码实现", mode="single", agents=[],
                       prompt="依据输入方案完成实现，说明改动与验证结果。",
                       permissions=dict(read=["."], write=["."], terminal=False), outputs=["completed"]),
@@ -73,12 +77,15 @@ CREATE TABLE IF NOT EXISTS workflow_runs(
  UNIQUE(room_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS workflow_active_room ON workflow_runs(room_id)
  WHERE status IN ('running','waiting_human','stopping');
+CREATE INDEX IF NOT EXISTS workflow_run_history ON workflow_runs(room_id);
 CREATE TABLE IF NOT EXISTS workflow_entries(
  id INTEGER PRIMARY KEY, workflow_run_id INTEGER NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
  node_id TEXT NOT NULL, status TEXT NOT NULL, task_id INTEGER, round_no INTEGER NOT NULL DEFAULT 1,
  proposal_version INTEGER NOT NULL DEFAULT 1, proposal TEXT NOT NULL DEFAULT '', members TEXT NOT NULL,
  cursor INTEGER NOT NULL DEFAULT 0, votes TEXT NOT NULL DEFAULT '[]', corrections INTEGER NOT NULL DEFAULT 0,
  inputs TEXT NOT NULL, outcome TEXT, result TEXT, event_id INTEGER, error TEXT);
+CREATE INDEX IF NOT EXISTS workflow_entry_history ON workflow_entries(workflow_run_id);
+CREATE INDEX IF NOT EXISTS workflow_outputs ON workflow_entries(workflow_run_id,node_id) WHERE status='completed';
 CREATE TABLE IF NOT EXISTS workflow_calls(
  entry_id INTEGER NOT NULL REFERENCES workflow_entries(id) ON DELETE CASCADE,
  task_id INTEGER NOT NULL, call_id TEXT NOT NULL, receipt TEXT NOT NULL, status TEXT NOT NULL,
@@ -306,6 +313,7 @@ class Workflows:
         modules, nodes, errors, effective, warnings = self.modules(db), {}, [], {}, []
         root = self.s.workspace(room["id"])
         project = self.policy(db, "project", room["project_id"])
+        members, profiles = {}, {}
 
         def error(code, detail, **where):
             errors.append(dict(code=code, message=detail, **where))
@@ -393,14 +401,20 @@ class Workflows:
                         override = overrides.get(pid, {})
                         check_seat_override(override)
                         try:
-                            member = self.s.framework.participant(db, room, pid)
+                            if pid not in members:
+                                members[pid] = self.s.framework.participant(db, room, pid)
+                            member = members[pid]
                         except ApiError as exc:
                             raise NodeError("missing_agent", "请指定本群有效席位：" + pid, agent=pid) from exc
                         once = node["parameters"]
                         if not isinstance(once, dict) or set(once) - {"model", "effort", "temperature", "max_tokens"}:
                             raise ValueError("步骤 parameters 仅可覆盖模型、推理强度、temperature、max_tokens")
-                        opts, source = self.s.framework.effective(db, room, member, once)
-                        opts["ask_user"] = may_ask(room, "idea" if node["mode"] == "round_robin" else "single", opts)
+                        key = (pid, packed(once))
+                        if key not in profiles:
+                            profiles[key] = self.s.framework.effective(db, room, member, once)
+                        opts, source = profiles[key]
+                        role = "idea" if node["mode"] == "round_robin" else "single"
+                        opts = dict(opts, ask_user=may_ask(room, role, opts))
                         effective[nid][pid] = dict(member=dict(member), options=opts, source=source,
                                                    permission_source="native", adapter=permissions.client(source))
                     except (ApiError, ValueError, TypeError) as exc:
@@ -482,13 +496,15 @@ class Workflows:
         run["loop_counts"] = json.loads(run["loop_counts"])
         run["entries"] = []
         run["available_routes"] = []
-        by_node = {}
+        by_node, by_entry, parallel, outgoing = {}, {}, {}, {}
+        for edge in snapshot["graph"]["edges"]:
+            outgoing.setdefault(edge["source"], []).append(edge)
         for record in db.execute("SELECT * FROM workflow_entries WHERE workflow_run_id=? ORDER BY id", (wid,)):
             entry = dict(record)
             node = snapshot["nodes"][entry["node_id"]]
             entry["node_name"] = node.get("name") or node["id"]
             if node["id"] not in by_node:
-                by_node[node["id"]] = routing.routes(snapshot, node)
+                by_node[node["id"]] = routing.routes(snapshot, node, outgoing.get(node["id"], ()))
             choices = by_node[node["id"]]
             if entry["id"] == run["current_entry_id"] and run["status"] in ("running", "waiting_human"):
                 run["available_routes"] = choices
@@ -502,14 +518,26 @@ class Workflows:
                 entry[key] = json.loads(entry[key])
             entry["route_voters"] = [v["agent"] for v in routing.supporting_votes(
                 node, entry["votes"], entry["outcome"], entry["edge_id"])] if chosen else []
-            entry["calls"] = [dict(task_id=r["task_id"], **json.loads(r["receipt"])) for r in db.execute(
-                "SELECT * FROM workflow_calls WHERE entry_id=? ORDER BY task_id,call_id", (entry["id"],))]
+            entry["calls"] = []
+            by_entry[entry["id"]] = entry
             if node["mode"] == "worktree":
-                staging = self.s.root / "worktrees" / rid / f"merge-workflow-{entry['id']}"
+                staging = worktree_runs.worktree_path(self.s.root, rid, f"merge-workflow-{entry['id']}")
                 entry["merge_worktree"] = str(staging) if staging.is_dir() else None
-                entry["tasks"] = [dict(r) for r in db.execute(
-                    "SELECT id,participant_id,status,retry_of,worktree,error FROM runs WHERE workflow_entry_id=? ORDER BY id", (entry["id"],))]
+                parallel[entry["id"]] = entry["tasks"] = []
             run["entries"].append(entry)
+        for eid, task_id, receipt in db.execute(
+            "SELECT e.id,c.task_id,c.receipt FROM workflow_entries e JOIN workflow_calls c ON c.entry_id=e.id "
+            "WHERE e.workflow_run_id=? ORDER BY e.id,c.task_id,c.call_id", (wid,)
+        ):
+            by_entry[eid]["calls"].append(dict(task_id=task_id, **json.loads(receipt)))
+        if parallel:
+            for row in db.execute(
+                "SELECT workflow_entry_id,id,participant_id,status,retry_of,worktree,error FROM runs "
+                "WHERE workflow_entry_id IN (SELECT value FROM json_each(?)) ORDER BY workflow_entry_id,id",
+                (packed(list(parallel)),)
+            ):
+                task = dict(row)
+                parallel[task.pop("workflow_entry_id")].append(task)
         run["effective"] = permission_preview(snapshot["agents"])
         if run["status"] == "completed":
             record = db.execute("SELECT report FROM completion_reports WHERE entry_id=?", (run["current_entry_id"],)).fetchone()
@@ -595,6 +623,49 @@ class Workflows:
             "SELECT max(e.id) FROM runs r JOIN workflow_entries e ON e.id=r.workflow_entry_id "
             "WHERE e.workflow_run_id=? AND r.role IN ('single','worktree') AND r.status='succeeded')", (wid,))}
 
+    @staticmethod
+    def entry_inputs(db, wid, refs, previous, followup):
+        # One indexed lookup per requested output, in a single SQL statement.
+        # A follow-up also needs the latest completed visit of every other block.
+        if followup:
+            source = ("SELECT max(id) FROM workflow_entries WHERE workflow_run_id=? "
+                      "AND status='completed' GROUP BY node_id")
+            params = (wid,)
+        elif refs:
+            source = ("SELECT (SELECT max(id) FROM workflow_entries WHERE workflow_run_id=? "
+                      "AND node_id=i.value AND status='completed') FROM json_each(?) i")
+            params = (wid, packed(refs))
+        else:
+            source, params = "", ()
+        if not source and not previous:
+            return []
+        if previous:
+            source += (" UNION ALL " if source else "") + "SELECT ?"
+            params += (previous,)
+        records = {r["id"]: r for r in db.execute(
+            "SELECT id,node_id,event_id,result,outcome,edge_id,route_actor,route_reason,handoff "
+            f"FROM workflow_entries WHERE id IN ({source}) ORDER BY id", params)}
+        latest = {r["node_id"]: r["id"] for r in records.values()}
+        if followup:
+            refs = dict.fromkeys([*refs, *latest])
+        selected = [latest[ref] for ref in refs if ref in latest]
+        implicit = previous if previous and previous not in selected else None
+        if implicit:
+            selected.append(implicit)
+        inputs = []
+        for eid in selected:
+            record = records[eid]
+            item = dict(node_id=record["node_id"], entry_id=eid, text=record["result"], outcome=record["outcome"])
+            if eid != implicit:
+                item["event_id"] = record["event_id"]
+            if eid == previous:
+                item.update({k: record[k] for k in ("edge_id", "route_actor", "route_reason", "handoff") if record[k]})
+            elif record["route_actor"] == "user" and record["handoff"]:
+                # A manual gate has no message body with the user's acceptance criteria.
+                item.update(route_actor="user", handoff=record["handoff"])
+            inputs.append(item)
+        return inputs
+
     def enter(self, db, wid, nid, previous, *, followup=False):
         run = db.execute("SELECT r.*,s.id AS workflow_id FROM workflow_runs r JOIN workflow_sessions s USING(room_id) "
                          "WHERE r.id=?", (wid,)).fetchone()
@@ -609,24 +680,7 @@ class Workflows:
             completion.workflow(db, run, snap, previous)
             return
         members = list(node["agents"])
-        inputs = []
-        upstream = list(node["inputs"])
-        if followup:
-            upstream.extend(n[0] for n in db.execute(
-                "SELECT node_id FROM workflow_entries WHERE workflow_run_id=? AND status='completed' "
-                "GROUP BY node_id ORDER BY max(id)", (wid,)))
-        for ref in dict.fromkeys(upstream):
-            record = db.execute("SELECT * FROM workflow_entries WHERE workflow_run_id=? AND node_id=? AND status='completed' ORDER BY id DESC LIMIT 1",
-                                (wid, ref)).fetchone()
-            if record:
-                inputs.append(dict(node_id=ref, entry_id=record["id"], event_id=record["event_id"],
-                                   text=record["result"], outcome=record["outcome"]))
-        if previous:
-            record = db.execute("SELECT * FROM workflow_entries WHERE id=?", (previous,)).fetchone()
-            if not any(i["entry_id"] == previous for i in inputs):
-                inputs.append(dict(node_id=record["node_id"], entry_id=previous, text=record["result"], outcome=record["outcome"]))
-            item = next(i for i in inputs if i["entry_id"] == previous)
-            item.update({k: record[k] for k in ("edge_id", "route_actor", "route_reason", "handoff") if record[k]})
+        inputs = self.entry_inputs(db, wid, node["inputs"], previous, followup)
         if node.get("exclude_previous_writer"):
             writers = self.previous_writers(db, wid)
             members = [m for m in members if m not in writers]
@@ -938,7 +992,8 @@ class Workflows:
         if reply.strip().endswith("[[ASK_USER]]") and task.get("settings", {}).get("ask_user"):
             return None
         pending = [json.loads(r[0]) for r in db.execute(
-            "SELECT receipt FROM workflow_calls WHERE task_id=? AND status='started'", (task["id"],))]
+            "SELECT receipt FROM workflow_calls WHERE entry_id=? AND task_id=? AND status='started'",
+            (entry["id"], task["id"]))]
         if pending and db.execute("UPDATE runs SET params=json_set(params,'$._checking_tools',1) WHERE id=? "
                                   "AND json_extract(params,'$._checking_tools') IS NULL", (task["id"],)).rowcount:
             return ("下列调用没有结束回执。请先核对工具记录或实际文件，仅补做未生效的工作，再报告结果。\n" +
@@ -988,8 +1043,8 @@ class Workflows:
                 or reason != availability_error(task["error"] or "") or task["disposition"]
                 or task["id"] <= (room["pause_through"] or 0) or blocked_writer(db, rid)
                 or workflow_recovery.task_alive(task) or db.execute(
-                    "SELECT 1 FROM workflow_calls WHERE task_id=? AND status IN ('started','denied') LIMIT 1",
-                    (task["id"],)).fetchone()):
+                    "SELECT 1 FROM workflow_calls WHERE entry_id=? AND task_id=? AND status IN ('started','denied') LIMIT 1",
+                    (eid, task["id"])).fetchone()):
             return False
         entry, flow, snap, node = self.context(db, eid)
         if (flow["current_entry_id"] != eid or flow["status"] not in ("running", "waiting_human")

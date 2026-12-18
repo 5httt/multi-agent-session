@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 from backend.agents import antigravity, drivers
 from backend.agents.drivers import gemini_home
+from backend.paths import RUNTIME
 
 
 READY_LOGINS = ("logged_in", "configured")
@@ -118,7 +119,7 @@ def _login(actor, argv):
 def _gemini_core(argv, script, *args, input_text=None, with_settings=False):
     entry = Path(argv[-1]).resolve()
     if entry.suffix.lower() != ".js":
-        entry = drivers.ROOT / ".runtime/node_modules/@google/gemini-cli/bundle/gemini.js"
+        entry = drivers.ROOT / RUNTIME / "node_modules/@google/gemini-cli/bundle/gemini.js"
     source = entry.read_text("utf8")
     core = re.search(r'["\']\./(dist-[\w-]+\.js)["\']', source)
     node = shutil.which("node")

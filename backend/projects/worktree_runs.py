@@ -43,8 +43,12 @@ def clean(cwd):
         raise ValueError("请先处理项目目录中的未提交变更")
 
 
+def worktree_path(root, rid, run_id):
+    return root / "worktrees" / rid / str(run_id)
+
+
 def checkout(root, cwd, rid, run_id, baseline):
-    path = root / "worktrees" / rid / str(run_id)
+    path = worktree_path(root, rid, run_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     branch = f"room/{rid}/{run_id}"
     if not path.exists():
@@ -64,7 +68,7 @@ def commit(path):
 def integrate(root, cwd, rid, contract, baseline, tips, *, resume=False):
     current = head(cwd)
     if current != baseline:
-        staging = root / "worktrees" / rid / f"merge-{contract}"
+        staging = worktree_path(root, rid, f"merge-{contract}")
         if (resume and staging.is_dir() and head(staging) == current
                 and git(staging, "branch", "--show-current") == f"room/{rid}/merge-{contract}"
                 and all(git(staging, "merge-base", current, tip) == tip for tip in tips)):

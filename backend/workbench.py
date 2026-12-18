@@ -8,10 +8,11 @@ import time
 import uuid
 from concurrent.futures import Future
 from contextlib import contextmanager
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from backend.agents import antigravity, drivers, runner_catalog
+from backend.paths import WORKSPACES, portable_name, resolved_folder, same_folder
 from backend.projects import chat_index, project_sync
 from backend.projects.folder_picker import choose_directory
 
@@ -60,16 +61,7 @@ def label(value, kind):
 
 
 def project_name(value):
-    if (
-        not isinstance(value, str)
-        or not re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]{1,60}', value)
-        or value.rstrip(" .") != value
-        or (
-            os.path.isreserved(value)
-            if hasattr(os.path, "isreserved")
-            else PureWindowsPath(value).is_reserved()
-        )
-    ):
+    if not portable_name(value, 60):
         raise ApiError(400, "项目名必须是有效的单个目录名（最多 60 字）。")
     return value
 
@@ -79,28 +71,8 @@ def absolute_folder(value):
         raise ApiError(400, "需要文件夹的绝对路径")
     try:
         return resolved_folder(value)
-    except OSError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise ApiError(400, "无法解析文件夹路径") from exc
-
-
-def resolved_folder(value):
-    path = Path(value).resolve()
-    if os.name == "nt" and str(path).startswith("\\\\?\\"):
-        tail = str(path)[4:]
-        if tail.upper().startswith("UNC\\"):
-            return Path("\\\\" + tail[4:])
-        if PureWindowsPath(tail).drive.endswith(":"):
-            return Path(tail)
-    return path
-
-
-def same_folder(work, stored):
-    if work == Path(stored):
-        return True
-    try:
-        return work.samefile(stored)
-    except OSError:
-        return False
 
 
 def browse_folders(data):
@@ -129,13 +101,14 @@ def insert_project(db, pid, name, path, servers):
 
 
 def migrate(db, root):
+    db.execute("CREATE INDEX IF NOT EXISTS project_rooms ON rooms(project_id)")
     db.executemany(
         "INSERT OR IGNORE INTO agents(id,name,runner,core) VALUES(?,?,?,1)",
         [(a, a.upper() if a == "gpt" else a.capitalize(), a) for a in chat_index.ACTORS],
     )
     for r in db.execute("SELECT * FROM rooms WHERE project_id IS NULL").fetchall():
         pid = uuid.uuid4().hex
-        work = root / "workspaces" / r["id"] / (r["project_dir"] or "")
+        work = root / WORKSPACES / r["id"] / (r["project_dir"] or "")
         insert_project(db, pid, r["project_dir"] or r["title"], work, {})
         db.execute("UPDATE rooms SET project_id=? WHERE id=?", (pid, r["id"]))
 
@@ -493,39 +466,42 @@ class Workbench:
                 raise ApiError(400, "git_url 需要 HTTPS、SSH 地址或本机仓库绝对路径")
         servers = project_sync.check_servers(data.get("mcp_servers", {}))
         data_root = self.service.root
-        work = directory or (parent or data_root / "workspaces" / (rid if legacy else pid)) / name
+        work = directory or (parent or data_root / WORKSPACES / (rid if legacy else pid)) / name
         if directory or parent:
-            home = Path.home().resolve()
+            home = resolved_folder(Path.home())
+            gemini = resolved_folder(runner_catalog.gemini_home())
             config_dirs = (
-                runner_catalog.gemini_home(),
-                Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude"),
-                Path(os.environ.get("CODEX_HOME") or home / ".codex"),
+                gemini,
+                resolved_folder(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude"),
+                resolved_folder(os.environ.get("CODEX_HOME") or home / ".codex"),
             )
             if (
-                work in (Path(work.anchor), home, runner_catalog.gemini_home().resolve().parent)
-                or any(work.is_relative_to(d.resolve()) for d in config_dirs)
+                work in (Path(work.anchor), home, gemini.parent)
+                or any(work.is_relative_to(d) for d in config_dirs)
             ):
                 raise ApiError(400, "请选择具体的项目文件夹，不能使用磁盘根目录、用户主目录或 CLI 全局配置目录。")
             if data_root.is_relative_to(work) and work != data_root.parent:
                 raise ApiError(400, "所选目录覆盖了工作台服务数据，请选择具体的项目文件夹。")
         with self.creating:
+            exists = work.exists()
             with self.service.condition:
-                existing = next(
-                    (p["id"] for p in self.db.execute("SELECT id,path FROM projects") if same_folder(work, p["path"])),
-                    None,
-                )
+                row = self.db.execute("SELECT id FROM projects WHERE path=?", (str(work),)).fetchone()
+                aliases = self.db.execute("SELECT id,path FROM projects").fetchall() if exists and not row else ()
+            # Older databases may store aliases or a different drive spelling.
+            # Keep filesystem lookups on slow volumes outside the dispatch lock.
+            existing = row[0] if row else next((key for key, stored in aliases if same_folder(work, stored)), None)
             if (directory or parent) and work.is_relative_to(data_root):
-                if not (existing and work.is_relative_to(data_root / "workspaces")):
+                if not (existing and work.is_relative_to(data_root / WORKSPACES)):
                     raise ApiError(400, "该文件夹位于工作台服务数据目录中，请选择项目文件夹。")
             if existing:
                 if open_existing:
                     return dict(self.sync(existing, {}, activate=True), created=False)
                 raise ApiError(409, "此目录已经属于一个项目，可选择已有文件夹打开。")
-            if parent and (work.exists() or work.is_symlink()):
+            if parent and (exists or work.is_symlink()):
                 raise ApiError(409, "父文件夹下已有同名项目，请选择已有文件夹或更改名称。")
-            if work.exists() and not work.is_dir():
+            if exists and not work.is_dir():
                 raise ApiError(400, "项目位置必须是目录")
-            fresh = not work.exists() or not any(work.iterdir())
+            fresh = not exists or not any(work.iterdir())
             if url and not fresh:
                 raise ApiError(409, "克隆目标需要一个空目录")
             if not legacy:
@@ -713,15 +689,13 @@ class Workbench:
                     values["effort"] = "xhigh"
         return values
 
-    def settings(self, pid, runner, rid=None):
-        member = self.db.execute(
-            "SELECT overrides FROM project_members WHERE project_id=? AND runner=?", (pid, runner)
+    def member_settings(self, pid, runner, rid=None):
+        layers = self.db.execute(
+            "SELECT p.overrides,c.overrides FROM project_members p LEFT JOIN chat_settings c "
+            "ON c.runner=p.runner AND c.room_id=? WHERE p.project_id=? AND p.runner=?", (rid, pid, runner)
         ).fetchone()
-        project = self._canonical(runner, json.loads(member[0]))
-        row = self.db.execute(
-            "SELECT overrides FROM chat_settings WHERE room_id=? AND runner=?", (rid, runner)
-        ).fetchone()
-        chat = self._canonical(runner, json.loads(row[0])) if row else {}
+        project = self._canonical(runner, json.loads(layers[0]))
+        chat = self._canonical(runner, json.loads(layers[1])) if layers[1] else {}
         profile = self._canonical(runner, self._agent(chat.get("agent_id", project.get("agent_id", runner))))
         result = {"agent_id": profile["id"], "role_prompt": profile["role_prompt"]}
         result["sources"] = {}
@@ -730,7 +704,10 @@ class Workbench:
             result["sources"][field] = (
                 "chat" if field in chat else "project" if field in project else "agent"
             )
-        return self._canonical(runner, result)
+        return self._canonical(runner, result), chat if rid else project
+
+    def settings(self, pid, runner, rid=None):
+        return self.member_settings(pid, runner, rid)[0]
 
     def validate_settings(self, runner, config):
         model, effort = config["model"], config["effort"]
@@ -807,11 +784,11 @@ class Workbench:
             rid = key if kind == "chats" else None
             pid = self.service.find(db, rid)["project_id"] if rid else self._project(key)["id"]
             table, column = ("chat_settings", "room_id") if rid else ("project_members", "project_id")
-            row = db.execute(
-                f"SELECT overrides FROM {table} WHERE {column}=? AND runner=?", (key, runner)
-            ).fetchone()
-            overrides = self._canonical(runner, json.loads(row[0])) if row else {}
             if patch is not None:
+                row = db.execute(
+                    f"SELECT overrides FROM {table} WHERE {column}=? AND runner=?", (key, runner)
+                ).fetchone()
+                overrides = self._canonical(runner, json.loads(row[0])) if row else {}
                 fields(patch, ("agent_id", "model", "effort"))
                 for field, value in patch.items():
                     if value is None:
@@ -830,30 +807,28 @@ class Workbench:
                 if "agent_id" in patch:
                     scope = "id" if rid else "project_id"
                     db.execute(f"UPDATE rooms SET native_index_title=NULL WHERE {scope}=?", (key,))
-            resolved = self.settings(pid, runner, rid)
+            resolved, overrides = self.member_settings(pid, runner, rid)
             if patch is not None:
                 requested = patch.get("effort")
                 self.validate_settings(runner, dict(resolved, effort=requested) if requested not in (None, "auto") else resolved)
             member = {"runner": runner, "overrides": overrides, "settings": resolved}
             if rid:
-                if not db.execute("SELECT 1 FROM chat_participants WHERE room_id=? AND id=? AND removed=0",
-                                  (rid, runner)).fetchone():
+                seats = self.service.framework.seat_rows(db, rid, runner)
+                if not seats:
                     raise ApiError(404, "本群没有该席位")
                 active = db.execute(
                     "SELECT * FROM chats WHERE room_id=? AND actor=? AND active=1", (rid, runner)
                 ).fetchone()
                 active = chat_index.binding(active, self.gemini_mode == "account") if active else None
-                last = db.execute(
-                    "SELECT status FROM runs WHERE room_id=? AND actor=? ORDER BY id DESC LIMIT 1",
-                    (rid, runner),
-                ).fetchone()
-                member.update(
-                    binding_id=active["id"] if active else None,
+                member.update(self.binding_status(active, seats[0]["status"]))
+            return member
+
+    @staticmethod
+    def binding_status(active, status):
+        return dict(binding_id=active["id"] if active else None,
                     native_session_id=active["native"] if active else None,
                     native_client=active["native_client"] if active else None,
-                    status=last[0] if last and last[0] != "completed" else "idle",
-                )
-            return member
+                    status=status if status != "completed" else "idle")
 
     def save_agent(self, data, aid=None):
         fields(
@@ -1134,11 +1109,10 @@ class Workbench:
                 "SELECT id,name,path,folder_id,library_deleting FROM projects ORDER BY rowid")]
             folders = [dict(r) for r in self.db.execute(
                 "SELECT id,name,project_id FROM sidebar_folders ORDER BY name,id")]
-            approvals = set()
-            for seq in self.service.framework.native_approvals:
-                row = self.db.execute("SELECT room_id FROM events WHERE id=? AND visibility!='private'", (seq,)).fetchone()
-                if row:
-                    approvals.add(row[0])
+            pending = self.service.framework.native_approvals
+            approvals = {row[0] for row in self.db.execute(
+                "SELECT room_id FROM events WHERE id IN (SELECT value FROM json_each(?)) AND visibility!='private'",
+                (json.dumps(list(pending)),))} if pending else set()
             chats = []
             for row in self.db.execute("""
                 SELECT c.id,c.title,c.phase,c.project_id,c.folder_id,c.library_deleting,
@@ -1164,6 +1138,37 @@ class Workbench:
                 chat["busy"] = bool(row["busy"] or row["workflow_status"] in ("running", "stopping"))
                 chats.append(chat)
             return dict(projects=projects, folders=folders, chats=chats)
+
+    def chat(self, room, after=None):
+        from backend.framework import proposals
+
+        rid = room["id"]
+        snap = self.service.room_snapshot(room, after)
+        for turn in snap["runs"]:
+            turn["binding_id"] = turn.pop("chat_id")
+            turn["chat_id"] = rid
+        participants, profiles = self.service.framework.participant_views(self.db, room)
+        active = {row["actor"]: row for row in snap["chats"] if row["active"]}
+        members = []
+        for seat in participants:
+            runner = seat["id"]
+            if runner == seat["agent_id"] and runner in profiles:
+                settings, overrides = profiles[runner]
+                members.append(dict(runner=runner, overrides=overrides, settings=settings,
+                                    **self.binding_status(active.get(runner), seat["status"])))
+        return dict(
+            chat=snap["room"],
+            native_issues=self.chat_native_issues(snap["room"]) if not after and not any(
+                e["kind"] not in ("delta", "reasoning_delta") for e in snap["events"]
+            ) else {},
+            members=members,
+            participants=participants,
+            proposals=proposals(self.db, rid),
+            bindings=snap["chats"],
+            events=snap["events"],
+            runs=snap["runs"],
+            attachment_deliveries=snap["attachment_deliveries"],
+        )
 
     def route(self, method, path, data, *, after=None):
         parts = path.strip("/").split("/")
@@ -1217,29 +1222,7 @@ class Workbench:
                 )
             case "GET", ["chats", rid]:
                 with self.service.condition:
-                    snap = self.service.snapshot(rid, after=after)
-                    for turn in snap["runs"]:
-                        turn["binding_id"] = turn.pop("chat_id")
-                        turn["chat_id"] = rid
-                    participants = self.service.framework.seat(
-                        self.db, self.service.find(self.db, rid), "GET", None, {}
-                    )["participants"]
-                    return 200, dict(
-                        chat=snap["room"],
-                        native_issues=self.chat_native_issues(snap["room"]) if not after and not any(
-                            e["kind"] not in ("delta", "reasoning_delta") for e in snap["events"]
-                        ) else {},
-                        members=[self.member("chats", rid, p["id"]) for p in participants
-                                 if p["id"] == p["agent_id"] and p["id"] in chat_index.ACTORS],
-                        participants=participants,
-                        proposals=self.service.framework.route("GET", f"/api/chats/{rid}/proposals", {})[1][
-                            "proposals"
-                        ],
-                        bindings=snap["chats"],
-                        events=snap["events"],
-                        runs=snap["runs"],
-                        attachment_deliveries=snap["attachment_deliveries"],
-                    )
+                    return 200, self.chat(self.service.find(self.db, rid), after)
             case "POST", ["chats", rid, "messages"]:
                 return 200, self.service.post(
                     rid, {"text": data.get("text"), "client_id": data.get("client_request_id")}

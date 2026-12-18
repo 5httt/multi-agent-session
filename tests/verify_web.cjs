@@ -76,6 +76,12 @@ async function verifyDownloads(page) {
       await page.screenshot({ path: path.join(cfg.screenshots, name + '.png'), animations:'disabled' });
     };
     await page.goto(cfg.url);
+    if (cfg.presets) {
+      await require('./verify_presets.cjs')(page, cfg.room, shot);
+      assert.deepEqual(errors, []);
+      console.log('PASS: preset library, graphs, human decision and completion');
+      return;
+    }
     await page.locator('#timeline').getByText('第 30 组已通过。', {exact:false}).first().waitFor();
     await page.waitForSelector('#sse-indicator.live', {state:'attached'});
     console.log(JSON.stringify(await page.evaluate(() => ({

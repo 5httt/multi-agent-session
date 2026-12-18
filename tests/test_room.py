@@ -1382,12 +1382,15 @@ class RoomHTTPTests(unittest.TestCase):
         prior = self.wait_idle()
         self.stop_server()
         with closing(sqlite3.connect(self.root / "rooms.sqlite")) as db, db:
+            db.execute("DROP INDEX project_rooms")
             db.execute("ALTER TABLE rooms DROP COLUMN project_id")
             db.execute("DROP TABLE projects")
             db.execute("DROP TABLE project_members")
         self.start_server()
         now = self.snapshot()
         pid = now["room"]["project_id"]
+        with self.service.condition:
+            self.assertEqual([r[2] for r in self.service.db.execute("PRAGMA index_info(project_rooms)")], ["project_id"])
         self.assertEqual(now["room"]["workspace"], prior["room"]["workspace"])
         self.assertEqual(now["events"], prior["events"])
         self.assertEqual(now["chats"], prior["chats"])
@@ -1436,6 +1439,7 @@ class RoomHTTPTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "rooms.sqlite")) as db, db:
             db.execute("DROP TABLE chats")
             db.execute("ALTER TABLE rooms DROP COLUMN project_dir")
+            db.execute("DROP INDEX project_rooms")
             db.execute("ALTER TABLE rooms DROP COLUMN project_id")
             db.execute("DROP TABLE project_members")
             db.execute("DROP TABLE projects")
@@ -1899,6 +1903,49 @@ class RoomHTTPTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(HTTPError) as exc:
                 self.browser.open(Request(root + path, headers=headers), timeout=3).close()
             self.assertEqual(exc.exception.code, 400)
+
+    def test_static_revalidation_tracks_encoding_and_edits_without_caching_chat(self):
+        folder = self.root / "test-web"
+        (folder / "js").mkdir(parents=True)
+        module = folder / "js" / "demo.js"
+        first = b"export const value = 'demo';\n" * 300
+        module.write_bytes(first)
+
+        def fetch(path, accept="gzip", previous=None):
+            headers = {"Accept-Encoding": accept}
+            if previous:
+                headers["If-None-Match"] = previous
+            try:
+                response = self.browser.open(Request(self.base_url + path, headers=headers), timeout=5)
+            except HTTPError as error:
+                if error.code != 304:
+                    raise
+                response = error
+            with response:
+                return response.status, response.headers, response.read()
+
+        with patch.object(room_app, "WEB_ROOT", folder):
+            status, headers, body = fetch("/js/demo.js")
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-cache")
+            self.assertEqual(headers["Vary"], "Accept-Encoding")
+            self.assertEqual(headers["Content-Encoding"], "gzip")
+            self.assertLess(len(body), len(first))
+            self.assertEqual(gzip.decompress(body), first)
+            tag = headers["ETag"]
+            self.assertTrue(tag)
+            status, headers, body = fetch("/demo.js", previous=tag)
+            self.assertEqual((status, body, headers["ETag"]), (304, b"", tag))
+            status, headers, body = fetch("/demo.js", "gzip;q=0", tag)
+            self.assertEqual((status, body), (200, first))
+            self.assertNotEqual(headers["ETag"], tag)
+            module.write_bytes(first + b"// edit\n")
+            status, headers, body = fetch("/demo.js", previous=tag)
+            self.assertEqual((status, gzip.decompress(body)), (200, module.read_bytes()))
+            self.assertNotEqual(headers["ETag"], tag)
+            status, headers, _ = fetch("/api/chats/" + self.room + "/view", previous=tag)
+            self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+            self.assertIsNone(headers["ETag"])
 
     def test_workbench_web_assets_and_project_instructions(self):
         project = self.request(

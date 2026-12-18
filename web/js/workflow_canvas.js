@@ -500,8 +500,8 @@ export function wouldCreateCycle(graph, sourceId, targetId) {
   }
   const seen = new Set([targetId]);
   const queue = [targetId];
-  while (queue.length) {
-    const cur = queue.shift();
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const cur = queue[cursor];
     if (cur === sourceId) return true;
     for (const nxt of adj.get(cur) || []) {
       if (!seen.has(nxt)) {
@@ -535,8 +535,8 @@ export function autoLayoutGraph(graph, { clearWaypoints = false } = {}) {
     queue.push(r);
   }
   const visitedEdges = new Set();
-  while (queue.length) {
-    const u = queue.shift();
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const u = queue[cursor];
     const uCol = col.get(u);
     for (const v of adj.get(u) || []) {
       const ek = `${u}->${v}`;
@@ -723,7 +723,7 @@ function chooseDefaultHandles(s, t, isLoop) {
   return dx >= 0 ? { sh: 'right', th: 'left' } : { sh: 'left', th: 'right' };
 }
 
-export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = []) {
+export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = [], loopIndex) {
   const s = nodeBoxMetrics(srcNode);
 
   if (!dstNode) {
@@ -767,8 +767,7 @@ export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = []) {
   }
 
   if (isLoop && sh === th && (sh === 'bottom' || sh === 'top')) {
-    const loopEdges = allEdges.filter((e) => isLoopEdge(e) && e.target != null);
-    const loopIdx = Math.max(0, loopEdges.indexOf(edge));
+    const loopIdx = loopIndex ?? Math.max(0, allEdges.filter(e => isLoopEdge(e) && e.target != null).indexOf(edge));
     const dir = sh === 'top' ? -1 : 1;
     const baseY = dir > 0 ? Math.max(s.y + s.h, t.y + t.h) : Math.min(s.y, t.y);
     const archY = baseY + dir * (62 + loopIdx * 34);
@@ -806,6 +805,39 @@ export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = []) {
   const mx = omt * omt * omt * p1.x + 3 * omt * omt * u * c1x + 3 * omt * u * u * c2x + u * u * u * p2.x;
   const my = omt * omt * omt * p1.y + 3 * omt * omt * u * c1y + 3 * omt * u * u * c2y + u * u * u * p2.y;
   return { d, mx, my, isLoop, isPause: false, points: [p1, p2] };
+}
+
+// Limit parallel-curve comparisons to the same pair of nodes. Loop height
+// still follows the order of all return edges in the graph.
+function edgeLayout(nodes, edges) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const pairs = new Map(), geometry = new Map();
+  const pair = e => e.source + '>' + e.target;
+  for (const edge of edges) {
+    const key = pair(edge);
+    if (!pairs.has(key)) pairs.set(key, []);
+    pairs.get(key).push(edge);
+  }
+  let loop = 0;
+  for (const edge of edges) {
+    const index = isLoopEdge(edge) && edge.target != null ? loop++ : 0;
+    const src = byId.get(edge.source);
+    if (src) geometry.set(edge, computeEdgeGeometry(src, byId.get(edge.target), edge, pairs.get(pair(edge)), index));
+  }
+  return {byId, geometry};
+}
+
+function graphBounds(nodes, {byId, geometry}) {
+  const points = nodes.flatMap(n => {
+    const {x,y,w,h} = nodeBoxMetrics(n);
+    return [{x,y}, {x:x+w, y:y+h}];
+  });
+  for (const [edge, geom] of geometry) {
+    const labelWidth = 12 * (resolveEdgeLabel(edge, byId.get(edge.source)).length + 5);
+    points.push(...geom.points, {x:geom.mx - labelWidth/2, y:geom.my - 16}, {x:geom.mx + labelWidth/2, y:geom.my + 16});
+  }
+  const xs = points.map(p => p.x), ys = points.map(p => p.y);
+  return {minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys)};
 }
 
 function normalizeGraph(raw) {
@@ -1303,18 +1335,8 @@ function fitCanvasToGraph() {
   if (!nodes.length) return;
   const sw = stage?.clientWidth || 780;
   const sh = stage?.clientHeight || 420;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const n of nodes) {
-    const b = nodeBoxMetrics(n);
-    minX = Math.min(minX, b.x);
-    minY = Math.min(minY, b.y);
-    maxX = Math.max(maxX, b.x + b.w);
-    maxY = Math.max(maxY, b.y + b.h);
-  }
-  const pad = 64;
+  const {minX, minY, maxX, maxY} = graphBounds(nodes, edgeLayout(nodes, display.graph.edges));
+  const pad = 32;
   const gw = Math.max(200, maxX - minX + pad * 2);
   const gh = Math.max(160, maxY - minY + pad * 2);
   const zoom = Math.min(1.02, Math.max(0.55, Math.min(sw / gw, sh / gh)));
@@ -1422,7 +1444,7 @@ function openWorkflowLibraryModal() {
       .map((w) => {
         const isCurrent = wf.draftGraph.source_workflow_id === w.id;
         const scopeTag = w.builtin
-          ? '<span class="pill proposal">系统推荐</span>'
+          ? `<span class="pill proposal">系统推荐${w.category ? " · " + escapeHtml(w.category) : ""}</span>`
           : w.scope === 'project'
             ? `<span class="pill">项目 · ${escapeHtml(projNameById.get(w.project_id) || '当前项目')}</span>`
             : '<span class="pill stance-agree">全局复用</span>';
@@ -2393,8 +2415,8 @@ function activeDisplayGraph() {
   };
 }
 
-function renderEdgesSvgHtml(displayNodes, edges, { errors, loopCounts, selectedEdgeId, readonly, markerId = 'wf-arr', run }) {
-  const byId = new Map(displayNodes.map((n) => [n.id, n]));
+function renderEdgesSvgHtml(displayNodes, edges, { errors, loopCounts, selectedEdgeId, readonly, markerId = 'wf-arr', run, layout }) {
+  const {byId, geometry} = layout || edgeLayout(displayNodes, edges);
   const errEdges = new Set((errors || []).filter((e) => e.edge_id).map((e) => e.edge_id));
   const taken = new Map();
   for (const e of run?.entries || []) {
@@ -2407,8 +2429,7 @@ function renderEdgesSvgHtml(displayNodes, edges, { errors, loopCounts, selectedE
     .map((edge) => {
       const src = byId.get(edge.source);
       if (!src) return '';
-      const dst = edge.target ? byId.get(edge.target) : null;
-      const geom = computeEdgeGeometry(src, dst, edge, edges);
+      const geom = geometry.get(edge);
       const isSel = selectedEdgeId === edge.id;
       const isErr = errEdges.has(edge.id);
       const baseLbl = resolveEdgeLabel(edge, src);
@@ -3253,7 +3274,7 @@ function renderFloatingMenuHtml() {
     </div>`;
   }
   if (m.kind === 'spawn') {
-    const quickMods = ['implement', 'parallel_implement', 'review', 'quick_review', 'discussion', 'approval']
+    const quickMods = ['implement', 'parallel_implement', 'inspect', 'review', 'quick_review', 'discussion', 'approval']
       .map((id) => wf.modulesById.get(id))
       .filter(Boolean);
     return `
@@ -3318,21 +3339,11 @@ export function workflowOverviewHtml(run) {
   const graph = positionedGraph(run.graph);
   const nodes = workflowNodes(graph, run);
   if (!nodes.length) return '';
-  const byId = new Map(nodes.map(n => [n.id, n]));
-  const points = nodes.flatMap(n => {
-    const {x,y,w,h} = nodeBoxMetrics(n);
-    return [{x,y}, {x:x+w, y:y+h}];
-  });
-  for (const edge of graph.edges) {
-    const src = byId.get(edge.source);
-    if (!src) continue;
-    const geom = computeEdgeGeometry(src, byId.get(edge.target), edge, graph.edges);
-    const labelWidth = 12 * (resolveEdgeLabel(edge, src).length + 5);
-    points.push(...geom.points, {x:geom.mx - labelWidth/2, y:geom.my - 16}, {x:geom.mx + labelWidth/2, y:geom.my + 16});
-  }
-  const x = Math.min(...points.map(p => p.x)) - 24, y = Math.min(...points.map(p => p.y)) - 24;
-  const width = Math.max(...points.map(p => p.x)) - x + 24, height = Math.max(...points.map(p => p.y)) - y + 24;
-  const edges = renderEdgesSvgHtml(nodes, graph.edges, {readonly:true, run, loopCounts:run.loop_counts || {}, markerId:'overview-arr'});
+  const layout = edgeLayout(nodes, graph.edges);
+  const {minX, minY, maxX, maxY} = graphBounds(nodes, layout);
+  const x = minX - 24, y = minY - 24;
+  const width = maxX - x + 24, height = maxY - y + 24;
+  const edges = renderEdgesSvgHtml(nodes, graph.edges, {readonly:true, run, layout, loopCounts:run.loop_counts || {}, markerId:'overview-arr'});
   const cards = workflowNodeCards(nodes, {readonly:true, run});
   return `<svg class="workflow-overview" aria-label="工作流运行图" viewBox="${x} ${y} ${width} ${height}"
       style="min-width:${Math.round(width * 0.75)}px" width="${width}" height="${height}">
@@ -3484,7 +3495,7 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
   const vp = graph.viewport || { x: 40, y: 40, zoom: 1 };
 
   // Categorize modules cleanly: common built-ins, scoped directory built-ins, user-saved steps
-  const commonBuiltinIds = ['implement', 'parallel_implement', 'discussion', 'review', 'quick_review', 'approval'];
+  const commonBuiltinIds = ['implement', 'parallel_implement', 'discussion', 'inspect', 'review', 'quick_review', 'approval'];
   const scopedBuiltinIds = ['write_frontend', 'write_backend', 'write_fullstack'];
   const commonMods = commonBuiltinIds.map((id) => wf.modulesById.get(id)).filter(Boolean);
   const scopedMods = scopedBuiltinIds.map((id) => wf.modulesById.get(id)).filter(Boolean);

@@ -14,21 +14,23 @@ import time
 import uuid
 import webbrowser
 from contextlib import contextmanager
+from functools import lru_cache
 from http.client import HTTPConnection, HTTPException
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from backend import ROOT as BASE
-from backend import coordination, framework, media, skills, triggers, workbench, workflows
+from backend import ROOT, coordination, framework, media, skills, triggers, workbench, workflows
 from backend.agents import agent_sources, drivers, runner_catalog, skill_reader
 from backend.projects import chat_index, file_library, library, library_storage, workspace_files
+from backend.paths import DEFAULT_DATA, WEB_ROOT, resolved_folder
 from backend.workbench import ApiError
 from backend.room_context import (
     ACTOR,
     LIBRARY_COMMAND,
     NAME,
+    PUBLIC_MESSAGES,
     build_prompt,
     list_messages,
     split_reply,
@@ -36,6 +38,7 @@ from backend.room_context import (
     write_failure,
 )
 
+BASE = ROOT  # Also exposed by the original main.py launcher.
 WORKFLOW_NODE_NAME = """(SELECT coalesce(json_extract(w.snapshot, '$.nodes."' || e.node_id || '".name'), e.node_id)
                          FROM workflow_entries e JOIN workflow_runs w ON w.id=e.workflow_run_id
                          WHERE e.id=runs.workflow_entry_id AND w.room_id=runs.room_id) AS workflow_node_name"""
@@ -103,7 +106,7 @@ def gemini_access_error(run):
 
 class RoomService:
     def __init__(self, root, runner=None, *, native_store=None):
-        self.root = workbench.resolved_folder(root)
+        self.root = resolved_folder(root)
         self.download_key = os.urandom(32)
         self.download_port = None
         self.skill_library = self.root / "skills"
@@ -327,48 +330,16 @@ class RoomService:
 
     def workspace(self, room_id):
         with self.condition:
-            pid = self.find(self.db, room_id)["project_id"]
-            return Path(
-                self.db.execute(
-                    "SELECT path FROM projects WHERE id=?", (pid,)
-                ).fetchone()[0]
-            )
+            row = self.db.execute("SELECT p.path,c.library_deleting FROM rooms c JOIN projects p ON p.id=c.project_id "
+                                  "WHERE c.id=?", (room_id,)).fetchone()
+            if not row:
+                raise ApiError(404, "题目不存在")
+            if row["library_deleting"]:
+                raise ApiError(409, "原生记录正在清理，请从侧栏继续删除")
+            return Path(row["path"])
 
     def file_state(self, cwd):
-        cwd = workbench.resolved_folder(cwd)
-        files = {}
-        skip = {
-            ".git",
-            "node_modules",
-            "__pycache__",
-            ".venv",
-            ".next",
-            "dist",
-            "build",
-            ".pytest_cache",
-            ".mypy_cache",
-            ".ruff_cache",
-            "target",
-            "venv",
-        }
-        for base, dirs, names in os.walk(cwd, followlinks=False):
-            dirs[:] = [
-                d
-                for d in dirs
-                if d not in skip
-                and Path(base) / d != self.root
-                and not (Path(base) / d).is_symlink()
-                and not (Path(base) / d).is_junction()
-            ]
-            for name in names:
-                path = Path(base) / name
-                if path.is_symlink() or not path.is_file():
-                    continue
-                with path.open("rb") as stream:
-                    files[path.relative_to(cwd).as_posix()] = hashlib.file_digest(
-                        stream, "sha256"
-                    ).hexdigest()
-        return files
+        return workspace_files.file_state(cwd, self.root)
 
     def create(self, project_name=None):
         return self.workbench.create_project({"name": project_name}, legacy=True)
@@ -390,8 +361,13 @@ class RoomService:
 
     def snapshot(self, room_id, *, after=None):
         with self.condition:
-            room = dict(self.find(self.db, room_id))
-            room["workspace"] = str(self.workspace(room_id))
+            return self.room_snapshot(self.find(self.db, room_id), after)
+
+    def room_snapshot(self, room, after):
+        with self.condition:
+            room = dict(room)
+            room_id = room["id"]
+            room["workspace"] = self.db.execute("SELECT path FROM projects WHERE id=?", (room["project_id"],)).fetchone()[0]
             room.pop("manifest")
             chats = chat_index.rows(self.db, room_id, self.workbench.gemini_mode == "account")
             room["discussion_configured"] = bool(room["discussion"])
@@ -946,6 +922,17 @@ class RoomService:
                     db.execute(f"UPDATE runs SET {field}=? WHERE id=? AND {field} IS NULL", (stamp, run_id))
         return tick
 
+    @contextmanager
+    def finish_task(self, run, started):
+        # Publish the result and retire its cancellation handle under the same
+        # lock. A client may resume a paused step as soon as the result is visible.
+        with self.tx() as db:
+            yield db
+            db.execute("UPDATE runs SET duration_ms=? WHERE id=?",
+                       (int((time.monotonic() - started) * 1000), run["id"]))
+            self.active.pop(run["id"], None)
+            self.framework.finish_handoff(db, run["room_id"])
+
     def work(self):
         while task := self.claim():
             run, prompt, native, cancel = task
@@ -1093,8 +1080,8 @@ class RoomService:
                                     f"UPDATE chats SET {native_col}=? WHERE id=?",
                                     (session, run["chat_id"]),
                                 )
-                            original = db.execute(
-                                "SELECT actor,text FROM events WHERE room_id=? AND id=? AND kind IN ('user','message')",
+                            original = None if listing else db.execute(
+                                "SELECT actor,text FROM events WHERE room_id=? AND id=? AND " + PUBLIC_MESSAGES,
                                 (rid, mid),
                             ).fetchone()
                             if listing:
@@ -1154,7 +1141,7 @@ class RoomService:
                         for k in before.keys() | after.keys()
                         if before.get(k) != after.get(k)
                     )
-                with self.tx() as db:
+                with self.finish_task(run, started) as db:
                     db.execute(
                         "UPDATE runs SET model_used=coalesce(model_used,?), "
                         "model_source=coalesce(model_source,?), effort_used=? WHERE id=?",
@@ -1197,7 +1184,7 @@ class RoomService:
                         after if before is not None else None,
                     )
             except Exception as exc:
-                with self.tx() as db:
+                with self.finish_task(run, started) as db:
                     if isinstance(exc, drivers.ProcessExitUnknown):
                         self.guard_process_exit(db, run, exc)
                     self.fail(
@@ -1207,14 +1194,6 @@ class RoomService:
                         "needs_review" if isinstance(exc, drivers.ProcessExitUnknown) else "interrupted" if cancel.is_set() else "failed",
                         availability=framework.availability_error(str(exc)),
                     )
-            finally:
-                with self.tx() as db:
-                    db.execute(
-                        "UPDATE runs SET duration_ms=? WHERE id=?",
-                        (int((time.monotonic() - started) * 1000), run["id"]),
-                    )
-                    self.active.pop(run["id"], None)
-                    self.framework.finish_handoff(db, rid)
 
     def fail(self, db, run, error, status="failed", *, review_action_required=False, availability=None):
         if run["participant_id"]:
@@ -1398,12 +1377,22 @@ class RoomService:
 
 
 def instance_id(root):
-    return hashlib.sha256(os.path.normcase(str(workbench.resolved_folder(root))).encode()).hexdigest()
+    return hashlib.sha256(os.path.normcase(str(resolved_folder(root))).encode()).hexdigest()
 
 
 def make_server(service, port=8768):
     setup_key = secrets.token_urlsafe(32)
     instance = instance_id(service.root)
+    web_types = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+                 ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml"}
+
+    @lru_cache(maxsize=64)
+    def static_body(asset, version, compress):
+        # The stat version invalidates cached representations on edit or replacement.
+        body = asset.read_bytes()
+        if compress:
+            body = gzip.compress(body, compresslevel=5, mtime=0)
+        return body, '"' + hashlib.sha256(body).hexdigest() + '"'
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -1419,19 +1408,30 @@ def make_server(service, port=8768):
             if not value or not value.value.isascii() or not secrets.compare_digest(value.value, service.library_owner):
                 raise ApiError(403, "首次管理资料库，请从服务启动时显示的工作台链接打开本页")
 
-        def send_payload(
-            self, status, value, content_type="application/json; charset=utf-8", headers=None
-        ):
+        def accepts_gzip(self):
+            for value in self.headers.get("Accept-Encoding", "").lower().split(","):
+                name, _, param = value.partition(";")
+                if name.strip() == "gzip":
+                    if not param:
+                        return True
+                    try:
+                        return 0 < float(param.strip().removeprefix("q=")) <= 1
+                    except ValueError:
+                        return False
+            return False
+
+        def send_payload(self, status, value, content_type="application/json; charset=utf-8",
+                         headers=None, *, cache="no-store"):
             if not isinstance(value, bytes):
-                value = json.dumps(value, ensure_ascii=False).encode()
-                if (len(value) >= 4096 and urlsplit(self.path).path.endswith("/view")
-                        and "gzip" in (v.strip() for v in self.headers.get("Accept-Encoding", "").split(","))):
+                value = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+                if len(value) >= 4096 and urlsplit(self.path).path.endswith("/view") and self.accepts_gzip():
                     value = gzip.compress(value, compresslevel=1)
                     headers = {**(headers or {}), "Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(value)))
-            self.send_header("Cache-Control", "no-store")
+            if status != 304:
+                self.send_header("Content-Length", str(len(value)))
+            self.send_header("Cache-Control", cache)
             self.send_header("X-Content-Type-Options", "nosniff")
             for key, val in (headers or {}).items():
                 self.send_header(key, val)
@@ -1446,7 +1446,8 @@ def make_server(service, port=8768):
             alt = f"localhost:{self.server.server_port}"
             if self.headers.get("Host") not in (addr, alt):
                 raise ApiError(403, "仅允许本机访问")
-            path = urlsplit(self.path).path
+            url = urlsplit(self.path)
+            path = url.path
             if self.headers.get("Authorization", "").startswith("Bearer wb-file-") and not path.startswith("/api/file-downloads/"):
                 raise ApiError(403, "运行下载凭据仅能读取对应文件")
             if self.command == "GET" and path == "/api/clock":
@@ -1457,7 +1458,7 @@ def make_server(service, port=8768):
             upload = re.fullmatch(r"/api/chats/([a-f0-9]{32})/attachments", path)
             library_route = re.fullmatch(r"/api/projects/([a-f0-9]{32})/file-library/(files|access)(?:/([a-f0-9]{32}))?", path)
             storage_route = re.fullmatch(r"/api/file-library/(root|tree)", path)
-            query = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
+            query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             if self.command == "GET" and path == "/" and "library_setup" in query:
                 key = query["library_setup"]
                 if not key.isascii() or not secrets.compare_digest(key, setup_key):
@@ -1585,29 +1586,27 @@ def make_server(service, port=8768):
                         else service.snapshot(match[1])
                     ),
                 )
-            if not post and not path.startswith("/api/"):
+            if self.command == "GET" and not path.startswith("/api/"):
                 rel = "index.html" if path == "/" else path.lstrip("/")
                 # Older pages request the JavaScript modules at the root URL.
                 if "/" not in rel and rel.endswith(".js"):
                     rel = "js/" + rel
-                web_root = (BASE / "web").resolve()
+                web_root = WEB_ROOT.resolve()
                 asset = (web_root / rel).resolve()
-                mimes = {
-                    ".html": "text/html; charset=utf-8",
-                    ".css": "text/css; charset=utf-8",
-                    ".js": "application/javascript; charset=utf-8",
-                    ".svg": "image/svg+xml",
-                }
-                if (
-                    asset.is_relative_to(web_root)
-                    and asset.is_file()
-                    and not asset.is_symlink()
-                    and asset.suffix.lower() in mimes
-                    and not any(p.startswith(".") for p in asset.relative_to(web_root).parts)
-                ):
-                    return self.send_payload(
-                        200, asset.read_bytes(), mimes[asset.suffix.lower()]
-                    )
+                mime = web_types.get(asset.suffix.lower())
+                if (mime and asset.is_relative_to(web_root) and asset.is_file()
+                        and not any(p.startswith(".") for p in asset.relative_to(web_root).parts)):
+                    info = asset.stat()
+                    version = info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+                    compress = info.st_size >= 1024 and self.accepts_gzip()
+                    body, tag = static_body(asset, version, compress)
+                    headers = {"ETag": tag, "Vary": "Accept-Encoding"}
+                    if compress:
+                        headers["Content-Encoding"] = "gzip"
+                    tags = self.headers.get("If-None-Match", "").split(",")
+                    if any(t.strip().removeprefix("W/") in (tag, "*") for t in tags):
+                        return self.send_payload(304, b"", mime, headers, cache="no-cache")
+                    return self.send_payload(200, body, mime, headers, cache="no-cache")
             raise ApiError(404, "未找到")
 
         def events(self, rid, after, participant):
@@ -1707,9 +1706,9 @@ def open_existing(port, data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="本地多 agent 答辩室")
-    parser.add_argument("--port", type=int, default=8768)
-    parser.add_argument("--data", type=Path, default=BASE / ".room-data")
+    parser = argparse.ArgumentParser(description="Agent Workbench · 本机多 Agent 群聊与工作流")
+    parser.add_argument("--port", type=int, default=8768, help="本机端口，默认 8768。设为 0 由系统分配")
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="存档目录，默认使用工作台根目录下的 .room-data")
     parser.add_argument("--open", action="store_true", help="在浏览器打开工作台，同一服务已启动时直接复用")
     args = parser.parse_args()
     if args.open and args.port and open_existing(args.port, args.data):

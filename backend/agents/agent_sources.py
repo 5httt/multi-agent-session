@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from backend.agents import antigravity, drivers, installations, model_providers as api, pi_provider, runner_catalog
+from backend.paths import resolved_folder
 from backend.projects import chat_index
 from backend.workbench import ApiError, fields, label
 
@@ -137,9 +138,12 @@ def discovered(work=None, directory=None):
                                   status="installed", runnable=False, detail="已找到命令行程序，工作台尚未适配其会话协议。"))
                 break
     for item in found:
+        identity = [item["kind"], item["path"], item["name"]]
+        if item["kind"] == "acp":
+            info = Path(item["path"]).stat()
+            identity.extend((info.st_mtime_ns, info.st_size))
         item["candidate_id"] = hashlib.sha256(
-            json.dumps([item["kind"], item["path"], item["name"]] + (
-                [Path(item["path"]).stat().st_mtime_ns, Path(item["path"]).stat().st_size] if item["kind"] == "acp" else [])).encode()
+            json.dumps(identity).encode()
         ).hexdigest()[:32]
     by_path = {Path(i["path"]): i for i in found if i["kind"] == "acp"}
     for item in found:
@@ -186,6 +190,19 @@ def read_profile(item):
 def native_sessions(work, accounts=()):
     """Read only project metadata, never return transcript contents or credential records."""
     result = {}
+    work = resolved_folder(work)
+    matches = {str(work): True}
+
+    def in_project(cwd):
+        if not isinstance(cwd, str) or not cwd:
+            return False
+        if cwd not in matches:
+            try:
+                matches[cwd] = resolved_folder(cwd) == work
+            except (OSError, RuntimeError, ValueError):
+                matches[cwd] = False
+        return matches[cwd]
+
     homes = [
         ("claude", Path(os.getenv("CLAUDE_CONFIG_DIR", Path.home() / ".claude")), None),
         ("gpt", Path(os.getenv("CODEX_HOME", Path.home() / ".codex")), None),
@@ -201,10 +218,10 @@ def native_sessions(work, accounts=()):
         if a["config_dir"]
     )
 
-    def record(runner, sid, path, account):
+    def record(runner, sid, path, account, updated=None):
         if isinstance(sid, str) and re.fullmatch(r"[\da-fA-F-]{36}", sid):
             result[runner, sid, account] = dict(
-                runner=runner, native=sid, account_id=account, updated_at=path.stat().st_mtime
+                runner=runner, native=sid, account_id=account, updated_at=path.stat().st_mtime if updated is None else updated
             )
 
     for runner, home, account in homes:
@@ -217,7 +234,7 @@ def native_sessions(work, accounts=()):
                         for line in stream:
                             cwd = json.loads(line).get("cwd")
                             if cwd:
-                                if Path(cwd).resolve() == work:
+                                if in_project(cwd):
                                     record(runner, f.stem, f, account)
                                 break
                 except (OSError, ValueError, AttributeError):
@@ -226,9 +243,10 @@ def native_sessions(work, accounts=()):
             for f in home.glob("state_*.sqlite"):
                 try:
                     with closing(sqlite3.connect(f.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                        updated = f.stat().st_mtime
                         for sid, cwd in db.execute("SELECT id,cwd FROM threads"):
-                            if cwd and Path(cwd.removeprefix("\\\\?\\")).resolve() == work:
-                                record(runner, sid, f, account)
+                            if in_project(cwd):
+                                record(runner, sid, f, account, updated)
                 except (OSError, ValueError, sqlite3.Error):
                     pass
             for f in (home / "sessions").glob("*/*/*/*.jsonl"):
@@ -236,20 +254,16 @@ def native_sessions(work, accounts=()):
                     with f.open(encoding="utf8") as stream:
                         packet = json.loads(stream.readline(200000))
                     meta = packet.get("payload", {})
-                    if (
-                        packet.get("type") == "session_meta"
-                        and meta.get("cwd")
-                        and Path(meta["cwd"]).resolve() == work
-                    ):
+                    if packet.get("type") == "session_meta" and isinstance(meta, dict) and in_project(meta.get("cwd")):
                         record(runner, meta.get("id"), f, account)
-                except (OSError, ValueError):
+                except (OSError, ValueError, AttributeError):
                     continue
         else:
             digest = hashlib.sha256(str(work).encode()).hexdigest()
             for directory in (home / "tmp").glob("*"):
                 origin = directory / ".project_root"
                 if directory.name != digest and not (
-                    origin.is_file() and Path(origin.read_text("utf-8-sig").strip()).resolve() == work
+                    origin.is_file() and in_project(origin.read_text("utf-8-sig").strip())
                 ):
                     continue
                 for f in (directory / "chats").glob("session-*.json*"):

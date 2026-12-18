@@ -520,6 +520,24 @@ for line in sys.stdin:
         with self.assertRaises(sqlite3.ProgrammingError):
             reader.execute("SELECT 1")
 
+    def test_native_session_directory_matches_are_reused_only_during_one_scan(self):
+        home = self.root / "empty-home"
+        home.mkdir()
+        work = self.service.workspace(self.rid)
+        alias = str(work) + os.sep + "."
+        ids = {str(uuid.uuid4()) for _ in range(40)}
+        with sqlite3.connect(home / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads(id,cwd)")
+            db.executemany("INSERT INTO threads VALUES(?,?)", [(sid, alias) for sid in ids])
+            db.execute("INSERT INTO threads VALUES(?,?)", (str(uuid.uuid4()), str(home)))
+        db.close()
+        with patch.object(Path, "home", return_value=home), \
+             patch.dict(os.environ, {k: str(home) for k in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME")}), \
+             patch.object(agent_sources, "resolved_folder", wraps=agent_sources.resolved_folder) as resolve:
+            self.assertEqual({s["native"] for s in agent_sources.native_sessions(work)}, ids)
+            self.assertLessEqual(resolve.call_count, 3)
+            self.assertEqual(len(agent_sources.native_sessions(home)), 1)
+
     def test_external_native_history_matches_folder_and_google_client(self):
         work = self.service.workspace(self.rid)
         home = self.root / "cli-home"

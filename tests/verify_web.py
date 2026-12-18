@@ -64,9 +64,43 @@ class WebFixture(FrameworkFixture, unittest.TestCase):
             db.execute("UPDATE rooms SET native_index_title=title")
         return pid
 
+    def seed_presets(self):
+        pid = self.service.snapshot(self.rid)["room"]["project_id"]
+        for name in ("报表服务", "设计系统", "帮助中心"):
+            self.service.create(name)
+        self.service.workbench.group_chats(pid, {"title": "移动端筛选器"})
+        self.service.workbench.group_chats(pid, {"title": "发布前核对"})
+        with self.service.tx() as db:
+            db.execute("UPDATE projects SET name='订单中心' WHERE id=?", (pid,))
+            db.execute("UPDATE rooms SET title='导出筛选结果为 CSV' WHERE id=?", (self.rid,))
+            db.executemany("UPDATE chat_participants SET display_tag=? WHERE room_id=? AND id=?",
+                           [(name, self.rid, seat) for seat, name in (("gpt", "Codex"), ("claude", "Claude"), ("gemini", "Gemini"))])
+            tagged(db, self.rid, "user", "user", "给订单列表加一个 CSV 导出按钮。沿用当前筛选条件，先讨论方案，等我确认再开发。")
+            tagged(db, self.rid, "message", "gemini", "**先明确导出范围**\n\n建议导出全部匹配的订单，保留页面排序。"
+                   "如果只导出当前页，翻页后还要重复操作。")
+            tagged(db, self.rid, "message", "gpt", "**接口可以复用现有查询**\n\n把筛选参数交给 `GET /orders/export`，"
+                   "服务端按批次写入 CSV。这样大文件也不用一次全部装进内存。")
+            tagged(db, self.rid, "user", "user", "导出全部匹配订单。手机号只保留后四位，空结果也要能打开。")
+            tagged(db, self.rid, "message", "claude", "**我会按这三项验收**\n\n"
+                   "1. 跨页导出的行数与筛选总数一致。\n2. 电话列只显示末四位。\n3. 空结果仍有表头，中文和逗号能正确显示。")
+            db.execute("UPDATE rooms SET native_index_title=title")
+
+        def reply(actor, role, prompt, native, *args, **options):
+            if "步骤 discussion，" in prompt:
+                vote = dict(outcome="agree", proposal_version=1)
+            elif role == "single":
+                vote = dict(outcome="completed")
+            else:
+                vote = dict(outcome="approved", completion=dict(reason="逐项核对", evidence=["模拟验收通过"],
+                                                                remaining=[], unverified=[]))
+            return "已确认导出范围、字段格式和验收项。\n[[WORKFLOW_RESULT " + json.dumps(vote) + "]]", native or actor
+
+        self.service.runner = reply
+        return pid
+
     def verify(self, args):
         self.setUp()
-        pid = self.seed()
+        pid = self.seed_presets() if args.presets else self.seed()
         server = room_app.make_server(self.service, port=0)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
@@ -84,6 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("--screenshots", help="Optional directory for screenshots")
     parser.add_argument("--channel", default="msedge")
     parser.add_argument("--measure-only", action="store_true")
+    parser.add_argument("--presets", action="store_true", help="Load all built-ins and run a simulated approval and delivery")
     fixture = WebFixture()
     try:
         fixture.verify(parser.parse_args())

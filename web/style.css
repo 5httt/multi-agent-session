@@ -4430,19 +4430,19 @@ button.trace-ref-chip:hover { border-color: var(--gemini); color: var(--gemini);
   pointer-events: all;
 }
 .wf-edge.is-loop .wf-edge-pill {
-  fill: var(--warn-soft);
+  fill: color-mix(in srgb, var(--surface) 88%, var(--warn));
   stroke: var(--warn-border);
 }
 .wf-edge[data-wf-taken] .wf-edge-pill {
   stroke: var(--ok);
-  fill: var(--ok-soft);
+  fill: color-mix(in srgb, var(--surface) 88%, var(--ok));
 }
 .wf-edge.selected .wf-edge-pill {
-  fill: var(--gemini-soft);
+  fill: color-mix(in srgb, var(--surface) 88%, var(--gemini));
   stroke: var(--gemini);
 }
 .wf-edge.is-error .wf-edge-pill {
-  fill: var(--err-soft);
+  fill: color-mix(in srgb, var(--surface) 88%, var(--err));
   stroke: var(--err);
 }
 .wf-edge-label {

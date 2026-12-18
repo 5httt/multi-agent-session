@@ -19,7 +19,7 @@ from backend.agents import antigravity, drivers, model_providers, native_modes, 
 from backend.projects import chat_index, project_sync
 from backend.agents.agent_sources import OPTIONS, Sources
 from backend.projects import file_library
-from backend.room_context import HISTORY_INSTRUCTION, LIBRARY_COMMAND, WRITE_ROLES as WRITE, excerpt, question_instruction, split_reply, split_scope, write_failure
+from backend.room_context import HISTORY_INSTRUCTION, LIBRARY_COMMAND, PUBLIC_TURNS, WRITE_ROLES as WRITE, excerpt, question_instruction, split_reply, split_scope, write_failure
 from backend.workbench import ApiError, fields, label
 
 DEFAULT = dict(
@@ -156,6 +156,19 @@ def migrate(db):
     )
     db.execute("CREATE INDEX IF NOT EXISTS queued_seats ON runs(status,room_id,participant_id,id)")
     db.execute("CREATE INDEX IF NOT EXISTS room_runs ON runs(room_id,id)")
+    db.execute("CREATE INDEX IF NOT EXISTS public_seat_runs ON runs(room_id,coalesce(participant_id,actor)) "
+               "WHERE visibility!='private'")
+    db.execute("CREATE INDEX IF NOT EXISTS implementation_sources ON runs(room_id,source_id) "
+               "WHERE role IN ('backend','frontend','review')")
+    db.execute("CREATE INDEX IF NOT EXISTS completed_speakers ON runs(room_id,actor) WHERE status='completed'")
+    db.execute("CREATE INDEX IF NOT EXISTS completed_chats ON runs(chat_id) WHERE status='completed' AND chat_id IS NOT NULL")
+    db.execute("CREATE INDEX IF NOT EXISTS run_retries ON runs(retry_of) WHERE retry_of IS NOT NULL")
+    db.execute("CREATE INDEX IF NOT EXISTS room_rounds ON discussion_rounds(room_id)")
+    # Keep history paging independent of the volume of streamed text and tool receipts.
+    db.execute("CREATE INDEX IF NOT EXISTS room_history ON events(room_id) WHERE kind IN " + CONTENT)
+    db.execute("CREATE INDEX IF NOT EXISTS public_turns ON events(room_id) WHERE " + PUBLIC_TURNS)
+    db.execute("CREATE INDEX IF NOT EXISTS public_contracts ON events(room_id) "
+               "WHERE visibility='public' AND (kind='contract' OR event_type='contract_frozen')")
     db.execute("CREATE INDEX IF NOT EXISTS delivery_notes ON events(room_id,id) "
                "WHERE event_type IN ('user_interjection','workflow_seat_note')")
     # Proposal lookups and delivery checks must skip text fragments, even in a long-lived room.
@@ -469,6 +482,11 @@ def proposals(db, rid):
         "WHERE p.room_id=? ORDER BY p.version",
         (rid,),
     )
+    if not result:
+        return []
+    notes = {}
+    for version, seq, text in db.execute(PROPOSAL_NOTES + " ORDER BY e.proposal_version,e.id", (rid,)):
+        notes.setdefault(version, []).append(dict(id=seq, text=text))
     for p in result:
         p["sections"] = json.loads(p["sections"]) if p["sections"] else None
         if p["sections"] is None:
@@ -476,18 +494,20 @@ def proposals(db, rid):
                 p["sections"] = proposal_parts(p["summary_text"])
             except ValueError:
                 pass
-        p["addenda"] = proposal_notes(db, rid, p["version"])
+        p["addenda"] = notes.get(p["version"], [])
         p["user_addendum"] = joined_addendum(p["addenda"], p["user_addendum"]) or None
     return result
 
 
 def pause_state(db, room):
-    counts = dict(db.execute("SELECT status,count(*) FROM runs WHERE room_id=? GROUP BY status", (room["id"],)))
-    if counts.get("stopping"):
+    statuses = {r[0] for r in db.execute(
+        "SELECT DISTINCT status FROM runs WHERE room_id=? AND status IN "
+        "('stopping','queued','running','waiting_user','needs_review')", (room["id"],))}
+    if "stopping" in statuses:
         return "stopping"
-    if any(counts.get(s) for s in ("queued", "running", "waiting_user")):
+    if statuses.intersection(("queued", "running", "waiting_user")):
         return "active"
-    if counts.get("needs_review") and db.execute(
+    if "needs_review" in statuses and db.execute(
         "SELECT 1 FROM runs old WHERE old.room_id=? AND old.status='needs_review' AND NOT EXISTS "
         "(SELECT 1 FROM runs newer WHERE newer.retry_of=old.id OR (newer.room_id=old.room_id AND newer.id>old.id "
         "AND newer.role=old.role AND newer.source_id=old.source_id AND newer.actor=old.actor)) LIMIT 1",
@@ -499,7 +519,7 @@ def pause_state(db, room):
     return "paused" if room["phase"] == "paused" else "idle"
 
 
-def execution_trace(db, room):
+def execution_trace(db, room, *, pause=None):
     rid, nodes = room["id"], []
     p = db.execute("SELECT p.*,r.params,d.config FROM proposals p LEFT JOIN events e ON e.id=p.event_id "
                    "LEFT JOIN runs r ON r.id=e.run_id LEFT JOIN discussion_rounds d ON d.id=p.round_id "
@@ -534,16 +554,22 @@ def execution_trace(db, room):
                                 "AND json_extract(stage_action,'$.target')='delivery' ORDER BY id DESC LIMIT 1",
                                 (rid, p["contract_id"])).fetchone()
             nodes.append(dict(kind="delivery", status="done" if ended else "pending", event_id=(action[0] if action else last) if ended else None))
-    return dict(phase=room["phase"], pause_state=pause_state(db, room), nodes=nodes)
+    return dict(phase=room["phase"], pause_state=pause or pause_state(db, room), nodes=nodes)
+
+
+PROPOSAL_NOTES = """
+    SELECT e.proposal_version,e.id,CASE WHEN q.id IS NULL THEN e.text ELSE
+           '对齐提问 #' || q.id || ' ' || q.text || char(10) || '用户答复：' || e.text END AS text
+    FROM events e LEFT JOIN events q ON e.event_type='question_answer'
+        AND q.id=json_extract(e.refs,'$[0]') AND q.room_id=e.room_id AND q.visibility='public'
+    WHERE e.room_id=? AND e.visibility='public' AND e.proposal_version IS NOT NULL
+        AND e.event_type IN ('proposal_addendum','question_answer')
+"""
 
 
 def proposal_notes(db, rid, version):
-    return rows(db, "SELECT e.id,CASE WHEN q.id IS NULL THEN e.text ELSE "
-                    "'对齐提问 #' || q.id || ' ' || q.text || char(10) || '用户答复：' || e.text END AS text "
-                    "FROM events e LEFT JOIN events q ON e.event_type='question_answer' "
-                    "AND q.id=json_extract(e.refs,'$[0]') AND q.room_id=e.room_id AND q.visibility='public' "
-                    "WHERE e.room_id=? AND e.visibility='public' AND e.proposal_version=? "
-                    "AND e.event_type IN ('proposal_addendum','question_answer') ORDER BY e.id", (rid, version))
+    return [dict(id=seq, text=text) for _, seq, text in db.execute(
+        PROPOSAL_NOTES + " AND e.proposal_version=? ORDER BY e.id", (rid, version))]
 
 
 def joined_addendum(notes, manual):
@@ -703,15 +729,19 @@ def event_cursor(raw):
     return int(raw)
 
 
+def event_items(value):
+    return [] if not value or value == "[]" else json.loads(value)
+
+
 def event_data(row, native_approvals=None):
     result = dict(row)
     result.update(
         seq=row["id"],
         author_tag=row["author_tag"] or row["actor"],
         author_id=row["actor"],
-        target_agents=json.loads(row["targets"]),
-        refs=json.loads(row["refs"]),
-        attachments=json.loads(row["attachments"] or "[]"),
+        target_agents=event_items(row["targets"]),
+        refs=event_items(row["refs"]),
+        attachments=event_items(row["attachments"]),
     )
     result.pop("targets")
     if result["tool_receipt"]:
@@ -1736,25 +1766,39 @@ class Framework:
             resumed.append(next_id)
         return {"seq": answer, "run_id": resumed[0], "run_ids": resumed}
 
+    @staticmethod
+    def seat_rows(db, rid, pid=None):
+        query = ("SELECT s.*,coalesce((SELECT r.status FROM runs r WHERE r.room_id=s.room_id "
+                 "AND coalesce(r.participant_id,r.actor)=s.id AND r.visibility!='private' "
+                 "ORDER BY r.id DESC LIMIT 1),'idle') AS status "
+                 "FROM chat_participants s WHERE s.room_id=? AND s.removed=0")
+        if pid:
+            return rows(db, query + " AND s.id=?", (rid, pid))
+        return rows(db, query + " ORDER BY s.rowid", (rid,))
+
+    def participant_views(self, db, room, pid=None):
+        rid = room["id"]
+        result = self.seat_rows(db, rid, pid)
+        if pid and not result:
+            raise ApiError(404, "该席位不在本群")
+        layers = dict(db.execute("SELECT agent_id,overrides FROM agent_project_settings WHERE project_id=?",
+                                 (room["project_id"],)))
+        profiles = {}
+        for m in result:
+            m["overrides"] = json.loads(m["overrides"])
+            aid = m["agent_id"]
+            if aid in chat_index.ACTORS:
+                if aid not in profiles:
+                    profiles[aid] = self.s.workbench.member_settings(room["project_id"], aid, rid)
+                aid = profiles[aid][0]["agent_id"]
+            m["project_agent_id"] = aid
+            m["project_overrides"] = json.loads(layers[aid]) if aid in layers else {}
+        return result, profiles
+
     def seat(self, db, room, method, pid, data):
         rid = room["id"]
         if method == "GET":
-            result = seats(db, rid) if not pid else [self.participant(db, room, pid)]
-            for m in result:
-                m["overrides"] = json.loads(m["overrides"])
-                agent_id = m["agent_id"]
-                if agent_id in chat_index.ACTORS:
-                    agent_id = self.s.workbench.settings(room["project_id"], agent_id, rid)["agent_id"]
-                layer = db.execute("SELECT overrides FROM agent_project_settings WHERE project_id=? AND agent_id=?",
-                                   (room["project_id"], agent_id)).fetchone()
-                m["project_agent_id"] = agent_id
-                m["project_overrides"] = json.loads(layer[0]) if layer else {}
-                last = db.execute(
-                    "SELECT status FROM runs WHERE room_id=? AND coalesce(participant_id,actor)=? "
-                    "AND visibility!='private' ORDER BY id DESC LIMIT 1",
-                    (rid, m["id"]),
-                ).fetchone()
-                m["status"] = last[0] if last else "idle"
+            result, _ = self.participant_views(db, room, pid)
             return {"participants": result} if not pid else result[0]
         fields(data, ("id", "agent_id", "display_tag", "in_discussion", "overrides", "role_in_chat"))
         if method == "POST":
@@ -2662,7 +2706,7 @@ class Framework:
                 tip = worktree_runs.commit(cwd) if changes else baseline
                 with self.s.tx() as db:
                     db.execute("UPDATE runs SET params=json_set(params,'$._tip',?) WHERE id=?", (tip, run["id"]))
-            with self.s.tx() as db:
+            with self.s.finish_task(run, started) as db:
                 if cancel.is_set():
                     raise InterruptedError("本轮已取消")
                 self.sources.record_local_result(db, src)
@@ -2689,7 +2733,7 @@ class Framework:
                 )
                 self.finish(db, run, reply, changes, after)
         except Exception as exc:
-            with self.s.tx() as db:
+            with self.s.finish_task(run, started) as db:
                 error = "成员运行超时" if expired.is_set() else drivers._diagnostic(str(exc)) or type(exc).__name__
                 availability = availability_error(error)
                 if isinstance(exc, drivers.ProcessExitUnknown):
@@ -2707,13 +2751,6 @@ class Framework:
         finally:
             if timer is not None:
                 timer.cancel()
-            with self.s.tx() as db:
-                db.execute(
-                    "UPDATE runs SET duration_ms=? WHERE id=?",
-                    (int((time.monotonic() - started) * 1000), run["id"]),
-                )
-                self.s.active.pop(run["id"], None)
-                self.finish_handoff(db, run["room_id"])
 
     def active_alignment(self, db, rid):
         return db.execute("SELECT id FROM runs WHERE room_id=? AND role='alignment' AND "
@@ -2782,6 +2819,9 @@ class Framework:
 
     def stage_options(self, db, room):
         rid, phase, contract = room["id"], room["phase"], room["contract_id"]
+        if flow := self.s.workflows.active(db, rid):
+            return dict(phase="workflow", actions=[], workflow_id=flow["workflow_id"],
+                        workflow_status=flow["status"], **deliveries.workflow_report(db, flow["id"]))
         if completed := self.s.workflows.completed(db, room):
             return dict(phase=phase, actions=[], stopping=[], status_text="", workflow_status="completed",
                         **deliveries.workflow_report(db, completed["id"]))
@@ -3531,38 +3571,59 @@ class Framework:
         return {"client": client, "path": str(path)}
 
     def view_events(self, db, rid, after):
-        # Only the web snapshot coalesces text. Keep every tool boundary and every original database row.
-        events = []
-        fragments = []
-        for row in db.execute(
-            "SELECT * FROM events WHERE room_id=? AND id>? AND visibility!='private' "
+        # Read narrow rows for streamed text. Fetch full metadata only for the first
+        # row of each visible group, retaining the last fragment's cursor for SSE.
+        ids, groups, fragments = [], {}, []
+        previous = None
+        last = after
+        stream = db.execute(
+            "SELECT id,actor,run_id,CASE WHEN kind='delta' THEN text END "
+            "FROM events WHERE room_id=? AND id>? AND visibility!='private' "
             "AND kind NOT IN ('reasoning_delta','review_read') AND event_type IS NOT 'reasoning_delta' ORDER BY id",
             (rid, after),
-        ):
-            if row["kind"] == "delta" and events and events[-1]["kind"] == "delta":
-                last = events[-1]
-                if last["run_id"] == row["run_id"] and last["actor"] == row["actor"]:
-                    fragments.append(row["text"])
-                    last["id"] = last["seq"] = row["id"]
-                    continue
-            if fragments:
-                events[-1]["text"] += "".join(fragments)
-                fragments.clear()
-            events.append(event_data(row, self.native_approvals))
+        )
+        stream.row_factory = None
+        for seq, actor, run_id, fragment in stream:
+            key = (actor, run_id) if fragment is not None else None
+            if key and key == previous:
+                fragments.append(fragment)
+                last = seq
+            else:
+                if fragments:
+                    groups[ids[-1]] = last, "".join(fragments)
+                    fragments.clear()
+                ids.append(seq)
+                previous = key
         if fragments:
-            events[-1]["text"] += "".join(fragments)
+            groups[ids[-1]] = last, "".join(fragments)
+        events = []
+        if not ids:
+            return events
+        for row in db.execute("SELECT * FROM events WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                              (json.dumps(ids),)):
+            event = event_data(row, self.native_approvals)
+            if group := groups.get(row["id"]):
+                event["id"] = event["seq"] = group[0]
+                event["text"] += group[1]
+            events.append(event)
         return events
+
+    @staticmethod
+    def discussion_view(db, room):
+        return dict(config(room), configured=bool(room["discussion"]), rounds=rows(
+            db, "SELECT id,revision,round_no,cutoff,status FROM discussion_rounds WHERE room_id=? ORDER BY id",
+            (room["id"],)))
 
     def chat_view(self, rid, query):
         after = event_cursor(query.get("after", "0"))
-        base = f"/api/chats/{rid}"
         with self.s.tx() as db:
+            room = self.s.find(db, rid)
             if after and not db.execute(
                 "SELECT 1 FROM events WHERE room_id=? AND id=? AND visibility!='private' "
                 "AND kind NOT IN ('reasoning_delta','review_read') AND event_type IS NOT 'reasoning_delta'", (rid, after)
             ).fetchone():
                 after = 0
-            view = self.s.workbench.route("GET", base, {}, after=after)[1]
+            view = self.s.workbench.chat(room, after)
             # Addenda and deferred questions can be reclassified after insertion.
             # Native decisions also expire without changing the original event id.
             updates = [event_data(e, self.native_approvals) for e in db.execute(
@@ -3571,9 +3632,9 @@ class Framework:
             )] if after else []
             return dict(view, after=after, updates=updates,
                         cursor=view["events"][-1]["id"] if view["events"] else after,
-                        discussion=self.route("GET", base + "/discussion", {})[1],
-                        stage_actions=self.route("GET", base + "/stage-actions", {})[1],
-                        execution_trace=execution_trace(db, self.s.find(db, rid)))
+                        discussion=self.discussion_view(db, room),
+                        stage_actions=self.stage_options(db, room),
+                        execution_trace=execution_trace(db, room, pause=view["chat"]["pause_state"]))
 
     def route(self, method, path, data, *, query=None):
         address = urlsplit(path)
@@ -3617,10 +3678,9 @@ class Framework:
                 if rid in self.s.library.syncing:
                     raise ApiError(409, "原生会话正在同步，请稍后再试")
                 return 200, self.input(db, room, data)
+            if method == "GET" and tail == ["stage-actions"]:
+                return 200, self.stage_options(db, room)
             if flow := self.s.workflows.active(db, rid):
-                if method == "GET" and tail == ["stage-actions"]:
-                    return 200, dict(phase="workflow", actions=[], workflow_id=flow["workflow_id"],
-                                     workflow_status=flow["status"], **deliveries.workflow_report(db, flow["id"]))
                 if method == "POST" and tail == ["messages"]:
                     if not data.get("targets") and str(data.get("text", "")).strip() in ("停止", "暂停"):
                         return 200, self.pause_all(db, room)
@@ -3645,16 +3705,10 @@ class Framework:
                 case _ if method != "GET" and rid in self.s.library.syncing:
                     raise ApiError(409, "原生会话正在同步，请稍后再试")
                 case ("GET" | "PATCH"), ["discussion"]:
-                    cfg = self.settings(db, room, data) if method == "PATCH" else config(room)
-                    return 200, dict(
-                        cfg,
-                        configured=bool(self.s.find(db, rid)["discussion"]),
-                        rounds=rows(
-                            db,
-                            "SELECT id,revision,round_no,cutoff,status FROM discussion_rounds WHERE room_id=? ORDER BY id",
-                            (rid,),
-                        ),
-                    )
+                    if method == "PATCH":
+                        self.settings(db, room, data)
+                        room = self.s.find(db, rid)
+                    return 200, self.discussion_view(db, room)
                 case ("GET" | "POST" | "PATCH" | "DELETE"), ["participants", *p] if len(p) <= 1:
                     if method in ("PATCH", "DELETE") and not p or method == "POST" and p:
                         raise ApiError(405, "需要指定正确的席位接口")
@@ -3793,8 +3847,6 @@ class Framework:
                     return 200, self.align(db, room, data)
                 case "GET", ["skills"]:
                     return 200, skills.catalog(self.s.workspace(rid), self.s.skill_library)
-                case "GET", ["stage-actions"]:
-                    return 200, self.stage_options(db, room)
                 case "GET", ["execution", "trace"]:
                     return 200, execution_trace(db, room)
                 case "POST", ["pause"]:

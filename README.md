@@ -1,132 +1,106 @@
+<div align="center">
+
 # Agent Workbench
 
-把多个编程 Agent 放进同一个项目群聊。你可以让它们先各自提方案，选定一版再分头写代码，最后由另一组成员审查。整个过程都在本机浏览器里操作，代码留在你选的工作目录里。
+**把 Codex、Claude Code、Gemini 和你自己的 Agent 放进同一个项目群聊。**
 
-[快速开始](#快速开始) · [环境依赖与下载](#环境依赖与下载) · [工作流画布](#工作流画布) · [接入与权限](#接入与权限) · [本地存档](#本地存档) · [验证](#验证)
+在本机浏览器里比较方案、确认分工、查看代码改动，最后拿到一份附验证证据的交付报告。
 
-> [!IMPORTANT]
-> **导入 API 后直接使用工作台自带编程 Agent 的功能尚未实现。** 目前 API 直连可以对话、参与讨论和查询群聊历史。要用自己的 API 操作本地文件或执行命令，可以另装 Pi、Codex CLI 或 Claude Code，并满足[对应的协议要求](#接入与权限)。
->
-> 仓库不附带任何 Agent 的 CLI、安装包或登录信息。请按需从[环境依赖与下载](#环境依赖与下载)安装。
+[下载 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip)　·　[快速开始](#快速开始)　·　[选工作流](#预制工作流)　·　[接入客户端](#环境依赖与下载)　·　[常见问题](#常见问题)　·　[验证与性能](#验证)
 
-## 一次需求怎样交付
+</div>
 
-假设你想给订单列表增加 CSV 导出。打开项目，勾选「方案产出后先停下，由我拍板确认」，然后在群里发一句话。
+![订单中心的项目群聊。Gemini 确认导出范围，Codex 提出接口方案，Claude 列出验收项](assets/discussion.png)
 
-> 导出当前筛选结果。先让两位成员各提一个方案，说明大文件怎么处理，等我确认后再实现。
-
-| 你想做什么 | 在工作台里怎么做 |
-| --- | --- |
-| 比较方案 | 选择并行讨论，让成员独立发言、互评，再由指定席位汇总。也可以选顺序接力，让后一位接着前一位修改。 |
-| 中途补一句 | 发「手机号只保留后四位」。普通补充沿原流程继续，工作台按席位记录谁的请求已经带上这句话。 |
-| 确认范围 | 在方案卡写下「首版只做 CSV」，连同正文一起拍板。点「定稿」能回看本群历次方案、版本和附言。 |
-| 分头实现 | 把导出接口和页面按钮交给不同席位。可以串行交接，也可以用 Git Worktree 在独立目录同时开发。 |
-| 查验结果 | 打开「代码实现」看各成员运行了哪些命令、改了哪些文件。检查终审报告里的验证证据和未验证项，再决定是否接着做。 |
-
-### 三个视图共用同一个群聊
-
-- **讨论**　公开发言、引用 `#消息号`、公开 @ 单个席位或发起私聊。公开点名由指定席位回答，其他人能看到回复。私聊内容可以由你选择转交。
-- **代码实现**　上方看运行到哪个步骤，下方按成员查看进度和工具回执。展开一次调用可看客户端实际返回的命令、输出、退出码或文件路径。点项目内的文件链接可预览源码、定位行号。
-- **工作流**　把讨论、人工确认、实现、审查等步骤拖上画布。可以让审查通过后交付，也可以把需要修改的结果连回实现或讨论。
-
-## 环境依赖与下载
-
-以下命令以 Windows PowerShell 为例，在包含 `main.py` 的工作台根目录执行。网页由 Python 服务直接提供，无需单独构建前端。
-
-| 基础环境 | 什么时候需要 |
-| --- | --- |
-| [Python 3.12+](https://www.python.org/downloads/) | 启动工作台。可用 `python --version` 检查。 |
-| [Git](https://git-scm.com/install/) | 克隆项目、使用 Git 工作树并行开发和合并改动。 |
-| [Node.js 与 npm](https://nodejs.org/en/download) | 安装基于 npm 的客户端或运行网页测试。仓库锁定的 Gemini CLI 要求 Node.js 20 及以上。 |
-
-### 选择需要的 Agent
-
-打开 **模型与账号 → 下载与更新**。首次打开只读取本机安装信息。
-
-1. 点某一行的「检查版本」，或勾选多个客户端点「检查所选」。未勾选时可点「检查全部」。检查会联网读取官方发布信息。
-2. 对比本机和官方版本。点击客户端名称可查看安装路径、官方说明和可复制的安装命令。检查后可直接下载官方提供的安装包、压缩包或软件包。npm 的 TGZ 和 Python 的 WHL 需要包管理器安装。工作台不会自动执行安装或升级。
-3. 安装完成后点「安装后扫描」，在「本机识别」中导入。若安装程序修改了系统 PATH，重启工作台再扫描，或直接指定安装目录。已经导入的客户端可回到账号页刷新模型。
-
-也可以使用下表的官方入口。
-
-| 客户端与下载入口 | 工作台里的接入方式 |
-| --- | --- |
-| [Codex CLI](https://github.com/openai/codex) | 默认 GPT 席位使用 Codex。可在「账号登录」检查登录状态和模型目录。 |
-| [Claude Code](https://code.claude.com/docs/en/quickstart) | 安装 `claude` 后使用原生登录，再将它加入群聊。 |
-| [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) | 通过 `agy` 使用本机 Antigravity 登录。支持从系统路径或 `.runtime/agy/` 查找程序。 |
-| [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/installation.mdx) | 使用 `gemini` 客户端，可按下方命令安装指定版本。它与 Antigravity 各自保存原生会话。 |
-| [WorkBuddy](https://www.workbuddy.cn/) | 「本机识别 → 验证并导入」。需要 Node.js 和应用自带的 ACP 入口。兼容旧目录和 `versions/<版本号>/`。授权后回到工作台检查状态。 |
-| [CodeBuddy Code](https://www.codebuddy.cn/docs/cli/acp) · [Kimi Code CLI](https://github.com/MoonshotAI/kimi-code) | 分别扫描 `codebuddy` 和 `kimi`，验证 ACP 握手后导入。按客户端返回的方式完成登录，再刷新模型。 |
-| [Pi](https://pi.dev/) | 扫描并导入 `pi`，点「选择 API」。可沿用 Pi 本机配置，也可以绑定工作台已有的 API 提供方。 |
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | 扫描 `dsh` 并导入。先在本机配置好 Harness 的模型提供方，再点「刷新模型」。配置 Agent 或群席位时可选择模型和原生支持的推理档位，留空沿用默认模型。 |
-| [OpenCode](https://opencode.ai/docs/) | 扫描并导入 `opencode`，用原生终端登录或沿用已有配置。刷新后按厂商选择模型。 |
-| [Qwen Code](https://github.com/QwenLM/qwen-code) · [Aider](https://aider.chat/docs/install.html) | 扫描 `qwen` 或 `aider`。在客户端完成配置，在工作台沿用默认模型或填写模型 ID。 |
-| [Ollama](https://ollama.com/download/windows) | 本机模型服务。先在 Ollama 中准备模型，再将服务接入工作台。 |
-
-DeepSeek Harness 使用原生 headless 插件、模型配置和会话存储。工作台通过标准输入发送文本，按席位恢复原生会话，展示公开回复及工具回执。工作台派发的请求关闭自动起名，避免额外调用模型。桌面端已登录不保证 headless 已配置模型。此接入暂不支持直接传图，和独立的 DeepSeek TUI 分开识别。
-
-如需在工作台目录安装锁定版本的 Gemini CLI，执行以下命令。其他客户端各自按上表安装。
-
-```powershell
-npm ci --prefix .runtime
-```
-
-这条命令根据 [依赖清单](.runtime/package.json) 和 [版本锁](.runtime/package-lock.json) 下载依赖到 `.runtime/node_modules/`。换电脑后可以重新安装，无需把本机的 CLI 复制到仓库。
+<sub>工作台实拍，使用模拟成员和示例项目。下面用同一项 CSV 导出需求演示怎样从讨论走到验收。</sub>
 
 ## 快速开始
 
-### 1. 启动工作台
+有 **[Python 3.12+](https://www.python.org/downloads/)** 和浏览器就能打开工作台。服务使用 Python 标准库，网页无需构建。让成员回复消息或改代码时，再接入自己的客户端或 API。
+
+### 克隆并启动
+
+**Linux / macOS**
+
+```bash
+git clone https://github.com/5httt/multi-agent-session.git
+cd multi-agent-session
+python3 -X utf8 -B main.py --open
+```
+
+**Windows PowerShell**
 
 ```powershell
+git clone https://github.com/5httt/multi-agent-session.git
+Set-Location multi-agent-session
 python -X utf8 -B main.py --open
 ```
 
-浏览器会打开本机工作台。使用期间保留终端，按 `Ctrl+C` 停止。重复执行 `--open` 会尝试复用端口和数据目录都相同的服务。只启动服务时去掉 `--open`。
+**没有 Git**　[下载 main 分支 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip)，解压后进入 `multi-agent-session-main`。在能看到 `main.py` 的那一层打开终端，执行上面对应系统的最后一行。已经解压好源码的用户也可以从这一步开始。
 
-首次设置资料库时，使用终端打印的完整链接，让当前浏览器获得管理权限。请勿分享带 `library_setup` 的链接。之后可直接打开 [本机工作台](http://127.0.0.1:8768/)。
+浏览器会打开 [本机工作台](http://127.0.0.1:8768/)，左侧有「打开目录」和「新建项目」。保留终端，按 `Ctrl+C` 停止。再次运行 `--open` 会尝试复用相同端口和存档目录的服务。
 
-### 2. 接入成员
+> [!TIP]
+> 如果没有自动打开浏览器，复制终端打印的完整工作台链接。首次管理资料库需要其中的 `library_setup` 参数，请勿分享这条链接。克隆报错或端口已占用时，见[常见问题](#常见问题)。
 
-1. 点左下角「模型与账号」。已有客户端在「账号登录」里登录或刷新。其他客户端先到「本机识别」扫描，必要时选择安装目录，验证后导入。
-2. 在「Agent 列表」配置成员名称、默认模型与全局角色卡。只想用 API 讨论时，先在「API 提供方」添加接口并测试连通，再新建 API 成员。
+### 让第一个成员回复
 
-**怎么看名字？** 例如 `Codex · GPT` 中的 Codex 是接收任务的客户端，GPT 是工作台里的成员名，`@gpt` 是群内席位。CLI 表示命令行入口。Gemini CLI 和 Antigravity 分别启动 `gemini` 与 `agy`，账号、会话和模型列表可以不同。旧成员 `Gemini` 会显示实际绑定的客户端。要换模型，先看对应客户端或 API 提供方的目录。
+1. **接入成员**　左下角打开「模型与账号」。已安装客户端可在「账号登录」检查状态，或到「本机识别」扫描并导入。[查看各客户端的安装入口](#环境依赖与下载)。
+2. **选项目**　第一次试用，建议「新建项目」建一个空目录。已有项目用「打开目录」。首次打开可能同步 `AGENTS.md`、`CLAUDE.md`、`.gemini/settings.json` 和项目 MCP 配置，请先核对工作区。
+3. **开群验证**　点项目下的「自选」，只勾选已经可用的成员。选中一个 `@成员`，发送「请只回复收到」。看到该成员的公开回复后，再尝试下一节的流程。
 
-**怎么加入工作流？** 打开可编辑草稿，点一个步骤。已有席位可以直接选，未加入的成员在「添加到群聊和当前步骤」点 `＋ Codex · GPT` 等按钮。可给同一客户端配置多个席位，分别选择模型和角色。保存草稿后按新配置运行。已锁定的运行仍使用原快照。
+> [!IMPORTANT]
+> 仓库不附带客户端、模型或登录信息。**API 直连适合讨论**。需要读写项目或运行命令时，接入带工具的客户端，或让 Pi、Codex CLI、Claude Code 使用兼容的 API。请先核对[接入与权限](#接入与权限)，模型服务可能按请求计费。
 
-**WorkBuddy 授权后打开了桌面应用怎么办？** 允许官方页面返回 WorkBuddy，再切回工作台。首次授权后工作台会重新检查，仍在等待可点「已授权，重新检测」。平时用「检查状态 / 刷新模型」。取消等待只停止本次等待。客户端如果仅列出 Fast、Balanced、Primary、Deep，工作台只能按这些选项派发。只有客户端返回厂商和模型时才能按厂商选具体模型。参见[腾讯公开的 ACP 扩展](https://cloud.tencent.com/document/product/1831/137025)。
+## 从一条需求到一次交付
 
-### 3. 打开项目并保存默认配置
+打开群聊的「工作流」，点画布左上角的**工作流名称 ▾**，在「拍板后开发」旁点「载入当前群」。核对实现和审查席位，点「运行」，输入下面这段需求，再点「锁定并启动」。
 
-左侧点「打开目录」选择已有项目，或通过「新建项目」创建文件夹、克隆仓库。**首次打开已有项目时**，工作台可能同步 `AGENTS.md`、`CLAUDE.md`、`.gemini/settings.json` 和项目 MCP 配置。已有自定义配置的项目建议先用 `git status` 核对工作区。
+> 给订单列表加一个 CSV 导出按钮。导出所有符合当前筛选条件的订单，保留页面顺序。手机号只留后四位。验收时请覆盖跨页、空结果、中文和含逗号的字段。
 
-- 点项目下的「新建群聊」使用默认配置。初始分工是 Gemini 汇总、审查和前端，GPT 负责后端。只有一个客户端时用「自选」，只加入可用成员。
-- 在「配置 → 成员」调整席位、账号、模型和推理档位。在「配置 → 流程」调整讨论方式、发言顺序、分工及是否人工拍板。
-- 点「保存并设为新群默认」，以后跨项目新建群聊都能复用。已有群聊保留自己的设置。
+![拍板后开发的运行记录。确认后进入实现，否决回到讨论，验收未通过回到实现](assets/workflow.png)
 
-先向一个席位公开发一句「请只回复收到」。能扫描到安装目录、握手成功或能列出模型，都不能单独证明账号可以发言。排查时先确认发言成功，再试文件和命令工具。
+| 进度 | 你能看到什么 | 你可以做什么 |
+| --- | --- | --- |
+| 明确需求 | 讨论成员对照需求给出方案与取舍 | 在「讨论」补充条件，点消息编号回看原文 |
+| 人工拍板 | 实现步骤尚未派发，画布显示「待人工」 | 写下「空结果也保留表头」，点「通过」交给实现席，或退回讨论 |
+| 按定稿实现 | 「代码实现」按成员汇总命令、文件和工具回执 | 展开调用查看返回内容，点文件路径定位源码 |
+| 逐项验收 | 复审席按需求、拍板附言和实现结果核验 | 缺项沿返工线回到实现。通过后在「协作 → 完成报告」检查证据、遗留问题和未验证范围 |
+
+也可以直接在群里讨论。需要各自提案时选并行讨论，需要后一位沿用前一位的成果时选顺序接力。勾选「方案产出后先停下，由我拍板确认」后，可在方案卡修改定稿，在「定稿」回看版本与附言。
+
+## 预制工作流
+
+从「工作流」左上角的名称下拉菜单打开工作流库。11 套模板按用途分为 5 类。**载入会替换本群草稿**，想保留现有编排时先点「保存工作流」。系统模板可另存副本，项目模板只在所属项目内使用。
+
+| 分类 | 工作流 | 适合什么时候用 | 关键路径 |
+| --- | --- | --- | --- |
+| 决策 | **方案评议与拍板** | 需求还有取舍，先拿一版定稿 | 讨论 → 人工确认。否决带附言回到讨论，确认后结束 |
+| 决策 | **拍板后开发** | 想先看方案再允许进入实现 | 讨论 → 人工确认 → 实现 → 验收。返工沿用拍板条件 |
+| 开发 | **实现与审查** | 需求和接口都已明确 | 实现 → 审查，未通过回到实现 |
+| 开发 | **讨论、实现与审查** | 让成员先统一方案再自动开发 | 讨论达成共识 → 实现 → 审查 |
+| 开发 | **前后端联调** | 一项改动需要同时调整接口与页面 | 约定接口 → 后端 → 前端 → 联调。按根因退回接口或页面 |
+| 开发 | **并行实现与测试** | 已能把业务实现和测试拆开 | 约定分工 → 两个 Git 工作树 → 合并验收。单席群改为串行 |
+| 修复 | **快速返修** | 已知问题，希望由主实现席位直接修订 | 讨论 → 实现 → 自审。方案分歧只讨论一轮，仍有疑问就暂停 |
+| 修复 | **缺陷复现与回归** | 有复现线索，需要防止同类问题再次发生 | 复现 → 修复与补测 → 独立复测。用例错误回到取证，缺陷仍在回到修复 |
+| 优化 | **性能基线与优化** | 要对比同一数据量下的耗时或开销 | 记录基线 → 优化 → 同条件复测。数据不可比时暂停 |
+| 交付 | **文档上手验收** | 新人装不起来，示例可能过期 | 编写上手文档 → 在临时目录复跑命令并核对链接 |
+| 交付 | **发布前核对** | 准备发版，想先看阻塞项 | 梳理变更 → 检查构建、测试与回滚依据。遇到阻塞就暂停，流程不执行发布 |
+
+模板按当前群聊的发言顺序和分工选择席位。只有一个成员时可以自审。需要独立复核时，请给审查块另选成员。使用「并行实现与测试」的双席模式前，Git 仓库要有至少一次提交，且工作区干净。
+
+<details>
+<summary>再试三条可以直接粘贴的任务</summary>
+
+- **缺陷复现与回归**　订单列表翻到第二页后修改筛选条件，结果显示空白。先记录能稳定复现的输入，再修复并补上分页回归测试。
+- **性能基线与优化**　用同一份一万行订单数据，预热后测量七次导出耗时。比较中位数，核对表头、行数和排序，说明哪些成本发生了变化。
+- **文档上手验收**　只改文档。在新的临时目录按 README 从下载走到首页，记录实际执行的命令和预期输出，修复失效的相对链接。
+
+</details>
 
 ## 工作流画布
 
-不用画图也能开聊。基础流程适合快速讨论、顺序接力、人工拍板和自动开发。希望自己决定「谁来做」「什么结果走哪条路」时，再打开「工作流」。
-
-下面是一张带返工分支的示例图。换成纯前端任务时，可以直接把实现块交给前端席位。
-
-```mermaid
-flowchart LR
-    D["讨论方案"] -->|达成共识| H{"人工拍板"}
-    H -->|需要调整| D
-    H -->|确认| I["代码实现"]
-    I -->|提交本步产物| R{"代码审查"}
-    R -->|需要修改| I
-    R -->|通过| E(["结束并生成报告"])
-```
-
-**搭建与复用**　从模板开始，或拖入步骤，选择成员并填写任务。用节点边缘的圆点连线，为每个结果选择下一步或人工暂停。常用步骤可以单独保存，整张图也能存到项目或全局工作流库。
-
-**快速返修**　在「工作流库」载入「快速返修」。先由群内讨论成员确认方案，再由主实现席位完成开发和自审。明确的缺陷从「直接返修」回到实现，修完再审。只有方案取舍才进入「返工决策」，一轮后仍缺信息就暂停。通过终审后生成完成报告。需要独立审查时，在「快速审查」块换一个席位即可。
-
-也可以从「常用步骤」单独拖入「快速审查」，给「通过」「直接返修」「方案分歧」分别连线或设为暂停。
+**搭建与复用**　从左侧拖入步骤，指定成员并填写任务。用节点边缘的圆点连线，为每个结果选择下一步或人工暂停。常用步骤可以单独保存，整张图可以存到项目或全局工作流库。「调查取证」适合先收集可复查的证据，条件不足时可选「缺少条件」暂停。
 
 **让 Agent 决定下一步**　在步骤的「出口与去向」中点「新建出口」，写下出口名和适用条件。已有「打回修改 → 前端」时，再拖一条线到后端，选择「打回修改 · 增加去向」，给两条线分别写上「页面问题」和「接口问题」。审查后每次只派发一个目标，回来复审时可重新选择。要换掉旧目标，用「改接原线」。
 
@@ -148,6 +122,70 @@ flowchart LR
 一个块提交结果后，工作台按该结果对应的连线推进。**到达结束节点才算整张图完成。** 如果希望每次都有独立审查，请将审查块的「通过」出口连到结束节点，将「需要修改」连回实现块。
 
 终审通过时，每位审查者都要说明完成理由、验证证据、遗留问题和未验证事项。若由人工选择结束，或实现后直接结束，报告会写明实际结束方式。交付时页面底部会提示，可在「协作 → 完成报告」查看历次记录。
+
+## 环境依赖与下载
+
+按使用场景安装依赖。只启动界面时可以跳过 Git、Node.js 和客户端安装。
+
+| 基础环境 | 什么时候需要 |
+| --- | --- |
+| [Python 3.12+](https://www.python.org/downloads/) | 启动工作台。可用 `python --version` 检查。 |
+| [Git](https://git-scm.com/install/) | 克隆项目、使用 Git 工作树并行开发和合并改动。 |
+| [Node.js 与 npm](https://nodejs.org/en/download) | 安装基于 npm 的客户端或运行网页测试。仓库锁定的 Gemini CLI 要求 Node.js 20 及以上。 |
+
+### 选择需要的 Agent
+
+打开 **模型与账号 → 下载与更新**。首次打开只读取本机安装信息。
+
+1. 点某一行的「检查版本」，或勾选多个客户端点「检查所选」。未勾选时可点「检查全部」。检查会联网读取官方发布信息。
+2. 对比本机和官方版本。点击客户端名称可查看安装路径、官方说明和可复制的安装命令。检查后可直接下载官方提供的安装包、压缩包或软件包。npm 的 TGZ 和 Python 的 WHL 需要包管理器安装。工作台不会自动执行安装或升级。
+3. 安装完成后点「安装后扫描」，在「本机识别」中导入。若安装程序修改了系统 PATH，重启工作台再扫描，或直接指定安装目录。已经导入的客户端可回到账号页刷新模型。
+
+<details>
+<summary>展开客户端列表、官方下载入口与接入说明</summary>
+
+| 客户端与下载入口 | 工作台里的接入方式 |
+| --- | --- |
+| [Codex CLI](https://github.com/openai/codex) | 默认 GPT 席位使用 Codex。可在「账号登录」检查登录状态和模型目录。 |
+| [Claude Code](https://code.claude.com/docs/en/quickstart) | 安装 `claude` 后使用原生登录，再将它加入群聊。 |
+| [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) | 通过 `agy` 使用本机 Antigravity 登录。支持从系统路径或 `.runtime/agy/` 查找程序。 |
+| [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/docs/get-started/installation.mdx) | 使用 `gemini` 客户端，可按下方命令安装指定版本。它与 Antigravity 各自保存原生会话。 |
+| [WorkBuddy](https://www.workbuddy.cn/) | 「本机识别 → 验证并导入」。需要 Node.js 和应用自带的 ACP 入口。兼容旧目录和 `versions/<版本号>/`。授权后回到工作台检查状态。 |
+| [CodeBuddy Code](https://www.codebuddy.cn/docs/cli/quickstart) · [Kimi Code CLI](https://github.com/MoonshotAI/kimi-code) | 分别扫描 `codebuddy` 和 `kimi`，验证 ACP 握手后导入。按客户端返回的方式完成登录，再刷新模型。 |
+| [Pi](https://pi.dev/) | 扫描并导入 `pi`，点「选择 API」。可沿用 Pi 本机配置，也可以绑定工作台已有的 API 提供方。 |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | 扫描 `dsh` 并导入。先在本机配置好 Harness 的模型提供方，再点「刷新模型」。配置 Agent 或群席位时可选择模型和原生支持的推理档位，留空沿用默认模型。 |
+| [OpenCode](https://opencode.ai/docs/) | 扫描并导入 `opencode`，用原生终端登录或沿用已有配置。刷新后按厂商选择模型。 |
+| [Qwen Code](https://github.com/QwenLM/qwen-code) · [Aider](https://aider.chat/docs/install.html) | 扫描 `qwen` 或 `aider`。在客户端完成配置，在工作台沿用默认模型或填写模型 ID。 |
+| [Ollama](https://ollama.com/download) | 本机模型服务。先在 Ollama 中准备模型，再将服务接入工作台。 |
+
+DeepSeek Harness 使用原生 headless 插件、模型配置和会话存储。工作台通过标准输入发送文本，按席位恢复原生会话，展示公开回复及工具回执。工作台派发的请求关闭自动起名，避免额外调用模型。桌面端已登录不保证 headless 已配置模型。此接入暂不支持直接传图，和独立的 DeepSeek TUI 分开识别。
+
+如需在工作台目录安装锁定版本的 Gemini CLI，执行以下命令。其他客户端各自按上表安装。
+
+```powershell
+npm ci --prefix .runtime
+```
+
+这条命令根据 [依赖清单](.runtime/package.json) 和 [版本锁](.runtime/package-lock.json) 下载依赖到 `.runtime/node_modules/`。换电脑后可以重新安装，无需把本机的 CLI 复制到仓库。
+
+</details>
+
+### 群聊与席位
+
+- 点项目下的「新建群聊」使用默认配置。初始分工是 Gemini 汇总、审查和前端，GPT 负责后端。只有一个客户端时用「自选」，只加入可用成员。
+- 在「配置 → 成员」调整席位、账号、模型和推理档位。在「配置 → 流程」调整讨论方式、发言顺序、分工及是否人工拍板。
+- 点「保存并设为新群默认」，以后跨项目新建群聊都能复用。已有群聊保留自己的设置。
+
+<details>
+<summary>成员名和客户端的关系、加入工作流与 WorkBuddy 授权</summary>
+
+**怎么看名字？** 例如 `Codex · GPT` 中的 Codex 是接收任务的客户端，GPT 是工作台里的成员名，`@gpt` 是群内席位。CLI 表示命令行入口。Gemini CLI 和 Antigravity 分别启动 `gemini` 与 `agy`，账号、会话和模型列表可以不同。旧成员 `Gemini` 会显示实际绑定的客户端。要换模型，先看对应客户端或 API 提供方的目录。
+
+**怎么加入工作流？** 打开可编辑草稿，点一个步骤。已有席位可以直接选，未加入的成员在「添加到群聊和当前步骤」点 `＋ Codex · GPT` 等按钮。可给同一客户端配置多个席位，分别选择模型和角色。保存草稿后按新配置运行。已锁定的运行仍使用原快照。
+
+**WorkBuddy 授权后打开了桌面应用怎么办？** 允许官方页面返回 WorkBuddy，再切回工作台。首次授权后工作台会重新检查，仍在等待可点「已授权，重新检测」。平时用「检查状态 / 刷新模型」。取消等待只停止本次等待。客户端如果仅列出 Fast、Balanced、Primary、Deep，工作台只能按这些选项派发。只有客户端返回厂商和模型时才能按厂商选具体模型。参见[腾讯公开的 ACP 扩展](https://cloud.tencent.com/document/product/1831/137025)。
+
+</details>
 
 ## 接入与权限
 
@@ -208,6 +246,52 @@ flowchart LR
 
 **Skill 可以跨项目复用。** 在「技能 → 导入共享 Skill」上传 `.zip` 或 ZIP 格式的 `.skill` 包，工作台会解压成文件夹并保留脚本、模板和示例的相对路径。按席位或阶段选择要用的技能，成员收到目录和读取说明后按需查阅。只需一段说明时也可以粘贴 Markdown。
 
+## 常见问题
+
+<details>
+<summary>git clone 失败，错误地址里出现了别的镜像域名</summary>
+
+先检查 Git 是否为 GitHub 配置了地址替换。可在终端查看规则来源。
+
+```bash
+git config --show-origin --get-regexp '^url\..*\.insteadof$'
+```
+
+如果输出表明用户级配置把 GitHub 请求转到了已失效的镜像，在 Linux / macOS 可仅对本次克隆跳过全局配置。该命令不会修改现有设置，也会暂时忽略全局配置中的代理等其他选项。
+
+```bash
+GIT_CONFIG_GLOBAL=/dev/null git clone https://github.com/5httt/multi-agent-session.git
+```
+
+也可直接[下载源码 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip)。克隆的目录通常叫 `multi-agent-session`，GitHub ZIP 解压后通常叫 `multi-agent-session-main`。两者都从包含 `main.py` 的目录启动。
+
+</details>
+
+<details>
+<summary>端口已占用，或想把存档放在仓库外</summary>
+
+```bash
+python3 -X utf8 -B main.py --open --port 0 --data "../workbench-data"
+```
+
+`--port 0` 让系统选择空闲端口，实际地址以终端为准。也可以改为固定端口。`--data` 的相对路径以运行命令的目录为准，切换到空目录会看到全新的工作台。Windows 可把 `python3` 换成 `python`。只启动服务时去掉 `--open`。
+
+</details>
+
+<details>
+<summary>看到客户端或模型了，为什么不能发言或改文件？</summary>
+
+发现安装目录、握手成功、列出模型和真正完成一次请求是不同的检查。先在「模型与账号」确认登录与可用模型，再向该席位单独发一句「请只回复收到」。能对话但不能修改文件时，检查接入方式和原生权限。API 直连的能力见[接入与权限](#接入与权限)。
+
+</details>
+
+<details>
+<summary>流程停在等待人工，怎样继续？</summary>
+
+打开「工作流 → 运行记录」，查看当前步骤的原因。人工拍板需要选择去向，取证缺少条件时补充信息后重试。若界面提示旧任务还在退出，先等它退出。终审期间文件发生变化时，重新核对最新文件后再作决定。
+
+</details>
+
 ## 本地存档
 
 工作台默认使用仓库根目录下的 **`.room-data/`** 作为统一存档目录。下列内容会随使用情况创建。
@@ -242,6 +326,8 @@ python -X utf8 -B main.py --open --port 8768 --data "..\workbench-data"
 | 入口 | 内容 |
 | --- | --- |
 | [main.py](main.py) · [backend/](backend/) | HTTP 服务、群聊调度、工作流、事件与交付报告 |
+| [backend/paths.py](backend/paths.py) · [项目文件](backend/projects/workspace_files.py) | 路径归一化、文件引用、搜索和变更快照 |
+| [预制工作流](backend/workflow_presets.py) · [工作流库](backend/workflow_assets.py) · [运行引擎](backend/workflows.py) | 模板定义、按群绑定席位、版本管理与步骤调度 |
 | [backend/agents/](backend/agents/) · [native/](native/) | 客户端适配、模型发现、原生会话、工具回执与角色说明 |
 | [backend/projects/](backend/projects/) | 项目同步、资料库授权、Git 工作树和目录管理 |
 | [web/](web/) | 无需构建的网页，包含聊天、代码视图、画布及配置面板 |
@@ -250,23 +336,68 @@ python -X utf8 -B main.py --open --port 8768 --data "..\workbench-data"
 
 ## 验证
 
-在仓库根目录运行 Python 和 JavaScript 回归测试。以下两组使用测试环境和模拟运行器。
+在仓库根目录运行。Python 测试使用临时存档，前端测试使用 Node.js 自带的测试运行器。以下命令在 Python 3.12、3.14 和 Node.js 26 的 Linux 环境验证。
+
+```bash
+python3 -X utf8 -B -m unittest discover -s tests -p "test_*.py" -v
+node --test tests/test_*.cjs
+python3 -X utf8 -B -m tests.bench_workbench
+```
+
+[本地基准](tests/bench_workbench.py)使用同一组临时数据，预热后采样七次。`ms` 是耗时中位数，`statements` 是一次操作执行的 SQL 语句数。比较两个版本时应在相同机器上使用同一份基准脚本。
+
+<details>
+<summary>本地性能对比与复测方法</summary>
+
+在 Linux、Python 3.14.10、SQLite 3.55.0 上，用同一份脚本交替测试 [f3315e5](https://github.com/5httt/multi-agent-session/commit/f3315e5acd9b8040a9d04a53c57410953fcd1c55) 和本次优化后的代码各三轮。下表取三轮中位数，计时只覆盖本地操作，不含模型响应、网络或浏览器渲染。
+
+| 操作 | 原版耗时 | 优化后耗时 | 每次执行的 SQL 条数 |
+| --- | ---: | ---: | ---: |
+| 完整读取含 27,660 条事件的群聊 | 158.40 ms | 59.47 ms | 165 → 25 |
+| 读取同一群聊的定稿列表 | 379.11 ms | 0.65 ms | 3 → 3 |
+| 汇总 100 份提案及附言 | 1.66 ms | 0.89 ms | 101 → 2 |
+| 编译重复使用同一席位的 40 个步骤 | 6.10 ms | 2.30 ms | 284 → 9 |
+| 从 200 份模板中列出当前项目可用的工作流 | 20.86 ms | 0.37 ms | 201 → 1 |
+| 计算 1,500 个源码文件的 SHA-256 快照 | 102.26 ms | 18.11 ms | 0 → 0 |
+
+复测时将当前的 `tests/bench_workbench.py` 复制到原版的 `tests/` 目录，在两个版本的根目录分别运行上面的基准命令。机器、磁盘缓存、群聊内容和项目规模会影响耗时。定稿列表的 SQL 条数相同，主要节省了逐条检查流式文本片段的时间。
+
+</details>
+
+<details>
+<summary>Windows PowerShell 测试命令</summary>
 
 ```powershell
 python -X utf8 -B -m unittest discover -s tests -p "test_*.py" -v
 $testFiles = (Get-ChildItem -LiteralPath tests -Filter 'test_*.cjs').FullName
 node --test @testFiles
+python -X utf8 -B -m tests.bench_workbench
 ```
 
-可选的浏览器回归需要本机安装 Edge，且 Node.js 可以加载 `playwright`。它使用临时数据库和随机端口，覆盖桌面与窄屏布局、切群、查找、拍板、权限确认和断线恢复。可加 `--screenshots <目录>` 保存截图，或用 `--measure-only` 测量加载与增量读取。
+</details>
 
-```powershell
-python -X utf8 -B -m tests.verify_web
+<details>
+<summary>浏览器回归与 README 截图</summary>
+
+让 Node.js 可以加载 Playwright，安装 Chromium 后运行下面的命令。测试在临时存档和系统分配的端口上使用模拟成员，结束时关闭服务。已有 Edge 可省略 `--channel chromium`。
+
+```bash
+npm install --prefix . --no-save --package-lock=false playwright
+npx playwright install chromium
+python3 -X utf8 -B -m tests.verify_web --channel chromium
+python3 -X utf8 -B -m tests.verify_web --channel chromium --presets --screenshots test-results/presets
 ```
 
-下列命令会调用本机已安装的原生客户端，可能消耗账号额度。需要验证真实发言、工具执行和跨成员交接时再运行。
+常规回归覆盖桌面与窄屏布局、切群、查找、权限确认和断线恢复。加 `--measure-only` 可测量加载与增量读取。`--presets` 会逐一载入模板，操作一次人工拍板并核对完成结果。
 
-```powershell
-python -X utf8 -B -m tests.verify_drivers
-python -X utf8 -B -m tests.verify_room
+</details>
+
+<details>
+<summary>真实客户端联调，会使用本机账号并可能消耗额度</summary>
+
+```bash
+python3 -X utf8 -B -m tests.verify_drivers
+python3 -X utf8 -B -m tests.verify_room
 ```
+
+</details>

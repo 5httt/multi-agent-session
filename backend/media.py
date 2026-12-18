@@ -2,7 +2,9 @@
 
 import base64
 import json
+from collections import deque
 
+from backend.paths import legacy_attachment
 from backend.projects import file_library
 from backend.workbench import ApiError
 
@@ -24,8 +26,7 @@ def discard(service, db, rid, aid, *, deleting_room=False):
         db.execute("DELETE FROM attachments WHERE room_id=? AND id=?", (rid, aid))
     elif not row["stored"]:
         return
-    legacy = service.root / "attachments" / rid / aid
-    if legacy.resolve() == legacy and legacy.is_relative_to(service.root / "attachments"):
+    if legacy := legacy_attachment(service.root, rid, aid):
         legacy.unlink(missing_ok=True)
 
 
@@ -64,7 +65,7 @@ def plan(db, room, run, *, queued=False):
     """Follow this task's sources and explicit references with recipient visibility at each hop."""
     rid, pid = room["id"], run["participant_id"] or run["actor"]
     allowed = file_library.permitted(db, run)
-    pending = [run["source_id"], *json.loads(run["supplement_ids"] or "[]")]
+    pending = deque([run["source_id"], *json.loads(run["supplement_ids"] or "[]")])
     if queued:
         pending.extend(json.loads(run["params"]).get("_carry_supplements", []))
     if run["role"] in ("backend", "frontend", "single", "worktree", "review", "direct_review"):
@@ -78,7 +79,7 @@ def plan(db, room, run, *, queued=False):
             pending.append(board[0])
     seen, references = set(), {}
     while pending:
-        seq = pending.pop(0)
+        seq = pending.popleft()
         if not seq or seq in seen or seq < (room["history_floor"] or 0):
             continue
         seen.add(seq)

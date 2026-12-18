@@ -3,12 +3,14 @@ import hashlib
 import json
 import logging
 import re
+import stat
 import time
 from datetime import datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import PureWindowsPath
 
 from backend.agents.drivers import workflow_tool_status
 from backend.framework import availability_error, tagged
+from backend.paths import project_file, resolved_folder
 from backend.workbench import ApiError, fields, label
 
 # Labels are shared with the editor. A family without subscribers never queues work.
@@ -523,13 +525,9 @@ def fire(service, db, room, rule, cfg, event, now, dispatched=None):
 
 def file_stamp(root, service_root, name):
     try:
-        path = (root / name).resolve()
-        if not path.is_relative_to(root) or ".git" in {p.lower() for p in path.relative_to(root).parts} or (
-                service_root.is_relative_to(root) and path.is_relative_to(service_root)):
-            return "absent"
-        s = path.stat()
-        return str((s.st_mtime_ns,s.st_size)) if path.is_file() else "absent"
-    except (OSError, RuntimeError):
+        s = project_file(root, name, service_root).stat()
+        return str((s.st_mtime_ns,s.st_size)) if stat.S_ISREG(s.st_mode) else "absent"
+    except (OSError, RuntimeError, ValueError):
         return "absent"
 
 
@@ -564,7 +562,7 @@ def clock(service, db, room, rule, cfg, now):
                                          "AND r.status='running'", (flow["id"],)).fetchone():
                 return
             prefix = f"{flow['id']}:"
-        root = service.workspace(rid).resolve()
+        root = resolved_folder(service.workspace(rid))
         stamp = prefix + file_stamp(root,service.root,cfg["path"])
         due = old is not None and old.startswith(prefix)
         event.update(name=cfg["path"],text=cfg["path"])
@@ -617,8 +615,13 @@ def clock(service, db, room, rule, cfg, now):
 
 
 def destinations(db, rule):
-    return db.execute("SELECT * FROM rooms WHERE NOT library_deleting AND (? IS NULL OR id=?) "
-                      "AND (? IS NULL OR project_id=?)", (rule["room_id"],)*2 + (rule["project_id"],)*2).fetchall()
+    sql = "SELECT * FROM rooms WHERE NOT library_deleting"
+    params = []
+    for key, column in (("room_id", "id"), ("project_id", "project_id")):
+        if rule[key] is not None:
+            sql += f" AND {column}=?"
+            params.append(rule[key])
+    return db.execute(sql, params).fetchall()
 
 
 def tick(service, now=None):

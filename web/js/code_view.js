@@ -1249,18 +1249,34 @@ function runProcessHtml(run, events) {
 }
 
 export function renderSplitPaneHtml(seatId, runs, events, stepNames) {
+  return renderSplitPanesHtml([seatId], runs, events, stepNames);
+}
+
+export function renderSplitPanesHtml(seatIds, runs, events, stepNames) {
+  const panes = new Map(seatIds.map(id => [id, {seatRuns: [], scopedEvents: []}]));
+  for (const run of runs) {
+    if (run.visibility !== 'private') panes.get(run.participant_id || run.actor)?.seatRuns.push(run);
+  }
+  // Only the selected run in each visible pane needs a receipt timeline.
+  const byRun = new Map();
+  for (const [id, pane] of panes) {
+    const {seatRuns} = pane;
+    const preferredId = paneSelectedRun.get(`${state.activeChatId}:${id}`);
+    pane.activeRun = seatRuns.findLast(r => Object.hasOwn(ACTIVE_RUN_STATUSES, r.status));
+    pane.selectedRun = seatRuns.find(r => r.id === preferredId) || pane.activeRun ||
+      seatRuns.findLast(r => CODE_ROLES.has(r.role)) || seatRuns.at(-1) || null;
+    if (pane.selectedRun) byRun.set(pane.selectedRun.id, pane.scopedEvents);
+  }
+  for (const e of events) {
+    if (e.visibility !== 'private') byRun.get(e.run_id)?.push(e);
+  }
+  return seatIds.map(id => renderPane(id, panes.get(id), stepNames)).join('');
+}
+
+function renderPane(seatId, {seatRuns, activeRun, selectedRun, scopedEvents}, stepNames) {
   const cid = state.activeChatId;
   const seat = getParticipantById(seatId);
   const displayName = seat?.display_tag || seatId;
-  const seatRuns = runs.filter((r) => (r.participant_id || r.actor) === seatId && r.visibility !== 'private');
-  const activeRun = seatRuns.findLast((r) => Object.hasOwn(ACTIVE_RUN_STATUSES, r.status));
-  const preferredId = paneSelectedRun.get(`${cid}:${seatId}`);
-  const selectedRun =
-    seatRuns.find((r) => r.id === preferredId) ||
-    activeRun ||
-    seatRuns.findLast((r) => CODE_ROLES.has(r.role)) ||
-    seatRuns[seatRuns.length - 1] ||
-    null;
 
   const isActive = Boolean(selectedRun && Object.hasOwn(ACTIVE_RUN_STATUSES, selectedRun.status));
   const statusKey = selectedRun ? selectedRun.status : 'idle';
@@ -1272,7 +1288,6 @@ export function renderSplitPaneHtml(seatId, runs, events, stepNames) {
   const modelStr = selectedRun?.model_used || selectedRun?.model_requested || seat?.overrides?.model || '';
   const effStr = selectedRun?.effort_used || selectedRun?.effort_requested || seat?.overrides?.effort || '';
   const roleLabel = runLabel(selectedRun, stepNames) || seat?.role_in_chat?.slice(0, 18) || '待命席位';
-  const scopedEvents = selectedRun ? events.filter(e => e.run_id === selectedRun.id && e.visibility !== 'private') : [];
   const changedFiles = extractChangedFiles(scopedEvents);
 
   const paneKey = `${cid}:${seatId}`;
@@ -1451,7 +1466,7 @@ export function renderCodeWorkspace() {
       </div>
     </div>
     <div class="code-split-grid cols-${colCount}${isCompactSingle ? ' compact-single' : ''}">
-      ${seatIds.map((sid) => renderSplitPaneHtml(sid, runs, events, stepNames)).join('')}
+      ${renderSplitPanesHtml(seatIds, runs, events, stepNames)}
     </div>
   `;
 

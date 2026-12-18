@@ -1,7 +1,7 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {api, openSseStream, uploadDraftFiles} = require('../web/js/api.js');
-const {mergeChatEvents, sidebarResults, waitingApprovals} = require('../web/js/chat_sync.js');
+const {entriesByFolder, mergeChatEvents, sidebarCounts, sidebarResults, waitingApprovals} = require('../web/js/chat_sync.js');
 
 test('a late snapshot replaces only its own interval and patches old question states', () => {
   const old = [{id: 1, kind: 'message'}, {id: 3}, {id: 5}, {id: 7}, {id: 8}];
@@ -29,6 +29,21 @@ test('navigation searches all chats by project, folder or title and filters atte
   assert.deepEqual(results('资料 文档', 'all'), ['b']);
   assert.deepEqual(results('library','attention'), ['a']);
   assert.deepEqual(results('none','attention'), []);
+});
+
+test('folder grouping keeps source order, including unfiled entries, and counts each chat once', () => {
+  const entries = [{id:'a', folder_id:'f', busy:true}, {id:'b', attention:'待处理'},
+    {id:'c', folder_id:'f', busy:true, attention:'待授权'}, {id:'d', folder_id:null}];
+  const groups = entriesByFolder(entries);
+  assert.deepEqual(groups.get('f'), [entries[0], entries[2]]);
+  assert.deepEqual(groups.get(null), [entries[1], entries[3]]);
+  const chats = new Map([['1',entries], ['2',[]]]);
+  assert.deepEqual(sidebarCounts(chats), {attention:2, busy:2, pending:new Map([['1',2],['2',0]])});
+  const projects = [{id:'1', name:'one'}, {id:'2', name:'two'}];
+  const results = (query, filter) => sidebarResults(projects, chats, [], query, filter).map(r => r.chat?.id);
+  assert.deepEqual(results(' ', 'attention'), ['b','c']);
+  assert.deepEqual(results('one 待授权', 'busy'), ['c']);
+  assert.deepEqual(results('  TWO', 'all'), [undefined]);
 });
 
 test('only outstanding authorizations on live public runs appear in the action bar', () => {

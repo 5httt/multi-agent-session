@@ -1,0 +1,160 @@
+"""Run the shipped presets through the normal chat API with deterministic local replies."""
+
+import json
+import unittest
+import uuid
+
+from backend.framework import DEFAULT
+from backend.projects import worktree_runs
+from backend.workflow_presets import bind_seats, builtin_templates
+from tests.test_framework import FrameworkFixture
+from tests.test_workflows import review_details
+
+
+AGREE = dict(outcome="agree", proposal_version=1)
+DONE = dict(outcome="completed")
+PASS = dict(outcome="approved", completion=review_details())
+REVISE = dict(outcome="changes_requested", handoff="补测空值")
+
+
+class PresetTests(FrameworkFixture, unittest.TestCase):
+    def test_single_seat_parallel_fallback_also_works_before_saving_the_draft(self):
+        graph = builtin_templates()["parallel_delivery"]["graph"]
+        bind_seats(graph, ["gpt"], DEFAULT)
+        step = next(n for n in graph["nodes"] if n["id"] == "parallel")
+        self.assertEqual((step["module"], step["agents"]), ("implement", ["gpt"]))
+        self.assertNotIn("agent_overrides", step)
+
+    def group(self, *seats):
+        pid = self.service.snapshot(self.rid)["room"]["project_id"]
+        self.rid = self.service.workbench.group_chats(pid, dict(agent_ids=list(seats)))["id"]
+        self.base = "/api/chats/" + self.rid
+
+    def apply(self, key, revision=0):
+        result = self.api("POST", "/workflow/apply", dict(workflow_id=key, revision=revision))
+        self.assertFalse(result["unbound_nodes"])
+        checked = self.api("POST", "/workflow/validate")
+        self.assertTrue(checked["valid"], checked["errors"])
+        return {node["id"]: node for node in result["graph"]["nodes"]}
+
+    def test_catalog_binds_every_preset_without_mutating_saved_graphs(self):
+        catalog = self.service.framework.route("GET", "/api/workflows", {})[1]["workflows"]
+        self.assertEqual(len(catalog), 11)
+        self.assertEqual({p["category"] for p in catalog}, {"开发", "修复", "决策", "优化", "交付"})
+        for seats in (["gpt"], ["gemini", "gpt"], ["claude", "gemini", "gpt"]):
+            self.group(*seats)
+            for revision, item in enumerate(catalog):
+                with self.subTest(seats=seats, key=item["id"]):
+                    nodes = self.apply(item["id"], revision)
+                    self.assertEqual(len(nodes), item["node_count"])
+                    for node in nodes.values():
+                        self.assertLessEqual(set(node.get("agents", [])), set(seats))
+                    if "parallel" in nodes:
+                        parallel = nodes["parallel"]
+                        self.assertEqual(len(parallel["agents"]), min(2, len(seats)))
+                        self.assertEqual(parallel["module"], "implement" if len(seats) == 1 else "parallel_implement")
+                    saved = self.service.framework.route("GET", "/api/workflows/" + item["id"], {})[1]["graph"]
+                    self.assertFalse(any(n.get("agents") for n in saved["nodes"]))
+
+    def start(self, key, *votes, seats=("gpt",)):
+        self.group(*seats)
+        self.nodes = self.apply(key)
+        script = iter(votes)
+
+        def reply(actor, role, prompt, native, cwd, *args, **options):
+            self.calls.append((actor, role, prompt, cwd))
+            if role == "worktree":
+                (cwd / f"{actor}.txt").write_text("实现或补测", "utf8")
+            return "核查记录\n[[WORKFLOW_RESULT " + json.dumps(next(script)) + "]]", native or str(uuid.uuid4())
+
+        self.service.runner = reply
+        run = self.api("POST", "/workflow/runs", dict(request_id=key, revision=1, input="导出 CSV"))
+        self.path = f'/workflow/runs/{run["id"]}'
+        return self.settled()
+
+    def settled(self):
+        self.wait(lambda _: self.api("GET", self.path)["status"] not in ("running", "stopping"))
+        return self.api("GET", self.path)
+
+    def action(self, state, name="select", **kwargs):
+        self.api("POST", self.path + "/actions", dict(action=name, request_id=uuid.uuid4().hex,
+                 entry_id=state["current_entry_id"], **kwargs))
+        return self.settled()
+
+    def check(self, state, expected, status="completed"):
+        self.assertEqual(state["status"], status, state["error"])
+        self.assertEqual([entry["node_id"] for entry in state["entries"]], expected.split())
+        if status == "completed":
+            self.assertTrue(state["completion"])
+
+    def test_decision_rejection_reopens_discussion_with_note_and_never_writes(self):
+        run = self.start("plan_decision", AGREE, AGREE)
+        self.check(run, "discussion approval", "waiting_human")
+        run = self.action(run, outcome="rejected", note="需要支持分号")
+        self.check(run, "discussion approval discussion approval", "waiting_human")
+        self.assertIn("需要支持分号", self.calls[1][2])
+        self.check(self.action(run, outcome="approved"), "discussion approval discussion approval")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_approved_delivery_waits_then_passes_human_note_to_writer_and_review(self):
+        run = self.start("approved_delivery", AGREE, DONE, REVISE, DONE, PASS)
+        self.check(run, "discussion approval", "waiting_human")
+        self.assertEqual(len(self.calls), 1)
+        run = self.action(run, outcome="approved", note="保留 UTF-8")
+        self.check(run, "discussion approval implement review implement review")
+        self.assertIn("保留 UTF-8", self.calls[1][2])
+        self.assertIn("保留 UTF-8", self.calls[-1][2])
+        self.assertIn("补测空值", self.calls[3][2])
+
+    def test_bugfix_refreshes_reproduction_evidence_only_for_wrong_case(self):
+        run = self.start("bug_regression", DONE, DONE, dict(outcome="invalid_case"), DONE, DONE, REVISE, DONE, PASS)
+        self.check(run, "reproduce implement review reproduce implement review implement review")
+        self.assertEqual(run["loop_counts"], {"reproduce-again": 1, "revise-implement": 1})
+        self.assertEqual(run["entries"][-1]["inputs"][0]["entry_id"], run["entries"][3]["id"])
+
+    def test_missing_input_and_incomparable_measurements_pause_without_automatic_approval(self):
+        run = self.start("performance_check", dict(outcome="needs_input"), DONE, DONE, REVISE, DONE,
+                         dict(outcome="incomparable"), PASS)
+        self.check(run, "baseline", "waiting_human")
+        self.assertEqual(run["entries"][0]["outcome"], "needs_input")
+        run = self.action(run, "resume")
+        self.check(run, "baseline implement review implement review", "waiting_human")
+        self.assertEqual(run["entries"][-1]["outcome"], "incomparable")
+        self.assertEqual(run["entries"][3]["inputs"][0]["entry_id"], run["entries"][0]["id"])
+        self.check(self.action(run, "resume"), "baseline implement review implement review")
+
+    def test_integration_rework_routes_to_exact_side(self):
+        run = self.start("fullstack_delivery", AGREE, DONE, DONE, dict(edge_id="revise-frontend"), DONE,
+                         dict(edge_id="revise-backend"), DONE, DONE, PASS)
+        self.check(run, "discussion backend frontend review frontend review backend frontend review")
+        self.assertEqual(run["loop_counts"], {"revise-frontend": 1, "revise-backend": 1})
+
+    def test_parallel_preset_merges_two_real_worktrees_before_review(self):
+        project = self.service.workspace(self.rid)
+        worktree_runs.git(project, "init")
+        (project / "base.txt").write_text("base\n", "utf8")
+        worktree_runs.commit(project)
+        run = self.start("parallel_delivery", AGREE, AGREE, DONE, DONE, PASS, seats=("gemini", "gpt"))
+        self.check(run, "discussion parallel review")
+        self.assertEqual(len({c[3] for c in self.calls if c[1] == "worktree"}), 2)
+        self.assertTrue(run["entries"][1]["merge_commit"])
+        for actor in ("gemini", "gpt"):
+            self.assertTrue((project / f"{actor}.txt").is_file())
+        self.assertEqual(self.calls[-1][3], project)
+
+    def test_single_seat_can_finish_parallel_template_without_git(self):
+        run = self.start("parallel_delivery", AGREE, DONE, PASS)
+        self.check(run, "discussion parallel review")
+        self.assertFalse(any(c[1] == "worktree" for c in self.calls))
+
+    def test_documentation_can_be_returned_for_correction(self):
+        run = self.start("docs_walkthrough", DONE, REVISE, DONE, PASS)
+        self.check(run, "implement review implement review")
+        self.assertIn("补测空值", self.calls[2][2])
+
+    def test_release_blocks_on_missing_evidence_and_can_be_rechecked(self):
+        run = self.start("release_check", DONE, REVISE, PASS)
+        self.check(run, "inventory review", "waiting_human")
+        self.assertEqual(run["entries"][-1]["route_state"], "paused")
+        self.assertNotIn("completion", run)
+        self.check(self.action(run, "resume"), "inventory review")

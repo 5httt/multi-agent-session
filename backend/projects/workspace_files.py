@@ -1,20 +1,60 @@
 """Resolve user-facing file references against the workspace of their originating run."""
 
+import hashlib
 import os
-import re
 import subprocess
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 
+from backend.paths import file_reference, resolved_folder
 from backend.workbench import ApiError
 
 
 RASTER = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
-SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
+SKIP_DIRS = {"node_modules", ".venv", "__pycache__"}
+SNAPSHOT_SKIP = SKIP_DIRS | {".next", "dist", "build", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", "venv"}
+
+
+def walk_project(start, data_root, *, snapshot=False):
+    """Read a directory once, without following links or indexing the running service."""
+    skip = SNAPSHOT_SKIP if snapshot else SKIP_DIRS
+    pending = [(start, "")]
+    while pending:
+        base, prefix = pending.pop()
+        dirs, files = [], []
+        with os.scandir(base) as items:
+            for item in items:
+                if item.is_symlink() or item.name.casefold() == ".git":
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    name = item.name if snapshot else item.name.casefold()
+                    if (name not in skip and base / item.name != data_root
+                            and not (os.name == "nt" and os.path.isjunction(item.path))):
+                        dirs.append(item.name)
+                elif item.is_file(follow_symlinks=False):
+                    files.append(item)
+        if not snapshot:
+            dirs.sort()
+        yield prefix, dirs, files
+        pending.extend((base / name, prefix + name + "/") for name in reversed(dirs))
+
+
+def file_state(cwd, data_root):
+    # Reuse one buffer, but always hash the bytes. Review must catch edits even
+    # when a program has restored both the old file length and timestamp.
+    files = {}
+    buffer = memoryview(bytearray(256 * 1024))
+    for prefix, _, entries in walk_project(resolved_folder(cwd), data_root, snapshot=True):
+        for item in entries:
+            digest = hashlib.sha256()
+            with open(item.path, "rb", buffering=0) as stream:
+                while size := stream.readinto(buffer):
+                    digest.update(buffer[:size])
+            files[prefix + item.name] = digest.hexdigest()
+    return files
 
 
 def locate(service, rid, params):
-    root = service.workspace(rid).resolve()
+    root = service.workspace(rid)
     if run_id := params.get("run_id"):
         with service.condition:
             row = service.db.execute("SELECT coalesce(r.worktree,CASE WHEN r.participant_id IS NULL THEN c.legacy_dir END) "
@@ -23,33 +63,14 @@ def locate(service, rid, params):
         if not row:
             raise ApiError(404, "运行不属于此群")
         if row[0]:
-            root = Path(row[0]).resolve()
-    raw = params.get("path", ".")
-    if not isinstance(raw, str) or not raw or "\0" in raw:
-        raise ApiError(400, "文件路径无效")
-    if raw.lower().startswith("file:"):
-        uri = urlsplit(raw)
-        drive = uri.netloc if re.fullmatch(r"[a-zA-Z]:", uri.netloc) else ""
-        if uri.netloc.lower() not in ("", "localhost") and not drive or uri.query:
-            raise ApiError(403, "仅允许项目本机文件")
-        raw = drive + re.sub(r"^/(?=[a-zA-Z]:/)", "", unquote(uri.path))
-        if uri.fragment:
-            raw += "#" + uri.fragment
-    mark = re.search(r"#L(\d+)(?:-L?(\d+))?$|:(\d+)(?::(\d+))?$", raw)
-    line = end = column = 1
-    if mark:
-        raw = raw[:mark.start()]
-        line = int(mark[1] or mark[3])
-        end, column = int(mark[2] or line), int(mark[4] or 1)
-        if not (1 <= line <= end and column >= 1):
-            raise ApiError(400, "行列范围无效")
-    path = Path(raw)
-    if raw.replace("\\", "/").startswith("//") or ":" in raw[len(path.drive):]:
-        raise ApiError(403, "仅允许项目本机文件")
-    path = (root / path).resolve()
-    if (not path.is_relative_to(root) or any(part.casefold() == ".git" for part in path.relative_to(root).parts)
-            or service.root.is_relative_to(root) and path.is_relative_to(service.root)):
-        raise ApiError(403, "文件不在本项目可浏览范围内")
+            root = Path(row[0])
+    try:
+        root = resolved_folder(root)
+        path, line, end, column = file_reference(root, params.get("path", "."), service.root)
+    except PermissionError as exc:
+        raise ApiError(403, "文件不在本项目可浏览范围内") from exc
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise ApiError(400, "文件路径或行列范围无效") from exc
     if not path.exists():
         raise ApiError(404, "项目文件已移除或工作树已不存在")
     return root, path, line, end, column
@@ -61,21 +82,23 @@ def browse(service, rid, action, params):
     if action == "files":
         if not path.is_dir():
             raise ApiError(400, "需要目录")
-        query = str(params.get("q", "")).casefold()
+        query = str(params.get("q", "")).replace("\\", "/").casefold()
         entries = []
-        for base, dirs, files in os.walk(path):
-            base = Path(base)
-            dirs[:] = sorted(d for d in dirs if d.casefold() not in SKIP_DIRS and not (base / d).is_symlink()
-                             and not (base / d).is_junction() and base / d != service.root)
-            for name in dirs + sorted(files):
-                item = base / name
-                if query in name.casefold() and not item.is_symlink() and name.casefold() != ".git":
-                    entries.append(dict(path=item.relative_to(root).as_posix(), name=name,
-                                        kind="directory" if name in dirs else "file"))
-                    if len(entries) > 300:
-                        return 200, {"entries": entries[:300], "truncated": True}
-            if not query:
-                break
+        parent = "" if relative == "." else relative + "/"
+        try:
+            for prefix, dirs, files in walk_project(path, service.root):
+                for kind, names in (("directory", dirs), ("file", sorted(item.name for item in files))):
+                    for name in names:
+                        key = parent + prefix + name
+                        if query and query not in (key if "/" in query else name).casefold():
+                            continue
+                        if len(entries) == 300:
+                            return 200, {"entries": entries, "truncated": True}
+                        entries.append(dict(path=key, name=name, kind=kind))
+                if not query:
+                    break
+        except OSError as exc:
+            raise ApiError(403, "无法列出项目目录") from exc
         return 200, {"entries": entries, "truncated": False}
     if not path.is_file():
         raise ApiError(400, "需要文件")

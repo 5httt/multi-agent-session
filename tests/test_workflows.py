@@ -5,7 +5,7 @@ import sys
 import threading
 import unittest
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -671,6 +671,24 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.done(new)
         self.assertEqual(self.calls[-1][0], "gpt")
         self.assertIn("新的审查规则", self.calls[-1][2])
+
+    def test_finished_tasks_are_retired_before_publishing_next_step(self):
+        # Observe the transaction boundary directly instead of racing a worker with a sleep.
+        transaction = self.service.tx
+        stale = []
+
+        @contextmanager
+        def observe():
+            with transaction() as db:
+                yield db
+                stale.extend(row[0] for row in db.execute(
+                    "SELECT id FROM runs WHERE room_id=? AND status IN ('succeeded','interrupted','failed')",
+                    (self.rid,)) if row[0] in self.service.active)
+
+        with patch.object(self.service, "tx", observe):
+            self.save(graph())
+            self.done(self.start())
+        self.assertFalse(stale)
 
     def test_stop_waits_for_exit_and_supplement_does_not_start_legacy_flow(self):
         entered, release = threading.Event(), threading.Event()

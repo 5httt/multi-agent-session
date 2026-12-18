@@ -2,12 +2,12 @@
 
 import json
 import os
-import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 from backend.agents import drivers, native_history
+from backend.paths import native_path
 
 
 def task_alive(task):
@@ -52,10 +52,7 @@ def records(client, home, work, sid):
     elif client == "gpt":
         with closing(sqlite3.connect(native_history.codex_state(home).as_uri() + "?mode=ro", uri=True)) as db:
             row = db.execute("SELECT cwd,rollout_path FROM threads WHERE id=?", (sid,)).fetchone()
-        paths = [Path(row[1])] if row and native_history.same_path(row[0], work) else []
-        if paths and os.name == "nt" and re.fullmatch(r"\\\\\?\\[A-Za-z]:", paths[0].drive):
-            # The Codex index uses an extended DOS path while its home uses a normal drive path.
-            paths = [Path(str(paths[0])[4:])]
+        paths = [native_path(row[1])] if row and native_history.same_path(row[0], work) else []
     elif client == "gemini":
         paths = list(native_history.gemini_files(home, work, sid))
     else:

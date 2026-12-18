@@ -63,17 +63,24 @@ def history(db, room, item=None):
                     plans[-1]["body"] = row["body"].partition(separator)[0] + (separator + note if note else "")
 
     if source in (None, "legacy"):
+        # Old rooms froze either an explicit event or a synthesis used to launch
+        # implementation. Start with those IDs instead of testing every delta.
         rows = db.execute("""
+            WITH candidates(id) AS (
+                SELECT contract_id FROM rooms WHERE id=:rid
+                UNION ALL SELECT id FROM events WHERE room_id=:rid AND visibility='public'
+                    AND (kind='contract' OR event_type='contract_frozen')
+                UNION ALL SELECT source_id FROM runs WHERE room_id=:rid AND role IN ('backend','frontend','review')
+            )
             SELECT e.id AS key,e.id AS event_id,e.created_at,e.proposal_version AS version,'approved' AS status,
                    'contract' AS body_source,CASE WHEN :detail THEN e.text END AS body
             FROM events e LEFT JOIN runs r ON r.id=e.run_id AND r.room_id=e.room_id
-            WHERE e.room_id=:rid AND e.visibility='public' AND (:number IS NULL OR e.id=:number)
+            WHERE e.id IN (SELECT id FROM candidates) AND e.room_id=:rid AND e.visibility='public'
+              AND (:number IS NULL OR e.id=:number)
               AND (e.id=(SELECT contract_id FROM rooms WHERE id=:rid) OR e.kind='contract' OR e.event_type='contract_frozen'
-                   OR (e.kind='message' AND r.role='synthesis' AND r.marker='[[CONSENSUS]]'
-                       AND EXISTS (SELECT 1 FROM runs n WHERE n.room_id=:rid AND n.source_id=e.id
-                                   AND n.role IN ('backend','frontend','review'))))
-              AND NOT EXISTS(SELECT 1 FROM proposals p WHERE p.room_id=e.room_id
-                             AND (p.event_id=e.id OR p.contract_id=e.id))""", args)
+                   OR (e.kind='message' AND r.role='synthesis' AND r.marker='[[CONSENSUS]]'))
+              AND e.id NOT IN (SELECT event_id FROM proposals WHERE room_id=:rid AND event_id IS NOT NULL
+                               UNION ALL SELECT contract_id FROM proposals WHERE room_id=:rid AND contract_id IS NOT NULL)""", args)
         for row in rows:
             append(row, "legacy")
 

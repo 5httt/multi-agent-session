@@ -1,7 +1,7 @@
 'use strict';
 
 import { api, openSseStream, uploadDraftFiles } from './api.js';
-import { mergeChatEvents, sidebarResults, waitingApprovals } from './chat_sync.js';
+import { entriesByFolder, mergeChatEvents, sidebarCounts, sidebarResults, waitingApprovals } from './chat_sync.js';
 import { initTimelineNav } from './timeline_nav.js';
 import { closePlanHistory, openPlanHistory } from './plan_history.js';
 import { closeCoordination, openCoordination } from './coordination.js';
@@ -467,13 +467,16 @@ function entryMenu(kind, id, label, pid = '') {
 }
 
 function groupedEntries(folders, entries, render) {
+  if (!folders.length) return entries.filter(e => !e.folder_id).map(render).join('');
+  const groups = entriesByFolder(entries);
+  const children = id => (groups.get(id) || []).map(render).join('');
   return folders.map((f) => {
     const open = !closedFolders.has(f.id);
     return `<div class="library-entry"><button type="button" class="library-folder" data-folder-toggle="${escapeHtml(f.id)}"
       aria-expanded="${open}">${open ? '▾' : '▸'}　${escapeHtml(f.name)}</button>
       ${entryMenu('sidebar-folders', f.id, f.name, f.project_id)}</div>
-      ${open ? `<div class="library-children">${entries.filter((e) => e.folder_id === f.id).map(render).join('')}</div>` : ''}`;
-  }).join('') + entries.filter((e) => !e.folder_id).map(render).join('');
+      ${open ? `<div class="library-children">${children(f.id)}</div>` : ''}`;
+  }).join('') + children(null);
 }
 
 function confirmAction(title, message, submitLabel) {
@@ -645,9 +648,9 @@ function renderSidebarTree(force = false) {
   state.treeSig = sig;
 
   const tree = $('project-tree');
-  const all = [...state.projectChats.values()].flat();
-  $('nav-attention').textContent = all.filter(c => c.attention).length || '';
-  $('nav-busy').textContent = all.filter(c => c.busy).length || '';
+  const counts = sidebarCounts(state.projectChats);
+  $('nav-attention').textContent = counts.attention || '';
+  $('nav-busy').textContent = counts.busy || '';
   $('project-head').hidden = Boolean(filtered);
   document.querySelectorAll('[data-nav-filter]').forEach(b =>
     b.setAttribute('aria-pressed', String(navFilter === b.dataset.navFilter)));
@@ -665,7 +668,7 @@ function renderSidebarTree(force = false) {
     tree.innerHTML = groupedEntries(rootFolders, state.projects, (p) => {
       const expanded = state.expandedProjects.has(p.id);
       const chats = state.projectChats.get(p.id) || [];
-      const attention = chats.filter(c => c.attention).length;
+      const attention = counts.pending.get(p.id) || 0;
       const creating = creatingChats.has(p.id);
 
       const chatsHtml = expanded

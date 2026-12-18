@@ -12,10 +12,12 @@
 
 | 要修改的行为 | 对应代码 |
 | --- | --- |
+| 源码与存档位置、项目路径、文件链接与快照 | [paths.py](backend/paths.py) 统一路径和命名规则，[workspace_files.py](backend/projects/workspace_files.py) 遍历目录、计算快照和预览文件 |
 | 群聊阶段、席位顺序、方案版本、插话与私聊投递 | [framework.py](backend/framework.py) |
 | 补充按席位送达、公开协作任务和事件规则 | [deliveries.py](backend/deliveries.py)、[coordination.py](backend/coordination.py)、[triggers.py](backend/triggers.py) |
 | 终审依据、遗留问题、完成报告和底部通知 | [completion.py](backend/completion.py)、[completion.js](web/js/completion.js) |
-| 可编辑工作流图、工作流与步骤库、运行快照、具名出口、回环、暂停与接续 | [workflows.py](backend/workflows.py)、[workflow_assets.py](backend/workflow_assets.py)、[原生回执核对](backend/agents/workflow_recovery.py) |
+| 预制工作流、步骤库、应用模板时的席位绑定 | [workflow_presets.py](backend/workflow_presets.py) 定义预制图与分工，[workflow_assets.py](backend/workflow_assets.py) 负责目录、版本与草稿 |
+| 可编辑工作流图、运行快照、具名出口、回环、暂停与接续 | [workflows.py](backend/workflows.py)、[workflow_routes.py](backend/workflow_routes.py)、[原生回执核对](backend/agents/workflow_recovery.py) |
 | 项目与群聊 API、持久化、恢复、配置继承 | [room_app.py](backend/room_app.py)、[workbench.py](backend/workbench.py) |
 | 资料根目录与目录树、席位读取权限、附件引用与转交 | [library_storage.py](backend/projects/library_storage.py)、[file_library.py](backend/projects/file_library.py)、[media.py](backend/media.py) |
 | 项目说明与 MCP 同步、整理文件夹、原生会话绑定、Git 工作树 | [project_sync.py](backend/projects/project_sync.py)、[library.py](backend/projects/library.py)、[chat_index.py](backend/projects/chat_index.py)、[worktree_runs.py](backend/projects/worktree_runs.py) |
@@ -59,7 +61,7 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[dsh.py](backend/agents/dsh.py) �
 
 | 文件 | 处理方式 |
 | --- | --- |
-| `backend/`、`web/`、`native/`、`tests/`、启动入口、README、AGENT.md、AGENTS.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明 |
+| `backend/`、`web/`、`native/`、`tests/`、`assets/`、启动入口、README、AGENT.md、AGENTS.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明。README 插图使用[模拟项目的浏览器回归](tests/verify_presets.cjs)生成 |
 | 根目录的 `docs/` | 本地设计稿、接口草稿、验收记录和附件统一放在这里。整个目录留在本机，不强制添加，公开说明不依赖其中的文件 |
 | `.runtime/` | 仅提交 `package.json` 和 `package-lock.json`。各家 CLI、安装包和依赖目录留在本机。新增客户端时更新 [环境依赖与下载](README.md#环境依赖与下载) |
 | `.room-data/`、SQLite 数据库、资料库、运行日志和临时目录 | 留在本机。自定义 `--data` 或资料根目录应放在仓库外，避免附带聊天、附件和其他项目 |
@@ -75,7 +77,7 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[dsh.py](backend/agents/dsh.py) �
 ```powershell
 gh api user --jq .login
 git init -b main
-git add -- .gitignore AGENT.md AGENTS.md README.md main.py backend web native tests .runtime/package.json .runtime/package-lock.json
+git add -- .gitignore AGENT.md AGENTS.md README.md main.py backend web native tests assets .runtime/package.json .runtime/package-lock.json
 git diff --cached --stat
 git ls-files -- docs/
 ```
