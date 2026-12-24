@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from backend import workflow_status
 from backend.agents import antigravity, drivers, runner_catalog
 from backend.paths import WORKSPACES, portable_name, resolved_folder, same_folder
 from backend.projects import chat_index, project_sync
@@ -20,6 +21,8 @@ ACTIVE_LOGINS = ("pending", "reauthorizing")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runner_connections(runner TEXT PRIMARY KEY, mode TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runner_catalog_cache(
+ runner TEXT NOT NULL, mode TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(runner,mode));
 CREATE TABLE IF NOT EXISTS projects(
  id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, mcp_servers TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS agents(
@@ -67,7 +70,7 @@ def project_name(value):
 
 
 def absolute_folder(value):
-    if not isinstance(value, str) or not Path(value).is_absolute():
+    if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
         raise ApiError(400, "需要文件夹的绝对路径")
     try:
         return resolved_folder(value)
@@ -114,7 +117,7 @@ def migrate(db, root):
 
 
 class Workbench:
-    def __init__(self, service):
+    def __init__(self, service, *, background_catalog=False):
         self.service = service
         self.db = service.db
         self.creating = threading.Lock()
@@ -126,9 +129,34 @@ class Workbench:
         saved = self.db.execute("SELECT mode FROM runner_connections WHERE runner='gemini'").fetchone()
         self.gemini_mode = saved[0] if saved else "gemini_cli"
         self.switching_gemini = False
-        self.catalog = dict(runner_catalog.discover(self.gemini_mode == "account"))
-        self._include_saved_claude_aliases(self.catalog["claude"]["models"])
+        self.catalog_jobs = {}
+        self.background_catalog = background_catalog
+        if background_catalog:
+            self.catalog = {actor: self._local_catalog(actor) for actor in chat_index.ACTORS}
+        else:
+            self.catalog = dict(runner_catalog.discover(self.gemini_mode == "account"))
+            self._include_saved_claude_aliases(self.catalog["claude"]["models"])
         self.quota_checked = time.monotonic() if self.gemini_mode == "account" else 0
+
+    def _catalog_mode(self, actor):
+        return self.gemini_mode if actor == "gemini" else "cli"
+
+    def _local_catalog(self, actor):
+        mode = self._catalog_mode(actor)
+        _, info = runner_catalog.local_info(actor, account=mode == "account")
+        row = self.db.execute("SELECT body FROM runner_catalog_cache WHERE runner=? AND mode=?", (actor, mode)).fetchone()
+        if row and info["installed"]:
+            try:
+                saved = json.loads(row[0])
+                if (isinstance(saved, dict) and saved.get("path") == info["path"]
+                        and isinstance(saved.get("models"), dict)
+                        and all(isinstance(v, dict) for v in saved["models"].values())):
+                    for key in ("version", "models", "default_model", "model_source"):
+                        if key in saved:
+                            info[key] = saved[key]
+            except (ValueError, TypeError):
+                pass  # A broken cache must never prevent opening the workbench.
+        return dict(info, catalog_stale=bool(info["models"]), catalog_pending=True)
 
     def default_account_id(self, runner):
         if runner == "gemini":
@@ -162,6 +190,8 @@ class Workbench:
         if not missing:
             return
         with self.service.condition:
+            if self.background_catalog and self.service.stop.is_set():
+                return
             saved = {row[0] for row in self.db.execute(
                 "SELECT model FROM agents WHERE runner='claude' UNION "
                 "SELECT json_extract(overrides,'$.model') FROM project_members WHERE runner='claude' UNION "
@@ -171,8 +201,26 @@ class Workbench:
             if alias in verified:
                 models[alias] = verified[alias]
 
-    def _set_runner(self, actor, info):
+    def _set_runner(self, actor, info, *, reuse=True):
         old = self.catalog[actor]
+        info = dict(info, catalog_pending=False)
+        if (reuse and info.get("installed") and info.get("path") == old.get("path")
+                and not info["models"] and old["models"]
+                and info["login"] in (*runner_catalog.READY_LOGINS, "unknown")):
+            info.update(models=old["models"], default_model=old.get("default_model"),
+                        model_source=old["model_source"], catalog_stale=True)
+        mode = self._catalog_mode(actor)
+        if self.background_catalog:
+            if info["login"] in ("missing", "needs_login") or not reuse and not info["models"]:
+                with self.service.tx() as db:
+                    db.execute("DELETE FROM runner_catalog_cache WHERE runner=? AND mode=?", (actor, mode))
+            elif info["models"] and not info.get("catalog_stale") and info["login"] in runner_catalog.READY_LOGINS:
+                # No token, login decision, quota or raw CLI output belongs in this cache.
+                data = {k: info[k] for k in ("path", "version", "models", "model_source", "default_model") if k in info}
+                with self.service.tx() as db:
+                    db.execute("INSERT INTO runner_catalog_cache VALUES(?,?,?) ON CONFLICT(runner,mode) "
+                               "DO UPDATE SET body=excluded.body WHERE body!=excluded.body",
+                               (actor, mode, json.dumps(data)))
         changed = any(old.get(k) != info.get(k) for k in ("model_source", "models", "default_model"))
         self.catalog[actor] = dict(info, model_revision=old.get("model_revision", 0) + int(changed))
 
@@ -349,8 +397,62 @@ class Workbench:
                 self._sync(self._project(pid), chat_index.ACTORS)
             return self.project(pid)
 
-    def refresh_catalog(self, actor=None):
+    def start_catalog_refresh(self, actor=None, *, quota_only=False):
+        """One probe per client. A slow client never delays a faster client's result."""
         with self.service.condition:
+            jobs = []
+            for runner in (actor,) if actor else chat_index.ACTORS:
+                if self.service.stop.is_set() or self.login_attempts.get(runner) in ACTIVE_LOGINS:
+                    continue
+                job = self.catalog_jobs.get(runner)
+                if job is None:
+                    current = self.catalog[runner]
+                    current["catalog_pending"] = True
+                    job = threading.Thread(target=self._catalog_worker, name="catalog-" + runner,
+                                           args=(runner, current, quota_only), daemon=True)
+                    self.catalog_jobs[runner] = job
+                    job.start()
+                jobs.append(job)
+            return jobs
+
+    def _catalog_worker(self, actor, before, quota_only):
+        try:
+            if quota_only:
+                login, access, detail = antigravity.quota()
+                with self.service.condition:
+                    if self.service.stop.is_set() or self.catalog[actor] is not before:
+                        return
+                    self.quota_checked = time.monotonic()
+                    if access == "unknown" and (before["cli_status"] == "blocked" or before["login"] == "needs_login"):
+                        return
+                    info = dict(before, login=login, cli_status=access, cli_detail=detail, installed=login != "missing")
+                    if login in ("needs_login", "missing"):
+                        info.update(models={}, default_model=None)
+                    self._set_runner(actor, info)
+            else:
+                self._refresh_catalog(actor, expected=before)
+        except Exception:
+            # Keep the last usable directory. A failed client must not abort startup.
+            with self.service.condition:
+                if self.catalog[actor] is before:
+                    before["catalog_stale"] = True
+                    before["catalog_error"] = "客户端检查失败，可手动刷新。"
+        finally:
+            with self.service.condition:
+                self.catalog_jobs.pop(actor, None)
+                self.catalog[actor]["catalog_pending"] = False
+                self.service.condition.notify_all()
+
+    def refresh_catalog(self, actor=None):
+        if not self.background_catalog:
+            return self._refresh_catalog(actor)
+        for job in self.start_catalog_refresh(actor):
+            job.join()
+
+    def _refresh_catalog(self, actor, *, expected=None):
+        with self.service.condition:
+            if expected is not None and self.catalog[actor] is not expected:
+                return
             before = self.catalog.copy()
             mode = self.gemini_mode
         if actor:
@@ -360,18 +462,22 @@ class Workbench:
         if "claude" in update:
             self._include_saved_claude_aliases(update["claude"]["models"])
         with self.service.condition:
+            if self.background_catalog and self.service.stop.is_set():
+                return
             for runner, info in update.items():
                 if runner == "gemini" and mode != self.gemini_mode:
                     continue
                 # A sign-in can finish while version and model discovery is still running.
                 current = self.catalog[runner]
-                if current is not before[runner]:
-                    if current["login"] != info["login"] or current.get("model_revision", 0) != before[runner].get("model_revision", 0):
-                        continue
-                    info = {**info, **{k: current[k] for k in ("login", "installed", "cli_status", "cli_detail") if k in current}}
+                if current is not before[runner] or self.login_attempts.get(runner) in ACTIVE_LOGINS:
+                    continue
                 elif current["login"] not in runner_catalog.READY_LOGINS and info["login"] in runner_catalog.READY_LOGINS:
                     if self.login_attempts.get(runner) not in ACTIVE_LOGINS:
                         self.login_attempts.pop(runner, None)
+                if runner == "gemini" and mode == "account":
+                    self.quota_checked = time.monotonic()
+                    if info["cli_status"] == "unknown" and (current["cli_status"] == "blocked" or current["login"] == "needs_login"):
+                        continue
                 self._set_runner(runner, info)
 
     def native_project_id(self, pid):
@@ -504,7 +610,7 @@ class Workbench:
             fresh = not exists or not any(work.iterdir())
             if url and not fresh:
                 raise ApiError(409, "克隆目标需要一个空目录")
-            if not legacy:
+            if not legacy and not self.background_catalog:
                 self.refresh_catalog()
             if not open_existing:
                 try:
@@ -608,7 +714,8 @@ class Workbench:
                                      overrides={k: v for k, v in options.items() if k in PORTABLE_SEAT_OPTIONS}))
         cfg = config(room)
         cfg.pop("skill_injections")
-        body = dict(participants=participants, discussion=cfg, auto_dev=bool(room["auto_dev"]))
+        body = dict(participants=participants, discussion=cfg, auto_dev=bool(room["auto_dev"]),
+                    liaison_id=room["liaison_id"])
         self.db.execute("INSERT INTO new_chat_default(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                         (json.dumps(body),))
 
@@ -655,7 +762,8 @@ class Workbench:
                 settings = {**cfg, **settings, "assignments": {**cfg["assignments"], **supplied}}
             self._insert_chat(pid, rid, title, seats=seats)
             if defaults and defaults["custom"]:
-                self.db.execute("UPDATE rooms SET auto_dev=? WHERE id=?", (defaults["auto_dev"], rid))
+                self.db.execute("UPDATE rooms SET auto_dev=?,liaison_id=? WHERE id=?",
+                                (defaults["auto_dev"], defaults.get("liaison_id"), rid))
                 self.db.executemany("UPDATE chat_participants SET overrides=?,role_in_chat=? WHERE room_id=? AND id=?",
                                     [(json.dumps(p["overrides"]), p["role_in_chat"], rid, p["id"]) for p in defaults["participants"]])
             if "participants" in data:
@@ -750,15 +858,18 @@ class Workbench:
     def prepare_turn_model(self, runner, config, cwd):
         # Authorize first so even a login completed outside the workbench updates the catalog.
         with self.service.condition:
-            selection = dict(model=config["model"], effort=config["effort"])
-            if config.get("connection_mode") == "account" and selection["model"] in (None, "auto"):
-                selection["model"] = self.catalog[runner].get("default_model")
-            selection = self._canonical(runner, selection)
-            if config.get("connection_mode") == "account" and selection["model"] not in self.catalog[runner]["models"]:
-                raise ApiError(409, "请在 Agent 中心重新扫描，并在本群聊选择 Antigravity 提供的模型。")
+            if config.get("connection_mode") == "account":
+                info = self.catalog[runner]
+                try:
+                    config["model"], config["native_effort"] = antigravity.turn_selection(
+                        config["model"], config["effort"], info["models"], info.get("default_model"))
+                except ValueError as exc:
+                    raise ApiError(409, str(exc)) from exc
+                return
+            selection = self._canonical(runner, dict(model=config["model"], effort=config["effort"]))
             model = config["model"] = selection["model"]
             effort = config["native_effort"] = self.validate_settings(runner, selection)
-            if runner == "gemini" and effort and config.get("connection_mode") != "account":
+            if runner == "gemini" and effort:
                 if not cwd.is_dir():
                     raise ApiError(409, "Gemini 会话目录已不存在，请在本群聊选择新的成员绑定。")
                 project_sync.prepare(cwd, runner, {}, {model: {selection["effort"]: effort}}, {})
@@ -940,7 +1051,11 @@ class Workbench:
         return {"models": models, "model_source": source}
 
     def _record_login(self, actor, status, catalog):
-        self._set_runner(actor, dict(self.catalog[actor], login=status, installed=status != "missing", **catalog))
+        info = dict(self.catalog[actor], login=status, installed=status != "missing", **catalog)
+        if catalog.get("models") or status in ("needs_login", "missing"):
+            info.pop("catalog_stale", None)
+            info.pop("catalog_error", None)
+        self._set_runner(actor, info, reuse=self.login_attempts.get(actor) != "reauthorizing")
         if actor == "gemini" and self.gemini_mode != "account":
             stamp = runner_catalog.gemini_account_stamp() if status == "logged_in" else None
             if status != "logged_in" or stamp != self.gemini_account_stamp:
@@ -961,8 +1076,11 @@ class Workbench:
             return self.catalog[actor]["login"]
         status, access, detail = antigravity.quota()
         with self.service.condition:
-            self.catalog[actor] = dict(self.catalog[actor], cli_status=access, cli_detail=detail)
             self.quota_checked = time.monotonic()
+            current = self.catalog[actor]
+            if access == "unknown" and (current["cli_status"] == "blocked" or current["login"] == "needs_login"):
+                return current["login"]
+            self.catalog[actor] = dict(current, cli_status=access, cli_detail=detail)
         return status
 
     def _finish_login(self, actor, was_ready):
@@ -986,11 +1104,26 @@ class Workbench:
                 else:
                     self.login_attempts[actor] = error or "登录流程已结束，尚未检测到认证，请重新登录。"
 
-    def login(self, actor, *, start=False, check_cli=False, account_id=None):
+    def _login_snapshot(self, actor):
+        current = self.catalog[actor]
+        return dict(runner=actor, login=current["login"], installed=current["installed"],
+                    catalog_pending=bool(current.get("catalog_pending")), **self._login_fields(actor))
+
+    def login(self, actor, *, start=False, check_cli=False, account_id=None, for_turn=False):
         with self.login_locks[actor]:
             if account_id is not None and account_id != self.default_account_id(actor):
                 return None
             with self.service.condition:
+                if not start and self.catalog[actor].get("catalog_pending"):
+                    # Reading the hub is immediate. An explicit check or a turn shares
+                    # only its own client's probe, never the slowest client's.
+                    if check_cli or for_turn:
+                        self.service.condition.wait_for(lambda: not self.catalog[actor].get("catalog_pending")
+                                                       or self.service.stop.is_set())
+                        if (actor == "gemini" and self.gemini_mode != "account"
+                                and self.catalog[actor]["login"] == "logged_in"):
+                            self._check_gemini()
+                    return self._login_snapshot(actor)
                 previous = self.catalog[actor]["login"]
             status = self._login_status(actor, refresh=check_cli)
             catalog = self._login_catalog(actor, status, refresh=check_cli)
@@ -1016,7 +1149,14 @@ class Workbench:
                 return dict(runner=actor, login=status, installed=installed, **self._login_fields(actor))
 
     def turn_login(self, actor):
-        info = self.login(actor)
+        with self.service.condition:
+            if actor == "gemini" and self.gemini_mode == "account":
+                current = self.catalog[actor]
+                if (current["installed"] and not self.switching_gemini
+                        and time.monotonic() - self.quota_checked >= 30):
+                    self.start_catalog_refresh(actor, quota_only=bool(current["models"]) and not current.get("catalog_stale"))
+                return self._login_snapshot(actor)
+        info = self.login(actor, for_turn=True)
         if info["cli_status"] == "checking" and not info["reauth_pending"]:
             with self.service.condition:
                 check = self.gemini_check
@@ -1026,9 +1166,12 @@ class Workbench:
         return info
 
     def gemini_can_resume(self):
+        current = self.catalog["gemini"]
         info = self._login_fields("gemini")
-        login = self.catalog["gemini"]["login"]
-        return not info["reauth_pending"] and (login == "configured" or (login == "logged_in" and info["cli_status"] == "ready"))
+        if self.gemini_mode == "account":
+            return antigravity.can_dispatch(current["login"], info["cli_status"], current["installed"], info["login_pending"])
+        return not info["reauth_pending"] and (current["login"] == "configured" or
+                                               current["login"] == "logged_in" and info["cli_status"] == "ready")
 
     @contextmanager
     def _change_gemini(self):
@@ -1059,9 +1202,10 @@ class Workbench:
                            (old["status"], old["detail"], json.dumps(old["models"]), old["id"]))
             if self.gemini_mode != mode:
                 self.db.execute("UPDATE rooms SET native_index_title=NULL")
+            same_mode = self.gemini_mode == mode
             self.gemini_mode = mode
             self.service.framework.sources.ensure_account_agents()
-            self._set_runner("gemini", info)
+            self._set_runner("gemini", info, reuse=same_mode)
             self.gemini_check = None
             self.quota_checked = time.monotonic()
             self.login_attempts.pop("gemini", None)
@@ -1094,12 +1238,16 @@ class Workbench:
         with self.service.condition:
             info = self.catalog[self._agent(aid)["runner"]]
             ready = info["login"] in runner_catalog.READY_LOGINS
+            cached = bool(info.get("catalog_stale"))
             return {
                 "source": info["model_source"],
                 "revision": info.get("model_revision", 0),
-                "status": ("ready" if info["models"] else "unavailable") if ready else "needs_login",
+                "status": ("ready" if info["models"] and not cached else "unavailable") if ready else (
+                    "unknown" if info["login"] == "unknown" else "needs_login"),
+                "catalog_stale": cached,
+                "catalog_pending": bool(info.get("catalog_pending")),
                 "manual_efforts": ["auto"],
-                "models": runner_catalog.model_options(info["models"]) if ready else [],
+                "models": runner_catalog.model_options(info["models"]) if ready or cached else [],
             }
 
     def sidebar(self):
@@ -1114,32 +1262,39 @@ class Workbench:
                 "SELECT room_id FROM events WHERE id IN (SELECT value FROM json_each(?)) AND visibility!='private'",
                 (json.dumps(list(pending)),))} if pending else set()
             chats = []
-            for row in self.db.execute("""
+            for row in self.db.execute(f"""
                 SELECT c.id,c.title,c.phase,c.project_id,c.folder_id,c.library_deleting,
                   w.status AS workflow_status,
                   (SELECT max(id) FROM completion_reports f WHERE f.room_id=c.id) AS completion_id,
                   EXISTS(SELECT 1 FROM runs r WHERE r.room_id=c.id AND r.visibility!='private'
                          AND r.status IN ('queued','running','stopping')) AS busy,
                   EXISTS(SELECT 1 FROM runs r WHERE r.room_id=c.id AND r.visibility!='private'
-                         AND r.status='waiting_user') AS waiting
+                         AND r.status='waiting_user') AS waiting,
+                  {workflow_status.FIELDS},NULL AS node_name
                 FROM rooms c LEFT JOIN workflow_runs w ON w.room_id=c.id
-                  AND w.status IN ('running','waiting_human','stopping') ORDER BY c.rowid
+                  AND w.status IN ('running','waiting_human','stopping')
+                {workflow_status.JOINS} ORDER BY c.rowid
             """):
-                chat = dict(row)
+                chat = {k:row[k] for k in ("id", "title", "phase", "project_id", "folder_id", "library_deleting",
+                                           "workflow_status", "completion_id")}
                 attention = {"awaiting_approval": "待拍板", "paused": "已暂停",
                              "merge_conflict": "待合并", "ready": "待开发"}.get(row["phase"])
-                if row["workflow_status"] == "waiting_human":
-                    attention = "待处理"
-                if chat.pop("waiting"):
+                reason = workflow_status.describe(row) if row["workflow_status"] == "waiting_human" else None
+                if reason:
+                    attention = reason["label"]
+                if row["waiting"]:
                     attention = "待回答"
                 if row["id"] in approvals:
                     attention = "待授权"
                 chat["attention"] = "待清理" if row["library_deleting"] else attention
+                if reason and chat["attention"] == reason["label"]:
+                    chat["attention_severity"] = reason["severity"]
                 chat["busy"] = bool(row["busy"] or row["workflow_status"] in ("running", "stopping"))
                 chats.append(chat)
             return dict(projects=projects, folders=folders, chats=chats)
 
     def chat(self, room, after=None):
+        from backend.coordination import liaison
         from backend.framework import proposals
 
         rid = room["id"]
@@ -1148,6 +1303,7 @@ class Workbench:
             turn["binding_id"] = turn.pop("chat_id")
             turn["chat_id"] = rid
         participants, profiles = self.service.framework.participant_views(self.db, room)
+        snap["room"]["liaison"] = liaison(room, participants)
         active = {row["actor"]: row for row in snap["chats"] if row["active"]}
         members = []
         for seat in participants:

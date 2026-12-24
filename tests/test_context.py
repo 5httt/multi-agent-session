@@ -67,6 +67,10 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(receipt["error"], "没有成功读取变更文件")
         self.assertEqual(receipt["role"], "review")
         self.assertEqual(receipt["public_reply"]["text"], "读取任务的公开说明")
+        self.run["role"] = "review"
+        self.run["retry_of"] = self.add_run("gpt", "review", "failed", 1,
+                                            "本轮未收到gpt读取后端变更文件的工具回执：old.py")
+        self.assertIsNone(self.payload()["retry"]["error"])
         self.run["retry_of"] = self.add_run(
             "claude", "review", "failed", 1, "other-room-error", room="other"
         )

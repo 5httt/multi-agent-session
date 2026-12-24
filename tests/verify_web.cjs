@@ -75,14 +75,35 @@ async function verifyDownloads(page) {
       fs.mkdirSync(cfg.screenshots, { recursive: true });
       await page.screenshot({ path: path.join(cfg.screenshots, name + '.png'), animations:'disabled' });
     };
+    let releaseSync;
+    if (!cfg.presets && !cfg.liaison && !cfg.measure_only) {
+      const gate = new Promise(resolve => { releaseSync = resolve; });
+      await page.route('**/activate', async route => {
+        await gate;
+        await route.continue();
+      }, { times: 1 });
+    }
     await page.goto(cfg.url);
+    if (cfg.liaison) {
+      await require('./verify_liaison.cjs')(page, cfg, shot);
+      assert.deepEqual(errors, []);
+      console.log('PASS: contact, progress, queue, drafts, broadcast, mobile');
+      return;
+    }
     if (cfg.presets) {
       await require('./verify_presets.cjs')(page, cfg.room, shot);
       assert.deepEqual(errors, []);
       console.log('PASS: preset library, graphs, human decision and completion');
       return;
     }
-    await page.locator('#timeline').getByText('第 30 组已通过。', {exact:false}).first().waitFor();
+    try {
+      await page.locator('#timeline').getByText('第 30 组已通过。', {exact:false}).first().waitFor({timeout:4500});
+      assert.equal(await page.locator('#timeline .msg-agent').count() < 30, true, 'first paint loaded all history');
+      if (releaseSync) {
+        assert.ok(requests.some(path => path.endsWith('/activate')));
+        await page.fill('#draft', '同步期间仍可输入');
+      }
+    } finally { releaseSync?.(); }
     await page.waitForSelector('#sse-indicator.live', {state:'attached'});
     console.log(JSON.stringify(await page.evaluate(() => ({
       readyMs: Math.round(performance.now()), elements: document.querySelectorAll('#timeline *').length,
@@ -99,23 +120,41 @@ async function verifyDownloads(page) {
         const obj = JSON.parse(new TextDecoder().decode(buf));
         return { ms: Math.round(performance.now() - t), bytes: buf.byteLength, events: obj.events.length, cursor: obj.cursor };
       };
+      // Measure the request the page actually used, alongside the compatible
+      // full endpoints. Never infer the live SSE cursor from the last summary.
+      const first = performance.getEntriesByType('resource')
+        .find(r => new URL(r.name).pathname === chat + '/view');
+      const initial = await sample(first.name);
       const legacy = await sample(chat);
       const current = await sample(chat + '/view');
       const tail = await sample(chat + '/view?after=' + current.cursor);
-      return { legacy, current, tail };
+      return { legacy, current, initial, tail };
     }, cfg.room);
     console.log(JSON.stringify(measure));
+    assert.equal(measure.initial.cursor, measure.current.cursor);
+    assert.ok(measure.initial.bytes < measure.current.bytes / 2, 'first page still contains most of the archive');
     assert.equal(measure.tail.events, 0);
     await page.setViewportSize({width:390, height:844});
     await page.waitForTimeout(250); // wait for the drawer transition
     await shot('mobile');
     if (cfg.measure_only) return;
+    assert.equal(await page.inputValue('#draft'), '同步期间仍可输入');
+    await page.fill('#draft', '');
+    const first = await page.locator('#timeline .msg-agent').first().getAttribute('id');
+    const initial = await page.locator('#timeline .msg-agent').count();
+    await page.locator('#scroll-view').evaluate(el => { el.scrollTop = 0; });
+    await page.waitForFunction(n => document.querySelectorAll('#timeline .msg-agent').length > n, initial);
+    assert.ok(await page.locator('#scroll-view').evaluate(el => el.scrollTop > 50), 'lost position on prepend');
+    assert.equal(await page.locator('#' + first).count(), 1);
+    await page.click('#jump-latest');
     const fits = () => page.evaluate(() => ['.topbar','.chat-primary-col','.composer-foot'].every(s => {
       const el = document.querySelector(s);
       return el.clientWidth >= el.scrollWidth - 1;
     }));
     assert.ok(await fits(), 'mobile controls overflow');
     await page.setViewportSize({width:1366, height:850});
+    const traceLoads = () => requests.filter(path => path.endsWith('/activity')).length;
+    assert.equal(traceLoads(), 0, 'first paint should not fetch historical tool details');
     assert.equal(await page.locator('[data-worker-call]').count(), 0, 'closed traces should be lazy');
     await page.locator('[data-worker-run] summary').last().click();
     await page.locator('[data-worker-call]').last().waitFor();
@@ -123,6 +162,28 @@ async function verifyDownloads(page) {
     await page.locator('[data-worker-call] summary').last().click();
     await shot('tools');
     await page.locator('[data-worker-run] > summary').last().click();
+    await page.locator('[data-worker-run] > summary').last().click();
+    await page.locator('[data-worker-call]').last().waitFor();
+    assert.equal(traceLoads(), 1, 'reopening a completed run should reuse its tool details');
+    await page.locator('[data-worker-run] > summary').last().click();
+    // Start typing before the history response arrives. The first match must
+    // become visible, not just selected offscreen.
+    let releaseHistory;
+    const pendingHistory = new Promise(resolve => { releaseHistory = resolve; });
+    await page.route(url => url.pathname.endsWith('/view') && url.searchParams.has('before'), async route => {
+      await pendingHistory;
+      await route.continue();
+    }, {times:1});
+    try {
+      await page.click('#btn-find-message');
+      await page.fill('#message-query', '第 1 组已通过');
+    } finally { releaseHistory(); }
+    await page.waitForFunction(() => {
+      const hit = document.querySelector('#timeline .find-current')?.getBoundingClientRect();
+      const view = document.querySelector('#scroll-view').getBoundingClientRect();
+      return hit && hit.top < view.bottom && hit.bottom > view.top;
+    }, null, {timeout:3500});
+    await page.press('#message-query', 'Escape');
     await page.locator('#scroll-view').evaluate(el => { el.scrollTop = 0; });
     await page.click('#jump-latest');
     await page.waitForFunction(() => {
@@ -354,9 +415,9 @@ async function verifyDownloads(page) {
     await page.click('#retry-connection');
     await page.waitForSelector('#sse-indicator.live', {state:'attached'});
     await page.waitForSelector('#connection-bar[hidden]', {state:'attached',timeout:3000});
-    await page.locator('#phase-badge').filter({hasText:'工作流待处理'}).waitFor();
+    await page.locator('#phase-badge').filter({hasText:'待人工确认'}).waitFor();
     await page.waitForSelector('[data-open-workflow-view]');
-    assert.equal(await page.innerText('#workflow-mode-badge'),'待人工');
+    assert.equal(await page.innerText('#workflow-mode-badge'),'待人工确认');
     assert.equal(await page.locator('[data-ctrl]').count(),0);
     assert.equal(await page.inputValue('#draft'), '下一条旁白');
     await shot('waiting');
@@ -478,6 +539,49 @@ async function verifyDownloads(page) {
     assert.ok(!requests.includes('/api/agents/' + pi.aid + '/login'));
     await shot('pi-provider');
     await page.click('.modal-foot [data-close-modal]');
+    await page.click('[data-import-api="' + pi.aid + '"]');
+    await page.waitForSelector('#pf-name');
+    assert.equal(await page.locator('#pf-proto option[value="webhook"]').count(), 0);
+    assert.equal(await page.inputValue('#ag-model'), '');
+    await page.fill('#pf-name','Pi direct');
+    await page.fill('#pf-url',new URL(page.url()).origin);
+    await page.fill('#ag-model','demo/flash');
+    await page.fill('#ag-prompt','保留 Pi 角色');
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-err:not([hidden])');
+    assert.match(await page.innerText('#ag-err'), /API Key/);
+    await page.click('[data-auth-mode="none"]');
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    const binding = await page.evaluate(async (id) => {
+      const {api} = await import('/js/api.js');
+      const a = await api.getAgent(id);
+      const p = (await api.listProviders()).providers.find(x => x.name === 'Pi direct');
+      return [a.source_kind,a.source_config.adapter,a.source_config.provider_id === p.id,
+        a.model,a.role_prompt,p.protocol,a.source_config.command];
+    }, pi.aid);
+    assert.deepEqual(binding,['custom_cli','pi',true,'demo/flash','保留 Pi 角色','openai_compatible',['mock-pi']]);
+    await page.click('[data-import-api="' + pi.aid + '"]');
+    await page.fill('#pf-name','Pi manual');
+    await page.fill('#pf-url',new URL(page.url()).origin);
+    await page.click('[data-auth-mode="env"]');
+    await page.fill('#pf-env','env:PI_TEST_KEY');
+    await page.route('**/api/providers/*/test', route => route.fulfill({json:{models:{}}}), {times:1});
+    const tested = page.waitForResponse('**/api/providers/*/test');
+    await page.click('#ag-test-prov-btn');
+    await tested;
+    await page.waitForSelector('#ag-pi-fields[hidden]', { state:'attached' });
+    await page.fill('#ag-model','manual-id');
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    const manual = await page.evaluate(async (id) => {
+      const {api} = await import('/js/api.js');
+      const a = await api.getAgent(id);
+      const matches = (await api.listProviders()).providers.filter(p => p.name === 'Pi manual');
+      return [matches.length,matches[0].secret_ref,a.source_config.provider_id === matches[0].id,a.model];
+    }, pi.aid);
+    assert.deepEqual(manual,[1,'env:PI_TEST_KEY',true,'manual-id']);
+    assert.ok(!requests.includes('/api/agents/' + pi.aid + '/login'));
     await page.click('#btn-hub-add-agent');
     await page.fill('#ag-name','DeepSeek Harness');
     await page.selectOption('#ag-kind','custom_cli');
@@ -508,7 +612,7 @@ async function verifyDownloads(page) {
     assert.equal(updated.model, 'local/example');
     assert.ok(!requests.includes('/api/agents/' + dsh + '/login'));
     assert.deepEqual(errors, []);
-    console.log('PASS: layout, activity, search, draft isolation, defaults, retry, reconnect, workflow, routes, downloads, DSH');
+    console.log('PASS: layout, activity, search, draft isolation, defaults, retry, reconnect, workflow, routes, downloads, Pi API, DSH');
   } finally {
     await browser.close();
   }

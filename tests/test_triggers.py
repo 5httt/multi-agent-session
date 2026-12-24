@@ -133,6 +133,26 @@ class TriggerTests(FrameworkFixture, unittest.TestCase):
         self.assertCountEqual([row["event"] for row in self.log()],
                               ["workflow_completed","node_completed","review_approved","invoked"])
 
+    def test_stage_pass_is_distinct_from_rework_and_final_review(self):
+        draft = graph()
+        draft["nodes"][2]["outputs"] = ["approved", "changes_requested", "stage_passed"]
+        draft["edges"].append(dict(id="next", source="review", outcome="stage_passed", target="write"))
+        self.api("PUT", "/workflow", dict(graph=draft, revision=self.api("GET", "/workflow")["revision"]))
+        for event in ("stage_passed", "workflow_completed", "review_approved", "review_changes", "rework_repeated"):
+            self.add(event)
+        votes = iter([dict(edge_id="next"), dict(edge_id="next"),
+                      dict(edge_id="c", completion=dict(reason="全部完成", evidence=["回归通过"], remaining=[], unverified=[]))])
+
+        def run(actor, role, prompt, native, *args, **kwargs):
+            value = dict(outcome="completed") if role == "single" else next(votes)
+            return "ok\n[[WORKFLOW_RESULT " + json.dumps(value) + "]]", native or str(uuid.uuid4())
+        self.service.runner = run
+        flow = self.api("POST", "/workflow/runs", dict(request_id=uuid.uuid4().hex))
+        self.wait(lambda _: self.api("GET", f"/workflow/runs/{flow['id']}")["status"] == "completed")
+        triggers.tick(self.service)
+        self.assertCountEqual([row["event"] for row in self.log()],
+                              ["stage_passed", "stage_passed", "review_approved", "workflow_completed"])
+
     def test_private_and_scope_do_not_leak_into_timers_or_signals(self):
         self.add("external",scope="project",name="Project")
         self.add("external",scope="all",name="Everywhere")

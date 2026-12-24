@@ -52,7 +52,8 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(nodes["review"]["agents"], ["gpt"])
         quick = apply(2, "quick_rework")
         self.assertEqual(quick["discussion"]["agents"], ["gpt"])
-        for step in ("implement", "review", "discussion_2"):
+        self.assertEqual(quick["review"]["agents"], ["gpt"])
+        for step in ("implement", "discussion_2"):
             self.assertEqual(quick[step]["agents"], ["gemini"])
         rid = self.service.workbench.group_chats(pid, dict(agent_ids=["gpt"]))["id"]
         base = "/api/chats/" + rid
@@ -88,10 +89,11 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(run["status"], "completed", run["error"])
         self.assertEqual([e["node_id"] for e in run["entries"]], [
             "discussion", "implement", "review", "implement", "review", "discussion_2", "implement", "review"])
-        self.assertEqual([actor for actor, _ in self.calls], ["gemini"] + ["gpt"] * 8)
+        self.assertEqual([actor for actor, _ in self.calls],
+                         ["gemini", "gpt", "gpt", "gemini", "gpt", "gemini", "gpt", "gpt", "gemini"])
         self.assertIn("修正空值处理", self.calls[4][1])
         self.assertIn("两种协议不兼容", self.calls[6][1])
-        self.assertEqual(run["completion"]["reviews"], [dict(report, agent="gpt")])
+        self.assertEqual(run["completion"]["reviews"], [dict(report, agent="gemini")])
 
     def test_quick_review_cannot_finish_without_evidence(self):
         agree = dict(outcome="agree", proposal_version=1)
@@ -110,6 +112,13 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
         last = run["entries"][-1]
         self.assertEqual((last["node_id"], last["outcome"], last["round_no"]), ("discussion_2", "round_limit", 1))
         self.assertEqual(len(self.calls), 5)
+
+    def test_old_template_preview_cannot_silently_replace_a_draft_with_new_routes(self):
+        before = self.api("GET", "/workflow")
+        for key in ("discussion_implement", "quick_rework"):
+            self.assert_error(409, "POST", self.base + "/workflow/apply",
+                              dict(workflow_id=key, workflow_revision=1, revision=before["revision"]))
+            self.assertEqual(self.api("GET", "/workflow"), before)
 
     def test_workflow_crud_revision_and_builtin_protection(self):
         initial = self.call("GET", "/api/workflows")["workflows"]
@@ -163,6 +172,13 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
             db.execute("INSERT INTO projects(id,name,path) VALUES(?,?,?)", ("other", "外项目", str(self.root / "else")))
         other = self.create_template(scope="project", project_id="other")
         self.assert_error(403, "POST", self.base + "/workflow/apply", dict(workflow_id=other["id"], revision=1))
+
+    def test_stage_review_module_labels_respect_overrides(self):
+        module = dict(mode="review_panel", output_labels=dict(approved="整体验收通过"),
+                      outputs=["approved", "changes_requested", "stage_passed", "design_conflict", "needs_human"])
+        saved = self.call("POST", "/api/workflow-modules", dict(name="分阶段审查", module=module))
+        self.assertEqual(saved["output_labels"], dict(approved="整体验收通过", changes_requested="打回修改",
+                         stage_passed="阶段通过", design_conflict="方案分歧", needs_human="等待人工"))
 
     def test_module_crud_defaults_and_restore_revision(self):
         created = self.call("POST", "/api/workflow-modules", dict(name="我的自由步骤", module=dict(task="默认任务")))

@@ -14,6 +14,45 @@ from tests.test_framework import FrameworkFixture
 
 class WebFixture(FrameworkFixture, unittest.TestCase):
     def run_turn(self, actor, role, prompt, native, cwd, callback, cancel, **options):
+        if role == "backend" and "调整现有分页" in prompt and "暂停插话验收" not in prompt:
+            cancel.wait(.4)
+        if role == "backend" and "暂停插话验收" in prompt and not getattr(self, "writer_paused", False):
+            with callback.steering() as inbox:
+                callback("delta", "等待写入中插话")
+                for _ in range(300):
+                    if cancel.wait(.05):
+                        self.writer_paused = True
+                        threading.Event().wait(.65)  # Keep the old writer exiting while Enter is pressed.
+                        raise InterruptedError("已暂停")
+                    if text := inbox.take():
+                        assert text == "再加个排序"
+                        inbox.settle("accepted")
+                        callback("delta", "，收到排序要求")
+                raise TimeoutError("未暂停模拟写入")
+        if role == "backend" and getattr(self, "writer_paused", False):
+            assert prompt.count("分页限制改成十行") == 1
+            self.writer_paused = False
+        if role == "review" and "占用恢复验收" in prompt:
+            self.calls.append((actor, role, prompt, native))
+            if actor == "gpt" and sum(a == actor and "占用恢复验收" in p for a, _, p, *_ in self.calls) == 1:
+                raise RuntimeError(f"Codex thread/resume 失败：thread {uuid.uuid4()} already has an active writer")
+            return '占用恢复通过\n[[WORKFLOW_RESULT {"outcome":"agree","proposal_version":1}]]', native or str(uuid.uuid4())
+        if role == "review" and "补充投递验收" in prompt:
+            if "接着执行" in prompt:
+                assert "checklist.md" not in prompt and "查看清单" not in prompt
+                return '带着清单继续\n[[WORKFLOW_RESULT {"outcome":"agree","proposal_version":1}]]', native or str(uuid.uuid4())
+            if "checklist.md" in prompt:
+                return '带着清单继续\n[[WORKFLOW_RESULT {"outcome":"agree","proposal_version":1}]]', native or str(uuid.uuid4())
+            with callback.steering() as inbox:
+                callback("delta", "等待补充清单")
+                for _ in range(600):
+                    if cancel.wait(.05):
+                        raise InterruptedError("已暂停")
+                    if text := inbox.take():
+                        assert "checklist.md" in text
+                        inbox.settle("accepted")
+                        callback("delta", "，收到清单编号")
+                raise TimeoutError("未暂停模拟任务")
         if role == "review" and "画布单线验收" in prompt:
             self.calls.append((actor, role, prompt, native))
             suggestion = dict(outcome="changes_requested", edge_id="fix", reason="建议先改后端")
@@ -118,6 +157,7 @@ if __name__ == "__main__":
     parser.add_argument("--screenshots", help="Optional directory for screenshots")
     parser.add_argument("--channel", default="msedge")
     parser.add_argument("--measure-only", action="store_true")
+    parser.add_argument("--liaison", action="store_true", help="Exercise contact, queue and broadcast in a new group")
     parser.add_argument("--presets", action="store_true", help="Load all built-ins and run a simulated approval and delivery")
     fixture = WebFixture()
     try:

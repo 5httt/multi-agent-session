@@ -95,7 +95,7 @@ export const PHASES = {
   scope_review: { label: '审查开发范围', tone: 'amber', tip: '审查席位正在判断需要前端、后端或全栈实现' },
   ready: { label: '方案已冻结', tone: 'amber', tip: '方案已确认，点击「开始写代码」或对指定席位派发任务' },
   backend: { label: '后端写入中', tone: 'ok', tip: '正在按定稿编写后端代码' },
-  review: { label: '代码审查中', tone: 'amber', tip: '正在审查变更文件并核验读取回执' },
+  review: { label: '代码审查中', tone: 'amber', tip: '正在核对代码改动和验证结果' },
   frontend: { label: '前端写入中', tone: 'amber', tip: '正在按定稿编写前端代码' },
   single: { label: '单席位写入中', tone: 'ok', tip: '正在按定稿执行代码写入' },
   worktree: { label: '并行 Worktree 写入', tone: 'ok', tip: '多个席位在独立工作树中并行写入代码' },
@@ -239,6 +239,7 @@ export const state = {
 
   // Composer state
   composerTargets: [], // selected seat IDs
+  composerContact: null, // null follows the room, a seat id pins a draft, false selects the team
   composerMode: 'soft', // 'soft' | 'interrupt' | 'note'
   composerVisibility: 'directed', // 'directed' | 'private'
   composerTask: 'direct', // 'direct' | 'write' | 'review'
@@ -402,6 +403,7 @@ export function normalizeModelsResponse(resp) {
     provider_name: resp.provider_name || '',
     auth_methods: resp.auth_methods ?? null,
     login_error: resp.login_error || '',
+    catalog_error: resp.catalog_error || '',
     catalog_loaded: Boolean(resp.catalog_loaded),
     can_refresh_models: Boolean(resp.can_refresh_models),
     login_status: resp.login_status || null,
@@ -486,6 +488,17 @@ export function getActiveRuns(runs) {
   return (runs || []).filter((r) => Object.hasOwn(ACTIVE_RUN_STATUSES, r.status));
 }
 
+export function waitReasonHtml(reason) {
+  const tone = reason.severity === 'error' ? 'err' : reason.severity === 'warning' ? 'warn' : 'info';
+  const where = [reason.node_name, reason.seat && '@' + reason.seat, reason.task_id && '派发 #' + reason.task_id]
+    .filter(Boolean).join(' · ');
+  return `<div class="wait-reason ${tone}" data-wait-code="${escapeHtml(reason.code)}">
+    <div><strong>${escapeHtml(reason.label)}</strong> <span>${escapeHtml(where)}</span></div>
+    ${escapeHtml([reason.message, reason.action].filter(Boolean).join(' '))}
+    ${reason.detail ? `<details data-pane-tools-key="wait-${escapeHtml(reason.task_id || reason.code)}"><summary>查看详情</summary><pre>${escapeHtml(reason.detail)}</pre></details>` : ''}
+  </div>`;
+}
+
 export function reviewDecisionButtonsHtml(decision) {
   if (!decision) return '';
   return decision.actions.map(({ command, label }, index) =>
@@ -497,26 +510,31 @@ export function pendingSupplementLabel(decision) {
   return decision ? '补充已保存，等待处理审查意见' : '已收到，待带入下一次请求';
 }
 
-export function supplementDeliveryIndex(runs, pending, contractId, workflowActive) {
+export function supplementDeliveryIndex(runs, pending, contractId, workflowActive, ledger = []) {
   const sent = new Set();
   for (const run of runs) {
     if (run.visibility === 'private' || run.invoked_ms == null) continue;
     for (const id of run.supplement_ids || []) sent.add(id);
   }
   const waiting = new Set(pending.map((message) => message.id));
+  const superseded = new Set(ledger.filter(item => item.superseded).map(item => item.id));
   return (event) => {
     if (!['user_interjection', 'workflow_seat_note'].includes(event.event_type)) return '';
     const id = event.seq || event.id;
+    if (superseded.has(id)) return 'superseded';
     if (waiting.has(id)) return 'pending';
     if (sent.has(id)) return 'delivered';
     return workflowActive || (contractId && id > contractId) ? 'pending' : '';
   };
 }
 
-export function supplementRecipients(runs, ledger = []) {
+export function supplementRecipients(runs, ledger = [], pending = []) {
   const seats = new Map();
+  const runStatus = new Map();
   for (const run of runs) {
-    if (run.visibility === 'private' || run.invoked_ms == null) continue;
+    if (run.visibility === 'private') continue;
+    runStatus.set(run.id, run.status);
+    if (run.invoked_ms == null) continue;
     const seat = run.participant_id || run.actor;
     if (!seat) continue;
     const status = ['invalid_result','stale_review'].includes(run.marker) ? 'failed'
@@ -524,12 +542,79 @@ export function supplementRecipients(runs, ledger = []) {
       : ['failed','interrupted','skipped','cancelled','needs_review'].includes(run.status) ? 'failed' : 'included';
     for (const id of run.supplement_ids || []) {
       if (!seats.has(id)) seats.set(id, new Map());
-      seats.get(id).set(seat, {seat, status, run_id:run.id});
+      seats.get(id).set(seat, {seat, status, run_id:run.id, run_status:run.status});
     }
   }
   const byMessage = new Map(Array.from(seats, ([id, entries]) => [id, Array.from(entries.values())]));
-  for (const item of ledger) byMessage.set(item.id, item.recipients);
+  for (const item of ledger) {
+    byMessage.set(item.id, item.recipients.map(r => ({...r, run_status:r.run_status || runStatus.get(r.run_id)})));
+  }
+  for (const {id, targets} of pending) {
+    const entries = byMessage.get(id) || [];
+    for (const entry of entries) {
+      if (entry.status === 'failed') entry.retry = !targets?.length || targets.includes(entry.seat);
+    }
+    for (const seat of targets || []) {
+      if (!entries.some(r => r.seat === seat)) entries.push({seat, status:'pending'});
+    }
+    byMessage.set(id, entries);
+  }
   return byMessage;
+}
+
+export function supplementReceiptBadges(deliveryStatus, recipients, decision) {
+  if (deliveryStatus === 'superseded') {
+    return '<span class="pill" title="重试只带最新一条补充。如需再次发送，请重新输入。">仅保留记录</span>';
+  }
+  if (!['pending', 'delivered'].includes(deliveryStatus)) return '';
+  if (!recipients?.length) {
+    return deliveryStatus === 'pending'
+      ? `<span class="pill stance-refine">${pendingSupplementLabel(decision)}</span>`
+      : '<span class="pill stance-propose">已加入请求</span>';
+  }
+  return recipients.map(({seat, status, run_id, run_status, retry}) => {
+    let label = {pending:'等待投递', included:'已加入请求', replied:'已回复'}[status];
+    let cls = status === 'pending' ? 'stance-refine' : status === 'replied' ? 'stance-agree' : 'stance-propose';
+    if (status === 'failed') {
+      const resend = deliveryStatus === 'pending' && retry !== false;
+      const interrupted = ['interrupted', 'cancelled'].includes(run_status);
+      if (interrupted) label = '请求已中断';
+      else if (['completed', 'succeeded'].includes(run_status)) label = '回复未通过校验';
+      else label = resend ? '未获回复' : '请求失败';
+      if (resend) label += '，待重送';
+      cls = interrupted || resend ? 'stance-refine' : 'stance-block';
+    }
+    const title = run_id ? '派发 #' + run_id : '等待该席位的下一次请求';
+    return `<span class="pill ${cls}" title="${escapeHtml(title)}">@${escapeHtml(seat)} · ${escapeHtml(label)}</span>`;
+  }).join('');
+}
+
+export function attachmentReceiptBadges(deliveries, deliveryStatus) {
+  const bySeat = new Map();
+  for (const d of deliveries) {
+    if (!bySeat.has(d.participant_id)) bySeat.set(d.participant_id, []);
+    let [label, cls] = DELIVERY_STATUS_META[d.status] || [d.status, ''];
+    if (d.status === 'pending' && deliveryStatus === 'superseded') label = '未发送';
+    if (d.status === 'referenced') label = '已附资料编号';
+    if (d.status === 'failed') label = '引用失败';
+    const interrupted = ['interrupted', 'cancelled'].includes(d.run_status);
+    if (d.status === 'interrupted' || (d.status === 'failed' && interrupted)) {
+      label = '请求已中断';
+      cls = 'stance-refine';
+    }
+    const outcome = interrupted ? '请求已中断' : d.run_status === 'failed' ? '请求失败' : '';
+    const detail = [d.run_id && '派发 #' + d.run_id, label, d.status === 'referenced' && outcome,
+      d.error || d.detail].filter(Boolean).join(' · ');
+    bySeat.get(d.participant_id).push({id:d.run_id, label, cls, detail:escapeHtml(detail)});
+  }
+  return Array.from(bySeat, ([seat, attempts]) => {
+    attempts.sort((a, b) => b.id - a.id);
+    const latest = attempts[0];
+    const badge = `<span class="pill ${latest.cls}" title="${latest.detail}">@${escapeHtml(seat)} · ${escapeHtml(latest.label)}</span>`;
+    if (attempts.length === 1) return badge;
+    return `<details style="overflow-wrap:anywhere"><summary style="cursor:pointer">${badge} · ${attempts.length} 次记录</summary>
+      ${attempts.map(a => `<div>${a.detail}</div>`).join('')}</details>`;
+  }).join('');
 }
 
 export function showPausedRunControls(chat, run) {
@@ -604,7 +689,8 @@ export function chatTimelineEvents(events, runs) {
     !(e.kind === 'system' && e.event_type === 'control' &&
       events[i - 1]?.kind === 'control' && events[i - 1].text === e.text) &&
     !(e.kind === 'progress' && e.event_type === 'member_status' && e.text?.startsWith('已派发 ')) &&
-    !['workflow_status', 'workflow_tool', 'question_joined', 'native_approval_answer'].includes(e.event_type) &&
+    !['workflow_status', 'workflow_tool', 'question_joined', 'native_approval_answer',
+      'liaison_accepted', 'liaison_uncertain'].includes(e.event_type) &&
     !(workflowRuns.has(e.run_id) && (e.kind === 'tool' || (e.kind === 'progress' && e.event_type === 'member_status')))
   );
 }

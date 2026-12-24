@@ -124,6 +124,98 @@ for line in sys.stdin:
         self.assertEqual(info["login_status"], "logged_in")
         self.assertNotIn("private-user",json.dumps(info))
 
+    def test_workbuddy_uses_native_desktop_catalog_for_probe_and_dispatch(self):
+        from backend.agents import installations
+        base = self.root / "WorkBuddyAI"
+        script = base / "versions" / "5.12.4" / installations.BUNDLED_WORKBUDDY
+        script.parent.mkdir(parents=True)
+        (base / "WorkBuddyAI.exe").touch()
+        script.write_text("""
+import json, os, sys
+active = 'fast-model'
+ready = False
+for line in sys.stdin:
+    req = json.loads(line)
+    method, p = req['method'], req['params']
+    if method == 'initialize':
+        result = dict(protocolVersion=1, agentCapabilities={'loadSession': True}, authMethods=[dict(id='external')])
+    elif method == '_codebuddy.ai/getUserInfo':
+        ready = True
+        result = dict(userInfo={'userId':'do-not-copy'})
+    elif method in ('session/new', 'session/load'):
+        ids = ['fast-model']
+        if ready and os.environ.get('ACC_PRODUCT_CONFIG_PATH'):
+            ids = ['deepseek-v4.1-flash-sg','deepseek-v4.1-flash']
+        result = dict(sessionId='wb',configOptions=[
+            dict(category='model',id='model',type='select',currentValue=active,
+                 options=[dict(value=k,name='Deepseek-V4.1-Flash') for k in ids]),
+            dict(category='thought_level',id='level',type='select',currentValue='low',options=[dict(value='low')])])
+    elif method == 'session/set_config_option':
+        assert p['value'] in ids
+        active = p['value']
+        result = dict(configOptions=[dict(id='model',currentValue=active)])
+    elif method == 'session/prompt':
+        update = dict(sessionUpdate='agent_message_chunk',content=dict(type='text',text='selected '+active))
+        print(json.dumps(dict(method='session/update',params=dict(sessionId='wb',update=update))),flush=True)
+        result = {'stopReason':'end_turn'}
+    else:
+        result = {}
+    print(json.dumps(dict(id=req['id'],result=result)),flush=True)
+""", encoding="utf8")
+        command = [sys.executable, str(script), *installations.WORKBUDDY_ARGS]
+        config = self.root / ".workbuddy-ai" / "product-snapshots" / "acc-product-config-v3-test.json"
+        config.parent.mkdir(parents=True)
+        ids = ["deepseek-v4.1-flash", "deepseek-v4.1-flash-sg", "not-advertised"]
+        config.write_text(json.dumps(dict(productName="WorkBuddy AI", dataFolderName=".workbuddy-ai",
+            agents=[dict(name="cli", models=ids)], models=[dict(id=i) for i in ids])), "utf8")
+        agent = self.request("POST", "/api/agents", dict(name="Buddy", source_kind="acp", command=command))
+        url = "/api/agents/" + agent["id"] + "/models/refresh"
+        with patch.object(Path, "home", return_value=self.root):
+            self.assertEqual(installations.workbuddy_env(command, {}), {"ACC_PRODUCT_CONFIG_PATH": str(config.resolve())})
+            catalog = self.request("POST", url, {})
+            self.assertEqual(catalog["login_status"], "logged_in")
+            self.assertEqual(set(catalog["models"]), set(ids[:2]))
+            self.assertEqual(len({o["name"] for o in catalog["model_options"]}), 2)
+            self.assertNotIn("do-not-copy", json.dumps(catalog))
+            self.api("POST","/participants",dict(id="buddy",agent_id=agent["id"],overrides={"model":"Deepseek-V4.1-Flash"}))
+            self.send("@buddy choose")
+            self.wait(lambda snap: any(event["text"] == "selected " + ids[0] for event in snap["events"]))
+
+    def test_workbuddy_invalid_snapshot_and_manual_environment_are_ignored(self):
+        from backend.agents import installations
+        base = self.root / "WorkBuddyAI"
+        path = base / installations.BUNDLED_WORKBUDDY
+        path.parent.mkdir(parents=True)
+        path.touch()
+        (base / "WorkBuddyAI.exe").touch()
+        command = ["node", str(path), *installations.WORKBUDDY_ARGS]
+        config = self.root / ".workbuddy-ai" / "product-snapshots" / "acc-product-config-v3-test.json"
+        config.parent.mkdir(parents=True)
+        with patch.object(Path, "home", return_value=self.root):
+            for bad in ("{", "[]", '{"dataFolderName":".workbuddy","agents":[{}]}'):
+                config.write_text(bad, "utf8")
+                self.assertEqual(installations.workbuddy_env(command, {}), {})
+            env = {"ACC_PRODUCT_CONFIG_PATH": "custom.json"}
+            self.assertEqual(installations.workbuddy_env(command, env), env)
+            self.assertEqual(installations.workbuddy_env(["kimi", "acp"], {}), {})
+
+    def test_workbuddy_catalog_error_is_distinct_from_auth_required(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from backend.agents import installations, native_turns
+        cmd = ["node", "codebuddy-lite-wb.mjs"]
+        client = Mock()
+        client.call.return_value = {"userInfo":{"userId":"private"}}
+        for code, status in ((-32603, "logged_in"), (-32000, "needs_login")):
+            failure = native_turns.RpcError("WorkBuddy", "session/new", {"code":code,"message":"failure"})
+            with patch.object(installations, "acp_probe", return_value=nullcontext((client, {"agentCapabilities":{}}))), \
+                    patch.object(native_turns, "acp_config_call", side_effect=failure):
+                result = installations.acp_catalog("WorkBuddy", cmd)
+            self.assertEqual(result["login_status"], status)
+            self.assertTrue(result["catalog_error"])
+            self.assertNotIn("models", result)
+            self.assertNotIn("private", json.dumps(result))
+
     def test_catalog_alone_cannot_clear_rejection_or_finish_account_switch(self):
         src = self.service.framework.sources
         agent = self.request("POST","/api/agents",dict(name="WorkBuddy",source_kind="acp",command=["codebuddy"]))

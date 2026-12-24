@@ -1,5 +1,24 @@
 import { escapeHtml } from './markdown.js';
+import { api } from './api.js';
 import { cleanStreamText, parseToolEvent } from './state.js';
+
+// Completed runs are immutable. Both views share a request, scoped to the open chat.
+const activity = new Map();
+export function clearRunActivity() { activity.clear(); }
+export function cachedRunActivity(id) { return activity.get(id)?.events; }
+export function loadRunActivity(cid, id) {
+  if (activity.has(id)) return activity.get(id).promise;
+  const item = {};
+  item.promise = api.runActivity(cid, id).then(({events}) => {
+    item.events = events;
+    return events;
+  }).catch(error => {
+    if (activity.get(id) === item) activity.delete(id);
+    throw error;
+  });
+  activity.set(id, item);
+  return item.promise;
+}
 
 export function isWorkerEvent(e) {
   return e.run_id && e.visibility !== 'private' && e.kind !== 'reasoning_delta' && e.event_type !== 'reasoning_delta' &&

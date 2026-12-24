@@ -3,16 +3,18 @@
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
 
 from backend import ROOT
-from backend.room_app import data_lock
+from backend.room_app import data_lock, open_existing
 
 
 class EntrypointTests(unittest.TestCase):
@@ -26,6 +28,14 @@ class EntrypointTests(unittest.TestCase):
         for text in ("Agent Workbench", "--open", "--port", "--data", ".room-data"):
             self.assertIn(text, result.stdout)
         self.assertFalse(list(self.folder.iterdir()))
+
+    @unittest.skipUnless(os.name == "nt", "Windows retries refused loopback connections")
+    def test_open_free_port_does_not_wait_for_a_refused_connection(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with patch("backend.room_app.HTTPConnection", side_effect=AssertionError("connect on unused port")):
+            self.assertFalse(open_existing(port, self.folder))
 
     @unittest.skipUnless(os.name == "posix", "Graceful SIGINT test for POSIX")
     def test_clean_start_serves_ui_and_catalog_then_releases_data_lock(self):

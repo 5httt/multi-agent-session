@@ -5,7 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -64,7 +64,7 @@ print(json.dumps(dict(type="message_end",message=dict(
 
 
 @contextmanager
-def mock_provider(calls, *, openai_stream=False):
+def mock_provider(calls, *, openai_stream=False, before_reply=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -72,6 +72,8 @@ def mock_provider(calls, *, openai_stream=False):
         def do_POST(self):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, self.headers, data))
+            if before_reply:
+                before_reply(len(calls))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -192,7 +194,7 @@ print(json.dumps(dict(type='message_end',message=dict(role='assistant',content=[
 
 @unittest.skipUnless(os.environ.get("WORKBENCH_TEST_PI"), "optional isolated local Pi client")
 class InstalledPiTest(unittest.TestCase):
-    def test_two_calls_with_an_offline_pi_and_mock_openai_stream(self):
+    def setUp(self):
         cli = Path(os.environ["WORKBENCH_TEST_PI"])
         node = shutil.which("node")
         if not cli.is_file() or not node:
@@ -226,7 +228,8 @@ Socket.prototype.connect = function(...args) {
         self.enterContext(patch.dict(os.environ, env, clear=True))
         self.enterContext(patch.object(tempfile, "tempdir", str(root)))
         calls = []
-        target = self.enterContext(mock_provider(calls, openai_stream=True))
+        self.before_reply = lambda count: None
+        target = self.enterContext(mock_provider(calls, openai_stream=True, before_reply=lambda n: self.before_reply(n)))
         api = dict(id="fixture", protocol="openai_compatible", base_url=target, models={"fixture/model": {}})
         command = [str(cli), "--offline", "--no-extensions", "--no-skills", "--no-context-files", "--no-tools",
                    "--no-prompt-templates", "--no-themes"]
@@ -235,6 +238,10 @@ Socket.prototype.connect = function(...args) {
         timer = threading.Timer(40, cancel.set)
         self.addCleanup(timer.cancel)
         timer.start()
+        self.src, self.project, self.cancel, self.calls = src, project, cancel, calls
+
+    def test_two_calls_with_an_offline_pi_and_mock_openai_stream(self):
+        src, project, cancel, calls = self.src, self.project, self.cancel, self.calls
         native = None
         for index in (1, 2):
             answer, sid = local_agents.call(src, f"turn-{index}", native, project, {"model": "fixture/model"},
@@ -256,3 +263,39 @@ Socket.prototype.connect = function(...args) {
                     content = "".join(part["text"] for part in content if part["type"] == "text")
                 messages.append((message["role"], content))
         self.assertEqual(messages, [("user", "turn-1"), ("assistant", "reply-1"), ("user", "turn-2")])
+
+    def test_offline_rpc_steer_is_seen_exactly_once_in_the_same_pi_session(self):
+        first_call = threading.Event()
+        accepted = threading.Event()
+        def hold_first(count):
+            if count == 1:
+                first_call.set()
+                accepted.wait(4)
+        self.before_reply = hold_first
+        delivery = []
+        class Inbox:
+            inflight = None
+            def take(self):
+                if first_call.is_set() and not self.inflight and not delivery:
+                    self.inflight = 1
+                    return "check-progress"
+            def settle(self, result):
+                self.inflight = None
+                delivery.append(result)
+                accepted.set()
+        def notify(*args):
+            pass
+        notify.steering = lambda: nullcontext(Inbox())
+        answer, sid = local_agents.call(self.src, "working", None, self.project, {"model":"fixture/model"},
+                                        notify, self.cancel)
+        self.assertEqual(delivery, ["accepted"])
+        self.assertIn("reply-2", answer)
+        self.assertEqual(len(self.calls), 2)
+        reply, resumed = local_agents.call(self.src, "follow-up", sid, self.project, {"model":"fixture/model"},
+                                           notify, self.cancel)
+        self.assertEqual(sid, resumed)
+        self.assertEqual(reply.strip(), "reply-3")
+        history = json.dumps(self.calls[-1][2]["messages"])
+        self.assertEqual(history.count("check-progress"), 1)
+        self.assertIn("working", history)
+        self.assertFalse((self.project / "unexpected-network").exists())

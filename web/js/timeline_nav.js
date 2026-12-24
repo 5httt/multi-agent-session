@@ -18,7 +18,7 @@ function highlightText(body, term) {
   }
 }
 
-export function initTimelineNav($, atLatest) {
+export function initTimelineNav($, atLatest, loadHistory) {
   const view = $('scroll-view'), timeline = $('timeline'), jump = $('jump-latest');
   const back = $('back-to-read');
   const toggle = $('btn-find-message'), bar = $('message-find'), input = $('message-query');
@@ -82,6 +82,12 @@ export function initTimelineNav($, atLatest) {
     refreshSearch();
     input.focus();
     input.select();
+    const current = room;
+    void loadHistory?.({ all: true }).then(() => {
+      // refreshSearch keeps the match but does not move the viewport on SSE
+      // updates. Finish a search typed while earlier messages were loading.
+      if (room === current && !bar.hidden && selected) select(matches.indexOf(selected), true);
+    });
   }
   function step(n) {
     if (matches.length) select((matches.indexOf(selected) + n + matches.length) % matches.length, true);
@@ -185,5 +191,9 @@ export function initTimelineNav($, atLatest) {
     else jump.hidden = false;
   }, {passive:true});
   window.addEventListener('pagehide', remember);
-  return {open, close, switchRoom, remember, refresh, readLatest, follow, clearReturn};
+  function restoreSeq() {
+    const seq = Number(restore?.id?.match?.(/^message-(\d+)$/)?.[1]);
+    return Number.isSafeInteger(seq) && seq > 0 ? seq : undefined;
+  }
+  return {open, close, switchRoom, remember, restoreSeq, refresh, readLatest, follow, clearReturn};
 }

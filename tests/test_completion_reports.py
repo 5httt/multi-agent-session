@@ -27,7 +27,7 @@ class CompletionReports(FrameworkFixture, unittest.TestCase):
     def test_every_completion_has_attributed_report_and_idempotent_history(self):
         self.use_http()
         graph = canvas.graph()
-        graph["nodes"][2]["agents"] = ["claude", "gpt"]
+        graph["nodes"][2].update(agents=["claude", "gpt"], route_policy="consensus")
         self.save(graph)
         flow = self.done(self.start())
         self.assertNotIn('必须为 [[WORKFLOW_RESULT {"outcome":"approved"}', self.calls[1][2])

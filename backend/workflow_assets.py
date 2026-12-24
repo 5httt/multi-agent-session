@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS workflow_templates(
 CREATE INDEX IF NOT EXISTS project_workflows ON workflow_templates(project_id,updated_at DESC,id);
 """
 OUTPUT_LABELS = dict(next="下一步", completed="完成后", consensus="达成共识", round_limit="达到讨论轮数",
-                     approved="通过", rejected="否决", changes_requested="打回修改")
+                     approved="通过", rejected="否决", changes_requested="打回修改",
+                     stage_passed="阶段通过", design_conflict="方案分歧", needs_human="等待人工")
 
 
 def migrate(db):

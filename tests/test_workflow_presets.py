@@ -96,6 +96,33 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         self.check(self.action(run, outcome="approved"), "discussion approval discussion approval")
         self.assertEqual(len(self.calls), 2)
 
+    def test_stage_passes_route_to_meeting_or_implementation_before_final_approval(self):
+        run = self.start("discussion_implement", AGREE, AGREE, DONE,
+                         dict(outcome="stage_passed", edge_id="next_stage", handoff="讨论第二阶段数据格式"),
+                         AGREE, AGREE, DONE, dict(edge_id="next_implement", handoff="按已定格式导出第三阶段"),
+                         DONE, PASS, seats=("gemini", "gpt"))
+        self.check(run, "discussion implement review discussion_2 implement review implement review")
+        self.assertEqual([e["outcome"] for e in run["entries"] if e["node_id"] == "review"],
+                         ["stage_passed", "stage_passed", "approved"])
+        for entry in run["entries"]:
+            if entry["node_id"] == "review":
+                self.assertEqual([i["node_id"] for i in entry["inputs"]], ["discussion", "implement"])
+                self.assertEqual(entry["inputs"][0]["entry_id"], run["entries"][0]["id"])
+        self.assertEqual(run["entries"][3]["members"], ["gemini", "gpt"])
+        self.assertIn("讨论第二阶段数据格式", self.calls[4][2])
+        self.assertIn("按已定格式导出第三阶段", self.calls[-2][2])
+        self.assertEqual(run["loop_counts"], {"next_stage": 1, "next_implement": 1})
+        self.assertEqual(len(run["completion"]["reviews"]), 1)
+
+    def test_quick_review_can_pause_after_advancing_without_counting_a_repair(self):
+        run = self.start("quick_rework", AGREE, DONE, dict(edge_id="next_implement"), DONE,
+                         dict(edge_id="needs_human", reason="请确认交付范围"))
+        self.check(run, "discussion implement review implement review", "waiting_human")
+        self.assertEqual(run["entries"][-1]["route_state"], "paused")
+        self.assertIn("请确认交付范围", run["wait_reason"]["message"])
+        self.assertEqual(run["loop_counts"], {"next_implement": 1})
+        self.assertNotIn("completion", run)
+
     def test_approved_delivery_waits_then_passes_human_note_to_writer_and_review(self):
         run = self.start("approved_delivery", AGREE, DONE, REVISE, DONE, PASS)
         self.check(run, "discussion approval", "waiting_human")
@@ -107,13 +134,14 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         self.assertIn("补测空值", self.calls[3][2])
 
     def test_bugfix_refreshes_reproduction_evidence_only_for_wrong_case(self):
-        run = self.start("bug_regression", DONE, DONE, dict(outcome="invalid_case"), DONE, DONE, REVISE, DONE, PASS)
+        run = self.start("bug_regression", DONE, DONE, DONE, dict(outcome="invalid_case"),
+                         DONE, DONE, DONE, REVISE, DONE, PASS)
         self.check(run, "reproduce implement review reproduce implement review implement review")
         self.assertEqual(run["loop_counts"], {"reproduce-again": 1, "revise-implement": 1})
         self.assertEqual(run["entries"][-1]["inputs"][0]["entry_id"], run["entries"][3]["id"])
 
     def test_missing_input_and_incomparable_measurements_pause_without_automatic_approval(self):
-        run = self.start("performance_check", dict(outcome="needs_input"), DONE, DONE, REVISE, DONE,
+        run = self.start("performance_check", DONE, dict(outcome="needs_input"), DONE, DONE, REVISE, DONE,
                          dict(outcome="incomparable"), PASS)
         self.check(run, "baseline", "waiting_human")
         self.assertEqual(run["entries"][0]["outcome"], "needs_input")
@@ -153,7 +181,7 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         self.assertIn("补测空值", self.calls[2][2])
 
     def test_release_blocks_on_missing_evidence_and_can_be_rechecked(self):
-        run = self.start("release_check", DONE, REVISE, PASS)
+        run = self.start("release_check", DONE, DONE, REVISE, PASS)
         self.check(run, "inventory review", "waiting_human")
         self.assertEqual(run["entries"][-1]["route_state"], "paused")
         self.assertNotIn("completion", run)

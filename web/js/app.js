@@ -5,6 +5,7 @@ import { entriesByFolder, mergeChatEvents, sidebarCounts, sidebarResults, waitin
 import { initTimelineNav } from './timeline_nav.js';
 import { closePlanHistory, openPlanHistory } from './plan_history.js';
 import { closeCoordination, openCoordination } from './coordination.js';
+import { contactDeliveries, progressText, recipientMode } from './liaison.js';
 import { closeTriggers } from './triggers.js';
 import { closeReports, completionCard, checkCompletions, notifyCompletion } from './completion.js';
 import { openNativePermissions, chooseNativePermissions } from './native_permissions.js';
@@ -15,7 +16,7 @@ import {
 } from './file_preview.js';
 import { openAttachmentPreviewModal, openForwardModal, openProjectLibraryModal } from './library.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
-import { isWorkerEvent, workerSteps, workerStepsHtml } from './worker_activity.js';
+import { clearRunActivity, isWorkerEvent, loadRunActivity, workerSteps, workerStepsHtml } from './worker_activity.js';
 import {
   initHub,
   loadAgentModels,
@@ -39,6 +40,7 @@ import {
   refreshActiveSeatModels,
   refreshPrivateDrawer,
   renderInspector,
+  runSync,
   switchInspectorTab,
 } from './inspector.js';
 import {
@@ -67,7 +69,7 @@ import {
   $,
   ACTIVE_RUN_STATUSES,
   BRAND,
-  DELIVERY_STATUS_META,
+  attachmentReceiptBadges,
   EFFORT_LABELS,
   PHASES,
   ROLES,
@@ -90,6 +92,7 @@ import {
   pendingSupplementLabel,
   supplementDeliveryIndex,
   supplementRecipients,
+  supplementReceiptBadges,
   reviewDecisionButtonsHtml,
   showPausedRunControls,
   runActions,
@@ -100,13 +103,56 @@ import {
   summarizeToolEvents,
   toast,
   updateNotices,
+  waitReasonHtml,
 } from './state.js';
 
 const draftEl = $('draft');
 const scrollEl = $('scroll-view');
 const timelineEl = $('timeline');
 const jumpLatest = $('jump-latest');
-const timelineNav = initTimelineNav($, atLatest);
+const timelineNav = initTimelineNav($, atLatest, loadHistory);
+const olderMessages = $('older-messages');
+// First paint prioritizes the composer. Scrollback uses larger pages.
+const firstPageLimit = 8, historyLimit = 30;
+let historyJob;
+olderMessages.onclick = () => void loadHistory();
+scrollEl.addEventListener('scroll', () => {
+  if (scrollEl.clientHeight && scrollEl.scrollTop < 100 && !atLatest() && !historyJob) void loadHistory();
+}, {passive:true});
+
+async function loadHistory({all = false, include} = {}) {
+  const cid = state.activeChatId, serial = state.readSerial;
+  if (historyJob) {
+    if (!all && !include) return;
+    await historyJob;
+    if (state.readSerial !== serial) return;
+  }
+  const before = state.chatData?.history_before;
+  if (!before || include >= before) return;
+  olderMessages.disabled = true;
+  const job = api.chatView(cid, 0, {before, limit:all ? undefined : historyLimit, include})
+    .then(page => {
+      const data = state.chatData;
+      if (state.readSerial !== serial || data?.history_before !== before) return;
+      const height = scrollEl.scrollHeight, top = scrollEl.scrollTop;
+      const pinned = atLatest();
+      data.events = page.events.concat(data.events);
+      data.history_before = page.history_before;
+      olderMessages.hidden = !data.history_before;
+      renderTimeline();
+      if (!pinned) scrollEl.scrollTop = top + scrollEl.scrollHeight - height;
+      else scrollToLatest();
+      timelineNav.refresh();
+    }).catch(err => {
+      if (state.readSerial === serial) toast('加载历史消息失败，' + err.message);
+    }).finally(() => {
+      if (historyJob !== job) return;
+      historyJob = null;
+      olderMessages.disabled = false;
+    });
+  historyJob = job;
+  return job;
+}
 function atLatest() {
   return scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 95;
 }
@@ -119,8 +165,11 @@ jumpLatest.onclick = () => {
   timelineNav.clearReturn();
   scrollToLatest();
 };
-function jumpToMessage(seq, focus = false) {
+async function jumpToMessage(seq, focus = false) {
   if (state.workspaceMode !== 'chat') setWorkspaceMode('chat');
+  const serial = state.readSerial;
+  if (Number(seq) < state.chatData?.history_before) await loadHistory({include:Number(seq)});
+  if (serial !== state.readSerial) return;
   if (!timelineNav.follow(seq, focus)) toast('本群时间线中找不到这条消息');
 }
 function refreshReadingPosition() {
@@ -201,9 +250,13 @@ function draftKey(cid) {
 // Text and its recipients must survive a reload together, especially for whispers.
 const onceFields = ['once-model', 'once-effort', 'once-temp'];
 const uploading = new Set();
+let contactApprovals = [];
+let changingContact = null;
+let audienceVersion = 0;
 function currentDraft(attachments = getDraftAttachments()) {
   return {
     text: draftEl.value, targets: [...state.composerTargets], visibility: state.composerVisibility, attachments,
+    contact: state.composerContact ?? state.chatData?.chat.liaison ?? null,
     task: state.composerTask, mode: state.composerMode, once: onceFields.map(id => $(id).value),
   };
 }
@@ -216,6 +269,7 @@ function storeDraft(key, draft) {
 function saveDraft() {
   const key = draftKey(state.activeChatId);
   const draft = draftEl.value || getDraftAttachments(key).length || uploading.has(key) ? currentDraft() : null;
+  if (state.composerContact !== false) state.composerContact = draft?.contact ?? null;
   if (!draft && !state.drafts.has(key) && !storage('workbench.draft.' + key)) return;
   storeDraft(key, draft);
 }
@@ -243,6 +297,8 @@ function restoreDraft(key) {
   const draft = loadDraft(key);
   draftEl.value = draft.text;
   state.composerTargets = [...(draft.targets || [])];
+  state.composerContact = Object.hasOwn(draft, 'contact') ? draft.contact :
+    (draft.text || draft.attachments?.length || draft.targets?.length ? false : null);
   state.composerVisibility = draft.visibility || 'directed';
   state.composerTask = draft.task || 'direct';
   state.composerMode = draft.mode || 'soft';
@@ -251,15 +307,23 @@ function restoreDraft(key) {
   $('composer-options-tray').hidden = true;
 }
 function missingRecipient() {
-  return state.chatData && state.composerTargets.some(id => !getParticipantById(id));
+  if (!state.chatData) return false;
+  if (recipientMode(state, draftEl.value) === 'contact') {
+    const current = state.chatData.chat.liaison;
+    return !current || (state.composerContact && state.composerContact !== current);
+  }
+  return state.composerTargets.some(id => !getParticipantById(id));
 }
 function getDraftAttachments(key = draftKey(state.activeChatId)) {
   // Restore files together with the text and recipient, never from another tab mid-edit.
   return state.drafts.get(key)?.attachments || [];
 }
 function setDraftAttachments(key, list) {
-  const draft = key === draftKey(state.activeChatId) ? currentDraft(list) : {...loadDraft(key), attachments:list};
-  storeDraft(key, draft.text || list.length ? draft : null);
+  const active = key === draftKey(state.activeChatId);
+  const draft = active ? currentDraft(list) : {...loadDraft(key), attachments:list};
+  const saved = draft.text || list.length ? draft : null;
+  if (active && state.composerContact !== false) state.composerContact = saved?.contact ?? null;
+  storeDraft(key, saved);
 }
 function addDraftAttachment(entry) {
   const key = draftKey(state.activeChatId);
@@ -359,20 +423,42 @@ async function uploadComposerFiles(fileList) {
     updateComposerState();
   }
 }
+function groupDestination() {
+  if (state.composerMode !== 'soft' || recipientMode(state, draftEl.value) !== 'all') return null;
+  const options = state.stageActions?.continuations || [];
+  return options.find(a => a.token === $('group-continuation').value) || options[0];
+}
+
+function resumeOnSend() {
+  const dest = groupDestination();
+  return state.composerMode === 'soft' && recipientMode(state, draftEl.value) === 'all' &&
+    (!dest || dest.target === 'resume') ? state.stageActions?.resume_task_id : null;
+}
+
+function groupStartRevision() {
+  return state.composerMode === 'soft' && recipientMode(state, draftEl.value) === 'all' &&
+    (groupDestination()?.canvas_revision || state.stageActions?.start_workflow_revision);
+}
+
 function updateSendButton() {
   const key = draftKey(state.activeChatId);
   const hasContent = Boolean(draftEl.value.trim()) || getDraftAttachments(key).length > 0;
   const pending = state.pendingSend.has(key);
   const privateSend = state.composerVisibility === 'private' && state.composerTargets.length === 1;
   $('send-label').textContent = pending ? '发送中' : uploading.has(key) ? '上传中' :
-    privateSend ? '私发' : !state.composerTargets.length && state.composerMode === 'note' ? '记下' : '发送';
+    privateSend ? '私发' : !state.composerTargets.length && state.composerMode === 'note' ? '记下' :
+    groupDestination()?.target === 'discuss' ? '重新讨论' :
+    groupDestination()?.target === 'write' ? '发送修改' :
+    groupStartRevision() ? '发送并启动' :
+    resumeOnSend() || groupDestination() ? '发送并继续' : '发送';
   $('btn-send').disabled =
     !hasContent || pending || uploading.has(key) || !state.activeProjectId ||
-    (state.activeChatId && !state.chatData) || missingRecipient();
+    (state.activeChatId && (!state.chatData || changingContact === state.activeChatId)) || missingRecipient();
 }
 function updateComposerState() {
   draftEl.style.height = 'auto';
   draftEl.style.height = Math.min(draftEl.scrollHeight, 170) + 'px';
+  renderContactProgress();
   updateSendButton();
   const fileBtn = $('btn-toggle-files');
   if (fileBtn) fileBtn.disabled = !state.activeChatId;
@@ -622,12 +708,12 @@ function manageEntry(kind, id, pid) {
 
 function chatLink(p, c, result = false) {
   const active = state.view === 'chat' && c.id === state.activeChatId;
-  const status = c.attention || (c.busy ? '运行中' : '');
+  const status = c.attention || (c.workflow_status === 'stopping' ? '正在暂停' : c.busy ? '运行中' : '');
   const name = c.title || '新题目';
   return `<div class="library-entry"><button type="button" class="chat-link${active ? ' active' : ''}" data-open-chat="${escapeHtml(c.id)}"
       data-proj-id="${escapeHtml(p.id)}" title="${escapeHtml(p.name + ' / ' + name)}" ${active ? 'aria-current="page"' : ''}>
       <span class="chat-link-title">${escapeHtml(name)}${result ? `<small>${escapeHtml(p.name)}</small>` : ''}</span>
-      ${status ? `<span class="chat-status ${c.attention ? 'attention' : 'busy'}">${escapeHtml(status)}</span>` : ''}
+      ${status ? `<span class="chat-status ${c.attention ? 'attention' : 'busy'}${c.attention_severity === 'error' ? ' err' : ''}">${escapeHtml(status)}</span>` : ''}
     </button>${entryMenu('chats', c.id, name, p.id)}</div>`;
 }
 
@@ -812,6 +898,7 @@ function connectChatStream(cid, afterSeq) {
       }
       if (pinned) scrollToLatest();
       for (const id of dirtyRuns) patchCodePaneStream(id);
+      renderContactProgress();
       dirtyRuns.clear();
     });
   }
@@ -860,7 +947,7 @@ function connectChatStream(cid, afterSeq) {
       if (['workflow_status', 'workflow_result', 'workflow_tool', 'workflow_completed'].includes(payload.event_type)) {
         onWorkflowSseEvent(payload);
       }
-      if (payload.event_type === 'supplement_delivered') {
+      if (['supplement_delivered','liaison_accepted','liaison_uncertain'].includes(payload.event_type)) {
         scheduleRefreshFromSse();
         return;
       }
@@ -914,6 +1001,7 @@ let selectionSerial = 0;
 let pendingProjectId = null;
 async function selectProject(pid, cid = null, prepared = null) {
   const serial = ++selectionSerial;
+  const activate = pid && pid !== state.activeProjectId && !prepared;
   closePlanHistory();
   closeCoordination();
   closeTriggers();
@@ -922,7 +1010,7 @@ async function selectProject(pid, cid = null, prepared = null) {
   renderNativeNotice();
   try {
     if (pid && (pid !== state.activeProjectId || prepared)) {
-      const detail = prepared || await api.activateProject(pid);
+      const detail = prepared || await api.getProject(pid);
       if (serial !== selectionSerial) return;
       state.projectDetails.set(pid, detail);
     }
@@ -968,6 +1056,10 @@ async function selectProject(pid, cid = null, prepared = null) {
   state.seatModelSerials.clear();
   state.streamBuffers.clear();
   state.eventNodes.clear();
+  clearRunActivity();
+  historyJob = null;
+  olderMessages.hidden = true;
+  olderMessages.disabled = false;
   resetFilePreviewForChat(cid);
   resetWorkflowForChat(cid);
   timelineEl.replaceChildren();
@@ -994,7 +1086,9 @@ async function selectProject(pid, cid = null, prepared = null) {
   renderSidebarTree(true);
   renderEmptyState();
 
-  if (cid) await refreshChat();
+  const chatReady = cid && refreshChat();
+  if (activate) void runSync(pid, null, true);
+  await chatReady;
 }
 
 // ==================== WORKSPACE TOPBAR, ARENA STRIP & COMPOSER TARGETS ====================
@@ -1044,14 +1138,22 @@ function renderWorkspaceChrome() {
   const busy = active.length > 0;
   const lastRun = runs.findLast((r) => r.role !== 'direct' && r.role !== 'direct_review');
   const approvals = waitingApprovals(events, runs);
+  contactApprovals = approvals;
   const waitingRuns = runs.filter((r) => r.status === 'waiting_user');
+  const paused = state.stageActions?.workflow_status === 'waiting_human';
+  const reason = paused && state.stageActions.wait_reason;
   let pInfo = PHASES[chat.phase] || { label: chat.phase, tone: '', tip: '随时可插话或对单个成员下令' };
   if (approvals.length) {
     pInfo = {label:'待授权', tone:'violet', tip:'点击输入框上方的成员名称，查看原生权限请求'};
   } else if (waitingRuns.length) {
     pInfo = {label:'待回答', tone:'violet', tip:'点击输入框上方的提问，回答后继续'};
-  } else if (state.stageActions?.workflow_status === 'waiting_human') {
-    pInfo = {label:'工作流待处理', tone:'amber', tip:'打开工作流，查看当前步骤并继续'};
+  } else if (reason) {
+    pInfo = {label:reason.label, tone:reason.severity === 'error' ? 'err' : reason.severity === 'info' ? 'blue' : 'amber',
+      tip:[reason.message, reason.action].filter(Boolean).join(' ')};
+  } else if (paused) {
+    pInfo = {label:'工作流已暂停', tone:'amber', tip:'打开工作流查看当前步骤'};
+  } else if (state.stageActions?.workflow_status === 'stopping') {
+    pInfo = {label:'正在暂停', tone:'amber', tip:'正在等待原生任务退出'};
   } else if (busy && ['done','intake'].includes(chat.phase)) {
     pInfo = {label:active.length === 1 ? runLabel(active[0]) : '成员处理中', tone:'blue', tip:'查看下方的成员进度'};
   }
@@ -1221,7 +1323,7 @@ function renderWorkspaceChrome() {
       return qEv ? { run: r, seq: qEv.seq || qEv.id, seat: r.participant_id || r.actor } : null;
     })
     .filter(Boolean);
-  if (active.length || waitingQuestions.length || approvals.length || handoffBusy || statusText || (pendingSupps.length && chat.phase !== 'done')) {
+  if (reason || active.length || waitingQuestions.length || approvals.length || handoffBusy || statusText || (pendingSupps.length && chat.phase !== 'done')) {
     runBar.hidden = false;
     const questionBadges = waitingQuestions
       .map((item) => {
@@ -1231,17 +1333,25 @@ function renderWorkspaceChrome() {
         )} 提问 #${item.seq} →</a>`;
       })
       .join('');
+    const canResume = paused && stageState.resume_task_id && (pendingSupps.length || reason);
+    const pendingLabel = paused ? '已保存' : pendingSupplementLabel(chat.review_decision);
     const suppBadges = pendingSupps
       .slice(-2)
       .map(
         (m) =>
-          `<a class="pill stance-refine" href="#message-${m.id}" data-ref="${m.id}" title="${escapeHtml(m.text)}">#${m.id} · ${pendingSupplementLabel(chat.review_decision)}</a>`,
+          `<a class="pill stance-refine" href="#message-${m.id}" data-ref="${m.id}" title="${escapeHtml(m.text)}">#${m.id} · ${pendingLabel}</a>`,
       )
       .join('');
-    const extraSupp = pendingSupps.length > 2 ? `<span class="pill stance-refine">+${pendingSupps.length - 2} 条待送达</span>` : '';
+    const extraSupp = pendingSupps.length > 2 ? `<span class="pill stance-refine">+${pendingSupps.length - 2} 条待处理</span>` : '';
+    const waitKey = reason ? [chat.id, stageState.current_entry_id, reason.code, reason.task_id].join('/') : '';
+    const keepOpen = waitKey && runBar.dataset.waitKey === waitKey && runBar.querySelector('.wait-reason details[open]');
+    runBar.dataset.waitKey = waitKey;
     runBar.innerHTML = `
+      ${reason ? waitReasonHtml(reason) : ''}
       <div class="running-bar-left">
-        <span class="status-dot ${waitingQuestions.length || approvals.length ? 'violet' : handoffBusy || statusText ? 'amber' : 'ok'} pulse"></span>
+        ${reason && !active.length && !waitingQuestions.length && !approvals.length ? '' :
+          `<span class="status-dot ${waitingQuestions.length || approvals.length ? 'violet' : handoffBusy || statusText || paused ? 'amber' : 'ok'} pulse"></span>`}
+        ${paused && !reason && pendingSupps.length ? `<strong>${canResume ? '工作流已暂停' : '等待处理当前步骤'}</strong>` : ''}
         ${statusText ? `<strong style="color:var(--text)">${escapeHtml(statusText)}</strong>` : ''}
         ${approvals.map(e => `<a class="pill proposal" href="#message-${e.id}" data-focus-question="${e.id}">${escapeHtml(e.author_tag || e.actor)} 待授权 →</a>`).join('')}
         ${questionBadges}
@@ -1266,9 +1376,13 @@ function renderWorkspaceChrome() {
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
         ${active.length ? '<button type="button" class="btn btn-secondary btn-xs" data-open-code-view>查看运行 →</button>' : ''}
+        ${canResume ? `<button type="button" class="btn btn-primary btn-xs" data-resume-supplements
+          data-wf-play="resume" data-flow-id="${stageState.workflow_run_id}" data-flow-entry="${stageState.current_entry_id}">${pendingSupps.length ? '带最新一条继续' : '继续'}</button>` :
+          paused && (reason || pendingSupps.length) ? '<button type="button" class="btn btn-secondary btn-xs" data-open-workflow-view>处理当前步骤</button>' : ''}
         ${handoffBusy ? '<span class="running-explainer">等待上一项写入退出</span>' : ''}
       </div>
     `;
+    if (keepOpen) runBar.querySelector('.wait-reason details')?.setAttribute('open', '');
     runBar.querySelectorAll('[data-quick-stop]').forEach((b) => {
       b.onclick = async () => {
         try {
@@ -1283,6 +1397,7 @@ function renderWorkspaceChrome() {
     });
   } else {
     runBar.hidden = true;
+    runBar.replaceChildren();
   }
 
   renderComposerControls();
@@ -1322,6 +1437,8 @@ function toggleComposerTarget(seatId) {
   else if (idx >= 0) state.composerTargets.splice(idx, 1);
   else if (composerInWorkflow()) state.composerTargets = [seatId];
   else state.composerTargets.push(seatId);
+  state.composerContact = state.composerTargets.length ? false : null;
+  state.composerMode = 'soft';
   if (state.composerTargets.length !== 1) {
     state.composerVisibility = 'directed';
     state.composerTask = 'direct';
@@ -1331,6 +1448,8 @@ function toggleComposerTarget(seatId) {
 }
 
 function setComposerSingleTarget(seatId) {
+  state.composerContact = false;
+  state.composerMode = 'soft';
   state.composerTargets = [seatId];
   state.composerVisibility = 'directed';
   state.composerTask = 'direct';
@@ -1340,8 +1459,101 @@ function setComposerSingleTarget(seatId) {
 
 // Persist user choices only. A background repaint must never rewrite a draft.
 function applyComposerChoice() {
+  audienceVersion++;
   renderComposerControls();
   saveDraft();
+}
+
+function chooseAudience(all) {
+  state.composerContact = all ? false : null;
+  state.composerTargets = [];
+  state.composerMode = 'soft';
+  state.composerVisibility = 'directed';
+  state.composerTask = 'direct';
+  applyComposerChoice();
+  draftEl.focus();
+}
+
+$('contact-target').onclick = () => chooseAudience(false);
+$('ask-progress').onclick = () => {
+  if (draftEl.value || getDraftAttachments().length) return;
+  chooseAudience(false);
+  draftEl.value = '现在进展如何？有什么阻塞，下一步做什么？';
+  saveDraft();
+  updateComposerState();
+};
+
+$('contact-seat').onchange = async (e) => {
+  const cid = state.activeChatId;
+  const seat = e.target.value;
+  if (!cid || changingContact) return;
+  const before = audienceVersion;
+  changingContact = cid;
+  e.target.disabled = true;
+  updateSendButton();
+  try {
+    await api.coordination(cid, {action:'liaison', seat});
+    if (cid !== state.activeChatId) return;
+    await refreshChat();
+    if (cid === state.activeChatId && before === audienceVersion &&
+        (!seat || state.chatData?.chat.liaison === seat)) chooseAudience(false);
+  } catch (err) {
+    if (cid === state.activeChatId) toast(err.message);
+  } finally {
+    changingContact = null;
+    renderComposerControls();
+  }
+};
+
+function renderContactProgress() {
+  if ($('contact-bar').hidden) return;
+  const progress = progressText(state.chatData, state.streamBuffers, contactApprovals);
+  const el = $('contact-progress');
+  const mode = recipientMode(state, draftEl.value);
+  const menu = $('group-continuation');
+  const choices = state.stageActions?.continuations || [];
+  const options = choices.map(a => `<option value="${escapeHtml(a.token)}">${escapeHtml(a.label)}</option>`).join('');
+  if (menu.dataset.options !== options) {
+    menu.innerHTML = options;
+    menu.dataset.options = options;
+  }
+  menu.hidden = mode !== 'all' || state.composerMode !== 'soft' || !choices.length ||
+    (choices.length === 1 && Boolean(state.stageActions?.resume_task_id));
+  const info = mode === 'contact' ? '群内可见 · 只发给对接人' : resumeOnSend() ? '发给全群 · 只带本条继续' :
+    mode === 'all' ? '本条发往全群' : mode === 'seats' ? '已点名成员' : '按输入的指令发送';
+  const revision = groupStartRevision();
+  const label = revision ? `全群 · 启动工作流 v${revision}` : progress || info;
+  if (el.textContent !== label) el.textContent = label;
+  el.title = revision ? label : progress ? `${info} · ${progress}` : info;
+  $('ask-progress').hidden = !progress || Boolean(draftEl.value || getDraftAttachments().length);
+  $('contact-choice').classList.toggle('selected', mode === 'contact');
+  $('contact-target').setAttribute('aria-pressed', String(mode === 'contact'));
+}
+
+$('group-continuation').onchange = () => {
+  renderComposerControls();
+  draftEl.focus();
+};
+
+function renderContactChoice(chat, participants) {
+  const bar = $('contact-bar');
+  bar.hidden = !state.activeProjectId || state.composerVisibility === 'private';
+  if (bar.hidden) return;
+  const choice = $('contact-seat');
+  choice.parentElement.hidden = !chat || !participants.length;
+  const options = participants.map(p => {
+    const name = p.display_tag && p.display_tag !== p.id ? `${p.display_tag} · @${p.id}` : `@${p.id}`;
+    return `<option value="${escapeHtml(p.id)}">${escapeHtml(name)}</option>`;
+  }).join('');
+  if (choice.dataset.options !== options) {
+    choice.innerHTML = '<option value="">自动选择</option>' + options;
+    choice.dataset.options = options;
+  }
+  choice.disabled = Boolean(changingContact);
+  if (!changingContact || changingContact !== state.activeChatId) choice.value = chat?.liaison_id || '';
+  const seat = participants.find(p => p.id === chat?.liaison);
+  $('contact-target').textContent = seat ? `对接人 @${seat.display_tag || seat.id}` : '对接人';
+  renderContactProgress();
 }
 
 function renderComposerControls() {
@@ -1352,10 +1564,12 @@ function renderComposerControls() {
   renderNativeNotice();
   const hasTargets = state.composerTargets.length > 0;
   const singleTarget = state.composerTargets.length === 1;
+  const contact = !hasTargets && state.composerContact !== false && state.composerMode === 'soft';
+  renderContactChoice(chat, participants);
 
   targetsBox.innerHTML =
-    (missingRecipient() ? '<span class="target-warning" role="alert">原收件人已移除，请重新选择</span>' : '') +
-    `<button type="button" class="target-chip${!hasTargets ? ' selected' : ''}" data-comp-all>全群</button>` +
+    (missingRecipient() ? '<span class="target-warning" role="alert">收件人已变更，请重新选择</span>' : '') +
+    `<button type="button" class="target-chip${!hasTargets && !contact ? ' selected' : ''}" data-comp-all>全群</button>` +
     participants
       .map(
         (p) =>
@@ -1365,12 +1579,7 @@ function renderComposerControls() {
       )
       .join('');
 
-  targetsBox.querySelector('[data-comp-all]').onclick = () => {
-    state.composerTargets = [];
-    state.composerVisibility = 'directed';
-    state.composerTask = 'direct';
-    applyComposerChoice();
-  };
+  targetsBox.querySelector('[data-comp-all]').onclick = () => chooseAudience(true);
   targetsBox.querySelectorAll('[data-comp-target]').forEach((b) => {
     b.onclick = () => toggleComposerTarget(b.dataset.compTarget);
   });
@@ -1382,6 +1591,8 @@ function renderComposerControls() {
 
   modeSel.disabled = hasTargets;
   modeSel.value = state.composerMode;
+  modeSel.querySelector('[value="interrupt"]').textContent = composerInWorkflow()
+    ? '保存补充并暂停当前步骤' : '中断当前并重新讨论';
 
   visBtn.hidden = !singleTarget;
   const isPriv = singleTarget && state.composerVisibility === 'private';
@@ -1422,20 +1633,29 @@ function renderComposerControls() {
     draftEl.placeholder = `私聊 ${p?.display_tag || state.composerTargets[0]}（仅双方可见）…`;
   } else if (hasTargets) {
     draftEl.placeholder = `向 ${state.composerTargets.map((id) => '@' + id).join(' ')} 公开提问…`;
+  } else if (contact) {
+    draftEl.placeholder = chat?.liaison ? `和 @${chat.liaison} 商量或问进度，选「全群」派发任务…` : '先和对接人聊聊…';
   } else if (state.composerMode === 'interrupt') {
-    draftEl.placeholder = '中断当前流程，立即按你的新意见重新讨论…';
+    draftEl.placeholder = composerInWorkflow() ? '保存补充并暂停，稍后手动继续…' : '中断当前流程，立即按你的新意见重新讨论…';
   } else if (state.composerMode === 'note') {
     draftEl.placeholder = '写入背景材料或日志（不触发发言）…';
+  } else if (groupStartRevision()) {
+    draftEl.placeholder = `输入需求，按工作流 v${groupStartRevision()} 从头执行…`;
+  } else if (groupDestination()) {
+    draftEl.placeholder = groupDestination().target === 'discuss' ? '输入需要重新讨论的问题…' :
+      groupDestination().target === 'write' ? '输入要直接修改的内容…' : '输入补充，接着当前步骤处理…';
   } else if (chat?.phase === 'awaiting_approval' || chat?.phase === 'scope_review') {
     draftEl.placeholder = '补充方案附言，或在上方卡片拍板确认…';
   } else if (chat?.review_decision) {
     draftEl.placeholder = '补充修改要求，或在审查卡选择下一步…';
   } else if (chat?.phase === 'done') {
     draftEl.placeholder = '接着上文提新要求，或 @ 一位成员…';
+  } else if (state.stageActions?.resume_task_id) {
+    draftEl.placeholder = '只发送这条新要求，继续当前步骤…';
   } else if (chat?.phase === 'paused' || state.stageActions?.workflow_status === 'waiting_human') {
     draftEl.placeholder = '补充说明，或选择上方操作继续…';
   } else if (getActiveRuns(state.chatData?.runs).length) {
-    draftEl.placeholder = '补充要求，下一次请求会带上这条消息…';
+    draftEl.placeholder = '补充当前任务，无法插话时随下一次请求带入…';
   } else {
     draftEl.placeholder = '输入需求开始讨论，或 @ 一位成员…';
   }
@@ -1443,6 +1663,7 @@ function renderComposerControls() {
 
 $('composer-mode').onchange = (e) => {
   state.composerMode = e.target.value;
+  state.composerContact = false;
   applyComposerChoice();
 };
 $('composer-task').onchange = (e) => {
@@ -1511,6 +1732,7 @@ function nextSeats() {
   if (state.composerMode === 'note') return [];
   const prefix = draftEl.value.trimStart().match(/^(?:@[\p{L}\p{N}_.-]+(?:\s+|$))+/u);
   if (prefix) return prefix[0].trim().split(/\s+/).map((id) => id.slice(1));
+  if (recipientMode(state, draftEl.value) === 'contact') return data.chat.liaison ? [data.chat.liaison] : [];
   if (data.events.some((event) => event.kind !== 'delta' && event.kind !== 'reasoning_delta')) {
     return getActiveRuns(data.runs).map((run) => run.participant_id || run.actor);
   }
@@ -1542,6 +1764,9 @@ async function checkVisibleLogin(minInterval = 0) {
   await Promise.all(visibleNativeIssues().map(async (issue) => {
     if (!['needs_login', 'unknown', 'blocked'].includes(issue.status)) return;
     if (issue.agent_id) return; // These clients refresh their catalog after login or on an explicit request.
+    const runner = state.runners.find(r => r.runner === issue.runner);
+    if (!runner || runner.catalog_pending) return;
+    if (runner.connection_mode === 'account' && issue.status === 'unknown') return;
     const key = issue.account_id || issue.runner;
     if (Date.now() - (loginCheckedAt.get(key) || 0) < minInterval) return;
     loginCheckedAt.set(key, Infinity);
@@ -1604,7 +1829,7 @@ function renderEmptyState() {
       .join('')}${seats.length > 5 ? ' +' + (seats.length - 5) : ''}</div>
     <h2>${escapeHtml(proj?.name || '项目')}</h2>
     <p>${!state.activeChatId ? '发送第一条消息，将用默认配置创建群聊。' : seats.length
-      ? '直接发送给参与讨论的成员，或在下方点名。' : '还没有成员参与讨论，先选择成员或在下方点名。'}</p>
+      ? '先和对接人商量，选「全群」后发送任务。' : '还没有成员参与讨论，先选择成员或在下方点名。'}</p>
     <div id="empty-native-notice" class="empty-sync-alert" hidden>
       <div><strong></strong>
         <div data-native-detail style="margin-top:4px;color:var(--text-secondary);white-space:pre-line"></div></div>
@@ -1626,7 +1851,7 @@ function renderEmptyState() {
   renderNativeNotice();
 }
 
-function renderMessageAttachmentsHtml(event, deliveriesByEvent) {
+function renderMessageAttachmentsHtml(event, deliveriesByEvent, deliveryStatus) {
   const atts = Array.isArray(event.attachments) ? event.attachments : [];
   if (!atts.length) return '';
   const seq = event.seq || event.id;
@@ -1634,20 +1859,14 @@ function renderMessageAttachmentsHtml(event, deliveriesByEvent) {
   return `<div class="msg-attachments">
     ${atts
       .map((a) => {
-        const dList = evDeliveries.filter((d) => d.attachment_id === a.id);
-        const dBadges = dList
-          .map((d) => {
-            const [lbl, cls] = DELIVERY_STATUS_META[d.status] || [d.status, ''];
-            return `<span class="pill ${cls}" title="${escapeHtml(d.error || d.detail || '')}">@${escapeHtml(d.participant_id)}: ${escapeHtml(lbl)}</span>`;
-          })
-          .join('');
+        const dBadges = attachmentReceiptBadges(evDeliveries.filter((d) => d.attachment_id === a.id), deliveryStatus);
         const sz = a.size ?? a.size_bytes;
         return `<div class="msg-att-row">
           <span class="msg-att-name" title="${escapeHtml(a.name || a.id)}">📎 ${escapeHtml(a.name || a.id)}</span>
           ${sz != null ? `<span class="mono msg-att-meta">${escapeHtml(formatBytes(sz))}</span>` : ''}
           <button type="button" class="link-btn" data-msg-att-open="${seq}:${escapeHtml(a.id)}">查看/下载</button>
           <button type="button" class="link-btn" data-msg-att-fwd="${seq}:${escapeHtml(a.id)}">转交</button>
-          ${dBadges ? `<span class="att-delivery-row">${dBadges}</span>` : ''}
+          ${dBadges ? `<div class="att-delivery-row">${dBadges}</div>` : ''}
         </div>`;
       })
       .join('')}
@@ -1727,7 +1946,7 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
     const footHtml =
       status === 'waiting'
         ? `<form class="question-reply-form">
-            <textarea class="textarea question-reply-input" rows="2" placeholder="直接填写决定并恢复当前任务（普通聊天发送仅作补充）…">${escapeHtml(savedDraft)}</textarea>
+            <textarea class="textarea question-reply-input" rows="2" placeholder="在这里回答并恢复当前任务…">${escapeHtml(savedDraft)}</textarea>
             <div class="question-reply-foot">
               <span class="card-actor-role">回答将按 #${seq} 送回 @${escapeHtml(actor)}${
                 joinedSeats.length ? ` 及同问席位（${joinedSeats.length}）` : ''
@@ -1818,22 +2037,18 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
               : ''
           }
           ${isInterject && !deliveryStatus ? '<span class="pill stance-refine">实时补充</span>' : ''}
-          ${deliveryStatus === 'pending' && !recipients?.some(r => r.status === 'pending') ? `<span class="pill stance-refine">${pendingSupplementLabel(state.chatData?.chat?.review_decision)}</span>` : ''}
-          ${deliveryStatus === 'delivered' && !recipients?.length ? '<span class="pill stance-agree">已送达</span>' : ''}
-          ${deliveryStatus && recipients?.length ? recipients.map(({seat,status,run_id}) => {
-            const label = {pending:'等待投递', included:'已加入请求', replied:'已回复', failed:'请求失败'}[status];
-            const cls = status === 'failed' ? 'stance-block' : status === 'pending' ? 'stance-refine' : 'stance-agree';
-            return `<span class="pill ${cls}" title="${run_id ? '派发 #' + run_id : '等待该席位的下一次请求'}">@${escapeHtml(seat)} · ${label}</span>`;
-          }).join('') : ''}
+          ${supplementReceiptBadges(deliveryStatus, recipients, state.chatData?.chat?.review_decision)}
           ${isNote ? '<span class="pill">旁白材料</span>' : ''}
           ${isReject ? `<span class="pill stance-block">❌ 否认方案 v${event.proposal_version || ''}</span>` : ''}
-          ${targets.length && !isQuestionAnswer ? `<span class="pill directed">→ ${targets.map((t) => '@' + escapeHtml(t)).join(' ')}</span>` : ''}
+          ${event.event_type === 'liaison_question'
+            ? `<span class="pill directed" data-contact-delivery>对接人 @${escapeHtml(targets[0])} · ${escapeHtml(deliveryStatus)}</span>`
+            : targets.length && !isQuestionAnswer ? `<span class="pill directed">→ ${targets.map((t) => '@' + escapeHtml(t)).join(' ')}</span>` : ''}
           <a class="msg-id-link mono" href="#message-${seq}">#${seq}</a>
           <span>${escapeHtml(time)}</span>
           <strong style="color:var(--text)">你</strong>
         </div>
         ${event.text ? `<div class="md-body">${renderMarkdown(event.text)}</div>` : ''}
-        ${renderMessageAttachmentsHtml(event, deliveriesByEvent)}
+        ${renderMessageAttachmentsHtml(event, deliveriesByEvent, deliveryStatus)}
         ${
           event.attachments?.length
             ? `<div class="msg-actions" style="justify-content:flex-end;margin-top:6px">
@@ -1950,6 +2165,7 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
         ${renderMessageAttachmentsHtml(event, deliveriesByEvent)}
         <div class="msg-actions">
           <button type="button" class="btn btn-ghost btn-xs" data-quote-seq="${seq}">引用 #${seq}</button>
+          ${event.event_type === 'liaison_reply' ? `<button type="button" class="btn btn-ghost btn-xs" data-share-reply="${seq}">带给全群</button>` : ''}
           <button type="button" class="btn btn-ghost btn-xs" data-msg-fwd="${seq}">转交…</button>
           ${
             getParticipantById(actor)
@@ -1977,7 +2193,9 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
     if (event.event_type === 'member_status' || event.event_type === 'supplement_delivered') {
       const el = document.createElement('div');
       el.className = 'handoff-divider';
-      const linked = escapeHtml(event.text).replace(/#(\d+)/g, '<a href="#message-$1" data-ref="$1">#$1</a>');
+      const text = event.event_type === 'supplement_delivered'
+        ? event.text.replace(/^补充已送达/, '补充已加入请求') : event.text;
+      const linked = escapeHtml(text).replace(/#(\d+)/g, '<a href="#message-$1" data-ref="$1">#$1</a>');
       el.innerHTML = `<span class="handoff-pill">${linked} · ${escapeHtml(time)}</span>`;
       return el;
     }
@@ -2041,6 +2259,7 @@ function isFoldableToolEvent(ev) {
   if (ev.kind === 'tool') return true;
   if (
     ev.kind === 'progress' &&
+    !['liaison_accepted','liaison_uncertain'].includes(ev.event_type) &&
     ev.event_type !== 'exec_report' &&
     ev.event_type !== 'member_status' &&
     ev.event_type !== 'supplement_delivered' &&
@@ -2052,8 +2271,11 @@ function isFoldableToolEvent(ev) {
 }
 
 function buildWorkerActivity(group, run) {
-  const steps = workerSteps(group.events,group.runId);
+  const cid = state.activeChatId;
+  const previews = group.events.filter(e => e.worker_preview).map(e => e.worker_preview);
+  const steps = workerSteps(previews.at(-1)?.last || group.events,group.runId);
   const calls = steps.filter(s => s.kind === 'tool');
+  const count = previews.length ? previews.reduce((n,p) => n + p.count, 0) : calls.length;
   const last = calls.at(-1)?.receipt;
   const tool = last && parseToolEvent('',last);
   const actor = group.anchor.author_id || group.anchor.actor;
@@ -2062,13 +2284,34 @@ function buildWorkerActivity(group, run) {
   el.dataset.workerRun = group.runId;
   const hint = last?.command || last?.title || tool?.paths.join(', ') || Object.values(last?.arguments || {}).join(' · ') || '';
   const duration = run?.duration_ms > 0 ? ` · ${Math.ceil(run.duration_ms / 1000)} 秒` : '';
-  el.innerHTML = `<summary>${actorBadgeHtml(actor,'xs')}<strong>${escapeHtml(group.anchor.author_tag || actor)} · 工作过程${calls.length ? ' · ' + calls.length + ' 次调用' : ''}</strong>
+  el.innerHTML = `<summary>${actorBadgeHtml(actor,'xs')}<strong>${escapeHtml(group.anchor.author_tag || actor)} · 工作过程${count ? ' · ' + count + ' 次调用' : ''}</strong>
     <span class="worker-latest">${escapeHtml([tool?.label,hint].filter(Boolean).join(' · '))}</span>
     <small>${escapeHtml((tool?.status || '') + duration)}</small></summary>
     <div class="worker-steps"></div>`;
-  el.ontoggle = () => {
+  el.ontoggle = async () => {
     const box = el.lastElementChild;
-    if (el.open && !box.hasChildNodes()) box.innerHTML = workerStepsHtml(steps,group.runId,run?.status);
+    if (!el.open || box.hasChildNodes()) return;
+    if (!previews.length) {
+      box.innerHTML = workerStepsHtml(steps,group.runId,run?.status);
+      return;
+    }
+    box.textContent = '加载中…';
+    try {
+      const events = await loadRunActivity(cid, group.runId);
+      if (!el.isConnected) return;
+      const full = workerSteps(events, group.runId);
+      box.innerHTML = workerStepsHtml(full,group.runId,run?.status);
+      if (full.filter(step => step.kind === 'tool').length !== count) {
+        el.querySelector('summary strong').textContent = (group.anchor.author_tag || actor) + ' · 工作过程 · ' +
+          full.filter(step => step.kind === 'tool').length + ' 次调用';
+      }
+    } catch (error) {
+      box.replaceChildren();
+      if (el.isConnected) {
+        el.open = false;
+        toast('读取工作过程失败，' + error.message);
+      }
+    }
   };
   return el;
 }
@@ -2262,8 +2505,11 @@ function renderTimeline() {
   const runs = state.chatData?.runs || [];
   const contractId = state.chatData?.chat?.contract_id || null;
   const runById = new Map(runs.map((r) => [r.id, r]));
-  const deliveryFor = supplementDeliveryIndex(runs, state.stageActions?.pending_supplements || [], contractId, composerInWorkflow());
-  const recipients = supplementRecipients(runs, state.stageActions?.supplement_deliveries);
+  const pending = state.stageActions?.pending_supplements || [];
+  const ledger = state.stageActions?.supplement_deliveries;
+  const deliveryFor = supplementDeliveryIndex(runs, pending, contractId, composerInWorkflow(), ledger);
+  const recipients = supplementRecipients(runs, ledger, pending);
+  const contactStatus = contactDeliveries(allEvents, runs, contactApprovals);
   const activeRunIds = new Set(getActiveRuns(runs).map((r) => r.id));
 
   // Rebuild live stream buffers for still-running turns from snapshot delta events (never reasoning_delta!)
@@ -2326,7 +2572,7 @@ function renderTimeline() {
   for (const d of state.chatData?.attachment_deliveries || []) {
     const key = Number(d.event_id);
     if (!deliveriesByEvent.has(key)) deliveriesByEvent.set(key, []);
-    deliveriesByEvent.get(key).push(d);
+    deliveriesByEvent.get(key).push({...d, run_status: d.run_status || runById.get(d.run_id)?.status});
   }
 
   // Group consecutive background tool/progress events into compact single-line bundles
@@ -2386,6 +2632,7 @@ function renderTimeline() {
       answerByQuestion.set(ev.refs[0], ev);
     }
   }
+  let nextChild = timelineEl.firstElementChild;
   for (const item of renderItems) {
     let sig;
     let build;
@@ -2407,7 +2654,7 @@ function renderTimeline() {
       const seq = ev.seq || ev.id;
       const run = ev.run_id ? runById.get(ev.run_id) : null;
       const actions = ev.kind === 'error' ? runActions(run) : null;
-      const deliveryStatus = deliveryFor(ev);
+      const deliveryStatus = contactStatus.get(seq) || deliveryFor(ev);
       const nativeApproval = ev.event_type === 'native_approval';
       const qAnswer = answerByQuestion.get(seq) || null;
       const qJoined = ev.event_type === 'agent_question' ? joinedByQuestion.get(Number(seq)) || [] : [];
@@ -2431,7 +2678,7 @@ function renderTimeline() {
         ev.round_no,
         ev.proposal_version,
         ev.attachments || null,
-        evDeliveries.map((d) => [d.attachment_id, d.participant_id, d.status]),
+        evDeliveries.map((d) => [d.attachment_id, d.participant_id, d.run_id, d.status, d.run_status, d.error || d.detail]),
         seq === contractId,
         deliveryStatus,
         recipients.get(seq),
@@ -2465,6 +2712,10 @@ function renderTimeline() {
     }
 
     const prev = state.eventNodes.get(item.key);
+    if (prev) {
+      if (prev.el === nextChild) nextChild = nextChild.nextElementSibling;
+      else timelineEl.insertBefore(prev.el, nextChild);
+    }
     if (prev?.sig === sig) continue;
     const nextEl = build();
     const ev = item.event;
@@ -2484,7 +2735,7 @@ function renderTimeline() {
       }
       prev.el.replaceWith(nextEl);
     } else {
-      timelineEl.append(nextEl);
+      timelineEl.insertBefore(nextEl, nextChild);
     }
     state.eventNodes.set(item.key, { sig, el: nextEl });
     changed = true;
@@ -2513,11 +2764,11 @@ function renderDecisionGate() {
     mergeBox.innerHTML = `
       <div class="gate-card conflict">
         <div class="gate-head">
-          <div class="gate-title">⚠️ 并行 Worktree 合并冲突，需要人工处理</div>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-merge-continue">已解决并提交 · 继续合并</button>
+          <div class="gate-title">本地合并未完成</div>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-merge-continue">重试合并</button>
         </div>
         <div class="gate-body" style="font-size:12.5px;color:var(--text-secondary)">
-          项目主分支保持原提交未受破坏。请按上方错误记录中的工作树目录解决冲突并 <code class="inline-code">git commit</code>，再点击「继续合并」。
+          请核对上方列出的路径。席位间冲突在暂存工作树解决并提交。本地文件也有修改时，请保留双方改动，让冲突文件与暂存工作树的提交一致后重试。
         </div>
       </div>
     `;
@@ -2743,7 +2994,7 @@ function renderDecisionGate() {
         <div id="gate-addenda-wrap" class="gate-addenda" hidden></div>
         <div class="gate-addendum-box">
           <label class="ins-label" for="gate-addendum">拍板附言（可选，用于确定待拍板问题，确认后与正文及上方补充合并定稿）</label>
-          <textarea id="gate-addendum" class="textarea" rows="2" style="margin-top:5px" placeholder="可直接在这里补充说明，或在下方聊天输入框正常发送（均不重开讨论）…">${escapeHtml(manualAddendum)}</textarea>
+          <textarea id="gate-addendum" class="textarea" rows="2" style="margin-top:5px" placeholder="在这里补充说明，或在下方选「全群」后发送…">${escapeHtml(manualAddendum)}</textarea>
         </div>
         <div id="gate-edit-wrap" hidden>
           <label class="ins-label" for="gate-edit-text">直接微调方案正文（确认后作为冻结定稿）</label>
@@ -2993,6 +3244,18 @@ document.addEventListener('click', (e) => {
     e.preventDefault();
     const {focusQuestion, ref:seq, jumpMsg} = ref.dataset;
     jumpToMessage(focusQuestion || seq || jumpMsg, Boolean(focusQuestion));
+    return;
+  }
+  const share = e.target.closest('[data-share-reply]');
+  if (share) {
+    const reply = state.chatData.events.find(ev => ev.id === Number(share.dataset.shareReply) && ev.event_type === 'liaison_reply');
+    if (!reply) return;
+    if (draftEl.value.trim() || getDraftAttachments().length) return toast('请先处理输入框中的草稿');
+    chooseAudience(true);
+    draftEl.value = `请按对接人 @${reply.actor} 的答复推进（#${reply.id}）\n${reply.text}`;
+    if (draftEl.value.length > 12000) toast('答复较长，请精简到 12000 字以内再发给全群');
+    saveDraft();
+    updateComposerState();
     return;
   }
   const quoteBtn = e.target.closest('[data-quote-seq]');
@@ -3580,7 +3843,8 @@ $('composer').onsubmit = async (e) => {
   const initialKey = draftKey(cid);
   const draftAtts = [...getDraftAttachments(initialKey)];
   if (!text && !draftAtts.length) return;
-  if (state.pendingSend.has(initialKey) || uploading.has(initialKey) || (cid && !state.chatData) || missingRecipient()) return;
+  if (state.pendingSend.has(initialKey) || uploading.has(initialKey) ||
+      (cid && (!state.chatData || changingContact === cid)) || missingRecipient()) return;
   const submitted = currentDraft();
 
   const wasCompleted = codeWorkflowOverview()?.status === 'completed';
@@ -3607,8 +3871,29 @@ $('composer').onsubmit = async (e) => {
       if (state.composerTargets.length === 1 && payload.visibility === 'directed' && state.composerTask !== 'direct') {
         payload.task = state.composerTask;
       }
+    } else if (recipientMode(state, text) === 'contact') {
+      payload.task = 'liaison';
+      if (submitted.contact) payload.targets = [submitted.contact];
     } else if (state.composerMode !== 'soft') {
       payload.mode = state.composerMode;
+    } else if (cid && recipientMode(state, text) === 'all') {
+      let destination = groupDestination();
+      let resume = resumeOnSend();
+      if (!destination && !resume && (state.pauseState === 'stopping' || state.stageActions?.workflow_status === 'stopping')) {
+        // The pause acknowledgement can arrive before the previous writer releases its workspace.
+        const until = Date.now() + 30000;
+        while (Date.now() < until && state.activeChatId === cid) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          const stage = await api.getStageActions(cid);
+          if (selectionAtSend !== selectionSerial || state.activeChatId !== cid) return;
+          destination = stage.continuations?.[0];
+          resume = stage.resume_task_id;
+          if (destination || resume) break;
+        }
+        if (!destination && !resume) throw new Error('尚未找到可继续的步骤，消息已保留');
+      }
+      if (resume) payload.resume_task_id = resume;
+      else if (destination) payload.continuation = destination.token;
     }
 
     if (!cid) {
@@ -3624,6 +3909,9 @@ $('composer').onsubmit = async (e) => {
       if (selectionSerial === selectionAtSend && draftEl.value === original) draftEl.value = '';
       await refreshProjectsList();
       if (selectionSerial === selectionAtSend && !pendingProjectId && !draftEl.value) await selectProject(pid, cid);
+      if (payload.task === 'liaison' && cid === state.activeChatId && state.chatData?.chat.liaison) {
+        payload.targets = [state.chatData.chat.liaison];
+      }
       updateComposerState();
     }
     const key = draftKey(cid);
@@ -3648,8 +3936,11 @@ $('composer').onsubmit = async (e) => {
       if (unchanged && draftEl.value === original) {
         draftEl.value = '';
         if (state.composerMode === 'interrupt') state.composerMode = 'soft';
+        if (!submitted.targets.length && state.composerMode === 'soft') {
+          state.composerContact = submitted.contact === false && submitted.mode === 'soft' ? false : null;
+        }
         onceFields.forEach(id => { $(id).value = ''; });
-        syncComposerOptionsBadge();
+        renderComposerControls();
       }
     }
     if (!unchanged && draftAtts.length) setDraftAttachments(key, getDraftAttachments(key).filter(x => !attIds.includes(x.id)));
@@ -3657,9 +3948,11 @@ $('composer').onsubmit = async (e) => {
       renderComposerAttachments();
       state.sendNotice = '';
       updateNotices();
-      if (sent?.workflow_run_id && sent.node_name) {
+      if (sent?.resumed) {
+        toast(sent.status_text || '已发送本条，继续当前步骤');
+      } else if (sent?.workflow_run_id && sent.node_name) {
         toast(`已接续「${sent.node_name}」`);
-      } else if (sent?.delivery_status === 'received' && sent?.status_text) {
+      } else if (sent?.status_text) {
         toast(sent.status_text);
       }
       // If user sent a private whisper from main composer, open that seat's private drawer so they immediately see the reply!
@@ -3673,6 +3966,7 @@ $('composer').onsubmit = async (e) => {
     if (state.activeChatId === cid) {
       state.sendNotice = '发送未确认：' + err.message;
       updateNotices();
+      if (err.status === 409) await refreshChat();
     }
   } finally {
     state.pendingSend.delete(initialKey);
@@ -4084,13 +4378,17 @@ function refreshChat() {
 async function readChat(cid, serial) {
   const after = state.chatData?.cursor || 0;
   try {
-    const chatData = await api.chatView(cid, after);
+    const include = after ? undefined : timelineNav.restoreSeq();
+    const chatData = await api.chatView(cid, after, {limit:include ? historyLimit : firstPageLimit, include});
     if (state.activeChatId !== cid || state.readSerial !== serial) return;
     const {discussion:disc, stage_actions:stageActions, execution_trace:trace} = chatData;
     const previous = state.chatData;
+    if (chatData.after) chatData.history_before = previous?.history_before;
+    olderMessages.hidden = !chatData.history_before;
     chatData.events = mergeChatEvents(previous?.events || [], chatData, after);
     if (after && !chatData.after) {
       state.streamBuffers.clear();
+      clearRunActivity();
       connectChatStream(null);
     }
     state.chatData = chatData;
@@ -4115,6 +4413,8 @@ async function readChat(cid, serial) {
     else state.chatStream.updateCursor(chatData.cursor);
     if (previous && (previous.chat.phase !== chat.phase || previous.chat.title !== chat.title ||
         previous.stage_actions.workflow_status !== stageActions.workflow_status ||
+        previous.stage_actions.wait_reason?.code !== stageActions.wait_reason?.code ||
+        previous.stage_actions.wait_reason?.task_id !== stageActions.wait_reason?.task_id ||
         previous.runs.at(-1)?.status !== chatData.runs.at(-1)?.status ||
         chatData.events.some(e => e.id > after && e.event_type.startsWith('native_approval')))) {
       void refreshProjectsList().catch(() => {});
@@ -4291,8 +4591,39 @@ async function bootstrap() {
 
 // A slow client or account check must not delay opening the last conversation.
 let initialCatalog;
+let pollingCatalog = false;
+async function refreshPendingCatalog() {
+  if (pollingCatalog) return;
+  const pending = state.runners.filter(r => r.catalog_pending);
+  if (!pending.length) return;
+  pollingCatalog = true;
+  try {
+    // Reading the in-memory catalog does not launch a CLI or run another quota check.
+    const result = await api.listAgents();
+    const finished = pending.filter(r => result.runners.some(n => n.runner === r.runner && !n.catalog_pending));
+    if (!finished.length) return;
+    await refreshSourcesData(result);
+    const ids = state.agents.filter(a => finished.some(r => r.runner === a.runner)).map(a => a.id);
+    await loadAgentModels(ids);
+    renderRunnerDots();
+    const pid = state.activeProjectId;
+    if (pid) {
+      const original = state.projectDetails.get(pid);
+      const updated = await api.getProject(pid);
+      if (state.projectDetails.get(pid) === original) state.projectDetails.set(pid, updated);
+    }
+    if (state.view === 'hub') {
+      if (['accounts', 'agents'].includes(state.hubTab)) renderHub();
+    } else {
+      if (state.expandedSeatId) void refreshActiveSeatModels();
+      if (state.chatData && !state.chatData.events.length) void refreshChat();
+      renderInspector();
+    }
+  } catch { /* A temporary disconnect is retried by the existing workspace poll. */ }
+  finally { pollingCatalog = false; }
+}
 function loadInitialCatalog() {
-  if (initialCatalog) return;
+  if (initialCatalog) return void refreshPendingCatalog();
   const dots = $('sidebar-runner-dots');
   dots.textContent = '加载中…';
   initialCatalog = refreshSourcesData().then(() => {

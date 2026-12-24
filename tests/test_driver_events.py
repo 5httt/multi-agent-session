@@ -138,7 +138,7 @@ for line in sys.stdin:
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ("confirmed", "denied", "failed", "pending", "cancelled", "foreign"):
+            for name in ("confirmed", "denied", "failed", "pending", "cancelled", "foreign", "partial", "late_error"):
                 (root / name).touch()
             seen = []
             peer = object.__new__(AcpSession)
@@ -163,17 +163,25 @@ for line in sys.stdin:
                     wrong = dict(sessionUpdate="tool_call", toolCallId="foreign", kind="read", status="completed",
                                  rawInput={"path":str(root/"foreign")})
                     event(dict(method="session/update", params=dict(scope, update=wrong)))
+                for call in ("partial", "late_error"):
+                    update(sessionUpdate="tool_call", toolCallId=call, kind="read", status="in_progress",
+                           rawInput={"absolutePath": str(root/call)})
+                    update(sessionUpdate="tool_call_update", toolCallId=call, rawInput={"offset": 1},
+                           rawOutput={"isError": call == "late_error"})
+                    update(sessionUpdate="tool_call_update", toolCallId=call, status="success", rawOutput={"length": 5})
                 update(sessionUpdate="tool_call", toolCallId="cmd", kind="execute", title="Run tests", status="in_progress")
-                update(sessionUpdate="tool_call_update", toolCallId="cmd", rawInput={"command":"pytest"})
-                update(sessionUpdate="tool_call_update", toolCallId="cmd", status="completed", rawOutput={"exitCode":3})
+                update(sessionUpdate="tool_call_update", toolCallId="cmd", rawInput={"command":"pytest"}, rawOutput={"exitCode":3})
+                update(sessionUpdate="tool_call_update", toolCallId="cmd", status="completed", rawOutput={"stdout":""})
                 update(sessionUpdate="agent_message_chunk", content={"type":"text", "text":"done"})
                 return {"stopReason":"end_turn"}
             peer.call = prompt
             peer.turn("review", None, peer.notify)
-            self.assertEqual([v for k,v in seen if k == "read"], ["confirmed"])
+            self.assertEqual([v for k,v in seen if k == "read"], ["confirmed", "partial"])
             finished = {v["call_id"]:v for k,v in seen if k == "workflow_tool"}
             self.assertEqual({k:v["status"] for k,v in finished.items()},
-                             dict(confirmed="completed", denied="denied", cancelled="denied", failed="failed", cmd="failed"))
+                             dict(confirmed="completed", denied="denied", cancelled="denied", failed="failed", cmd="failed",
+                                  partial="completed", late_error="failed"))
+            self.assertEqual(finished["partial"]["paths"], [str(root/"partial")])
             self.assertEqual(finished["confirmed"]["paths"], [str(root/"confirmed")])
             self.assertEqual(finished["cmd"]["operation"], "execute")
             receipts = [v for k,v in seen if k == "tool" and isinstance(v, dict)]
@@ -187,6 +195,7 @@ for line in sys.stdin:
                 (root / filename).touch()
             variants = {
                 "named tool with URI": lambda tool, path: dict(kind="other", name=tool, rawInput={"Path":path.as_uri()}),
+                "file URI": lambda tool, path: dict(kind="other", name=tool, rawInput={"fileUri":path.as_uri()}),
                 "tool metadata with raw path": lambda tool, path: dict(kind="other", _meta={"toolName":tool},
                                                                        rawInput={"filePath":str(path)}),
                 "native kind with locations": lambda tool, path: dict(kind="edit" if tool == "write_file" else "read",
@@ -896,6 +905,110 @@ print('{"type":"turn.completed"}')
         with patch.object(drivers, "time") as clock:
             clock.monotonic.side_effect = lambda: time.monotonic() + offset
             self.assertEqual(self.collect(program, "gpt", advance).text, "done")
+
+    @unittest.skipUnless(os.getenv("WORKBENCH_TEST_CODEX"), "optional isolated Codex app-server")
+    def test_installed_codex_reopens_an_occupied_thread_after_other_client_exits(self):
+        from contextlib import ExitStack
+        from http.server import ThreadingHTTPServer
+        from backend.agents.codex_turns import CodexThread
+        from tests.verify_room import LocalModel, isolated_environment
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cwd = root / "workspace"
+        cwd.mkdir()
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), LocalModel))
+        server.markers, server.seen = ("previous-answer", "next-question"), []
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        env = isolated_environment(root, f"http://127.0.0.1:{server.server_port}")
+        cmd = [os.environ["WORKBENCH_TEST_CODEX"], "app-server", "--listen", "stdio://"]
+        cancel = threading.Event()
+        timeout = threading.Timer(25, cancel.set)
+        timeout.start()
+        self.addCleanup(timeout.cancel)
+        notices = []
+        with ExitStack() as owner, ExitStack() as worker:
+            def notify(kind, value):
+                if kind == "progress" and "占用" in value:
+                    notices.append(value)
+                    owner.close()
+            first = CodexThread(owner, cmd, env, "review", None, cwd, notify, cancel, {})
+            _, sid = first.turn("initial-question", None, notify)
+            second = CodexThread(worker, cmd, env, "review", sid, cwd, notify, cancel, {})
+            self.assertEqual(second.turn("next-question", sid, notify), ("acknowledged", sid))
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(server.seen, [("Codex", (False, False)), ("Codex", (True, True))])
+
+    def test_codex_only_reopens_the_busy_thread_before_sending_a_turn(self):
+        from backend.agents.native_turns import RpcError
+
+        program = """
+import json, sys
+mode, original = sys.argv[1:3]
+attempts = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, sid = msg['method'], msg['params'].get('threadId')
+    if method == 'initialized':
+        continue
+    error, result = None, {}
+    if method == 'thread/resume':
+        assert sid == original
+        attempts += 1
+        assert attempts <= 4
+        if mode == 'other':
+            sid = '00000000-1234-4000-a000-000000000012'
+        if mode == 'denied':
+            error = 'permission denied'
+        elif mode != 'started' and not (mode == 'released' and attempts == 3):
+            error = f'thread {sid} already has an active writer'
+        result = {'thread': {'id': sid}}
+    elif method == 'turn/start':
+        assert sid == original
+        error = f'thread {sid} already has an active writer'
+        if mode == 'released':
+            error, result = None, {'turn': {'id': 't'}}
+    else:
+        assert method == 'initialize'
+    response = {'error': {'message': error}} if error else {'result': result}
+    print(json.dumps(dict(id=msg['id'], **response)), flush=True)
+    if method == 'turn/start' and not error:
+        print(json.dumps(dict(method='item/completed', params=dict(threadId=sid,turnId='t',
+              item=dict(type='agentMessage',text='done')))), flush=True)
+        print(json.dumps(dict(method='turn/completed', params=dict(threadId=sid,
+              turn=dict(id='t',status='completed')))), flush=True)
+"""
+        native = "12345678-1234-1234-1234-123456789abc"
+        for mode, waits in (("released", [1, 2]), ("held", [1, 2, 3]), ("cancel", [1]),
+                            ("other", []), ("denied", []), ("started", [])):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, patch.object(
+                    drivers, "_launcher", return_value=[sys.executable, "-u", "-c", program, mode, native]) as launch:
+                cancel, events, delays = threading.Event(), [], []
+                def wait(seconds):
+                    delays.append(seconds)
+                    if mode == "cancel":
+                        cancel.set()
+                    return cancel.is_set()
+                with patch.object(cancel, "wait", wait), drivers.dispatch_runner(drivers.run_agent, "gpt") as dispatch:
+                    args = "gpt", "review", "task", native, Path(folder), lambda k, v: events.append((k, v)), cancel
+                    if mode == "released":
+                        self.assertEqual(dispatch(*args), ("done", native))
+                    elif mode == "cancel":
+                        with self.assertRaises(InterruptedError):
+                            dispatch(*args)
+                    else:
+                        detail = "permission denied" if mode == "denied" else "already has an active writer"
+                        with self.assertRaisesRegex(RpcError, detail):
+                            dispatch(*args)
+                launch.assert_called_once()
+                self.assertEqual(delays, waits)
+                self.assertEqual(events.count(("request_sent", "")), int(mode in ("released", "started")))
+                notices = [v for k, v in events if k == "progress" and "占用" in v]
+                self.assertEqual(len(notices), int(bool(waits)))
+                if waits:
+                    self.assertIn("尚未发送", notices[0])
 
     def test_codex_dispatch_matches_turn_and_exits_after_failure_or_stop(self):
         program = """

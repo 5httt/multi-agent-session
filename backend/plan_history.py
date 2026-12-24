@@ -87,7 +87,8 @@ def history(db, room, item=None):
     if source in (None, "workflow"):
         rows = db.execute("""
             SELECT e.id AS key,e.id AS entry_id,e.proposal_version AS version,w.id AS run_id,s.id AS workflow_id,
-                   coalesce(json_extract(w.snapshot,'$.nodes."'||e.node_id||'".name'),e.node_id) AS node_name,
+                   coalesce(json_extract(w.snapshot,'$.entry_history."'||e.id||'".name'),
+                            json_extract(w.snapshot,'$.nodes."'||e.node_id||'".name'),e.node_id) AS node_name,
                    a.id AS event_id,coalesce(a.created_at,w.created_at) AS created_at,'consensus' AS status,
                    CASE WHEN e.proposal_version>1 AND length(trim(e.proposal))>0 THEN 'workflow_proposal'
                         ELSE 'discussion_record' END AS body_source,
@@ -97,13 +98,16 @@ def history(db, room, item=None):
                         AND json_extract(op.body,'$.outcome')='consensus') THEN 'manual' ELSE 'consensus' END AS decision_mode
             FROM workflow_runs w JOIN workflow_sessions s ON s.room_id=w.room_id
             JOIN workflow_entries e ON e.workflow_run_id=w.id
-            LEFT JOIN events a ON a.room_id=w.room_id AND a.id=e.event_id AND a.visibility='public'
+            LEFT JOIN events a ON a.room_id=w.room_id AND a.visibility='public'
+                AND a.id=coalesce(json_extract(e.review_receipts,'$[#-1].event_id'),e.event_id)
             WHERE w.room_id=:rid AND (:number IS NULL OR e.id=:number)
               AND (e.event_id IS NULL OR a.id IS NOT NULL)
-              AND json_extract(w.snapshot,'$.nodes."'||e.node_id||'".mode')='round_robin'
+              AND coalesce(json_extract(w.snapshot,'$.entry_history."'||e.id||'".mode'),
+                           json_extract(w.snapshot,'$.nodes."'||e.node_id||'".mode'))='round_robin'
               AND ((e.outcome='consensus' AND e.proposal_version>1 AND length(trim(e.proposal))>0)
-                   OR (json_array_length(e.votes)>0 AND json_array_length(e.votes)=json_array_length(e.members)
-                       AND NOT EXISTS(SELECT 1 FROM json_each(e.votes) v
+                   OR (json_array_length(e.members)>0
+                       AND json_array_length(coalesce(e.review_receipts,e.votes))=json_array_length(e.members)
+                       AND NOT EXISTS(SELECT 1 FROM json_each(coalesce(e.review_receipts,e.votes)) v
                                       WHERE json_extract(v.value,'$.outcome') IS NOT 'agree'
                                          OR json_extract(v.value,'$.proposal_version') IS NOT e.proposal_version)
                        AND a.id IS NOT NULL))""", args)
@@ -113,7 +117,8 @@ def history(db, room, item=None):
                 statements = db.execute("""
                     SELECT a.actor,a.text FROM events a JOIN runs r ON a.run_id=r.id AND a.room_id=r.room_id
                     WHERE a.room_id=? AND r.workflow_entry_id=? AND a.visibility='public'
-                      AND a.event_type='workflow_result' AND r.status='succeeded' ORDER BY a.id""", (rid, number))
+                      AND a.event_type='workflow_result' AND r.status='succeeded'
+                      AND coalesce(json_extract(r.params,'$._route_review'),0)=0 ORDER BY a.id""", (rid, number))
                 bodies = []
                 for actor, reply in statements:
                     text = re.sub(r"(?:^|\n)\[\[WORKFLOW_RESULT [^\n]*\]\]\s*$", "", reply).strip()

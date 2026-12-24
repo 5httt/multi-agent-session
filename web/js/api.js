@@ -328,7 +328,9 @@ export const api = {
   createChat: (pid, title, options = {}) =>
     request(`/api/projects/${enc(pid)}/chats`, { method: 'POST', body: { ...options, title }, timeout: 0 }),
   getChat: (cid) => request(`/api/chats/${enc(cid)}`),
-  chatView: (cid, after = 0) => request(`/api/chats/${enc(cid)}/view${qs({ after })}`),
+  chatView: (cid, after = 0, { limit, before, include } = {}) =>
+    request(`/api/chats/${enc(cid)}/view${qs({ after, limit, before, include, compact:limit || before ? 1 : undefined })}`),
+  runActivity: (cid, runId) => request(`/api/chats/${enc(cid)}/runs/${enc(runId)}/activity`),
   postMessage: (cid, payload) => sendMessage(`/api/chats/${enc(cid)}/messages`, payload, true),
 
   // Discussion & Execution

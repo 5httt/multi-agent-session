@@ -824,6 +824,8 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         release.set()
         self.wait(lambda s: s["room"]["phase"] == "done")
         self.assertEqual([role for _, role, *_ in self.calls], ["idea", "critique", "summary", "backend", "review"])
+        for _, role, prompt, _ in self.calls:
+            self.assertEqual(prompt.count("条件未变可复用本轮已通过的全量测试结果"), int(role in ("backend", "review")))
         frozen, = self.api("GET", "/proposals")["proposals"]
         for note in ("保留 CLI", "补充恢复历史"):
             self.assertIn(note, frozen["contract_text"])
@@ -1094,19 +1096,15 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(reply["file_change_count"], 0)
         self.assertIn("0 个文件变更", reply["text"])
 
-    def test_custom_reviewer_sees_partial_coverage_and_can_retry(self):
+    def test_custom_review_with_partial_read_receipts_can_finish(self):
         prompts = []
         def runner(actor, role, prompt, native, cwd, callback, cancel, **opts):
             if role == "backend":
                 (cwd / "second.txt").touch()
             if role == "review":
                 prompts.append(prompt)
-                path = "result.txt" if len(prompts) == 1 else "second.txt"
-                callback("tool", dict(name="read_file", status="in_progress", call_id="read-1", paths=[path]))
-                callback("tool", dict(name="read_file", status="completed", call_id="read-1", paths=[path]))
-                if len(prompts) == 1:
-                    callback("tool", dict(name="read_file", status="failed", call_id="read-2", paths=["second.txt"]))
-                    callback("tool", dict(name="write_file", status="completed", call_id="write-1", paths=["second.txt"]))
+                callback("tool", dict(name="read_file", status="completed", call_id="read-1", paths=["result.txt"]))
+                callback("tool", dict(name="read_file", status="failed", call_id="read-2", paths=["second.txt"]))
                 return "审查通过\n[[APPROVED]]", native
             return self.run_turn(actor, role, prompt, native, cwd, callback, cancel, **opts)
 
@@ -1116,46 +1114,40 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         self.send("实现后端")
         self.wait(lambda s: s["room"]["phase"] == "awaiting_approval")
         self.api("POST", "/proposals/1/approve", {"scope":"backend"})
-        snap = self.wait(lambda s: s["room"]["phase"] == "paused")
-        failed = snap["runs"][-1]
-        self.assertEqual(failed["error"], "审查读取回执覆盖 1/2 个变更文件，缺少：second.txt")
-        self.api("POST", "/participants/gemini/retry", {"run_id":failed["id"]})
-        self.wait(lambda s: s["room"]["phase"] == "done")
-        self.assertIn(failed["error"], prompts[-1])
+        snap = self.wait(lambda s: s["room"]["phase"] in ("paused", "done"))
+        self.assertEqual(snap["room"]["phase"], "done", snap["runs"][-1]["error"])
+        prompt, = prompts
+        self.assertIn("second.txt", prompt)
+        self.assertNotIn("逐一读取", prompt)
+        receipts = [e["tool_receipt"] for e in snap["events"] if e["kind"] == "tool" and e["run_id"] == snap["runs"][-1]["id"]]
+        self.assertEqual([r["status"] for r in receipts], ["completed", "failed"])
 
-    def test_review_receipt_history_stays_with_its_source_seat_account_and_chat(self):
-        from backend.framework import review_reads, tagged
+    def test_review_retry_keeps_real_errors_but_retires_file_coverage_requests(self):
+        prompts = []
+        errors = ["审查读取回执覆盖 0/1 个变更文件，缺少：result.txt", "审查客户端连接中断"]
 
-        with self.service.tx() as db:
-            rid = self.rid
-            source = self.service.event(db, rid, "message", "gpt", "改动")
-            chat = db.execute("SELECT id FROM chats WHERE room_id=? LIMIT 1", (rid,)).fetchone()[0]
-            def attempt(parent=None, **edits):
-                values = dict(room_id=rid, role="review", actor="gemini", participant_id="gemini", agent_id="gemini",
-                              source_id=source, chat_id=chat, native_client="antigravity", status="failed",
-                              effective_params='{"account_id":"A"}', retry_of=parent)
-                values.update(edits)
-                key = db.execute(f"INSERT INTO runs({','.join(values)}) VALUES({','.join('?' for _ in values)})",
-                                 tuple(values.values())).lastrowid
-                return db.execute("SELECT * FROM runs WHERE id=?", (key,)).fetchone()
-            original = attempt()
-            def receipt(name, status, **extra):
-                body = dict(name=name, status=status, paths=["x.py"], call_id="call")
-                tagged(db, rid, "tool", "gemini", dict(body, **extra), run_id=original["id"])
-            receipt("read_file", "in_progress")
-            receipt("read_file", "completed", exit_code=1)
-            receipt("read_file", "cancelled")
-            receipt("read_file", "completed", error="unreadable")
-            receipt("write_file", "completed")
-            self.assertFalse(review_reads(db, original))
-            receipt("read_file", "completed")
-            again = attempt(original["id"])
-            self.assertEqual(review_reads(db, attempt(again["id"])), {Path("x.py")})
-            for changed in (dict(source_id=source+1), dict(participant_id="other"), dict(chat_id=None),
-                            dict(effective_params='{"account_id":"B"}'), dict(native_client="claude")):
-                with self.subTest(changed=changed):
-                    self.assertFalse(review_reads(db, attempt(original["id"], **changed)))
-            self.assertFalse(review_reads(db, attempt()))
+        def runner(actor, role, prompt, native, cwd, callback, cancel, **opts):
+            if role != "review":
+                return self.run_turn(actor, role, prompt, native, cwd, callback, cancel, **opts)
+            prompts.append(prompt)
+            if len(prompts) <= len(errors):
+                raise RuntimeError(errors[len(prompts) - 1])
+            return "审查通过\n[[APPROVED]]", native
+
+        self.service.runner = runner
+        self.api("PATCH", "/discussion", dict(max_rounds=1, steps=[
+            {"role": "backend", "seat": "gpt"}, {"role": "review", "seat": "gemini"}]))
+        self.send("实现后端")
+        for error in errors:
+            failed = self.wait(lambda s: s["room"]["phase"] == "paused")["runs"][-1]
+            self.assertIn(error, failed["error"])
+            self.api("POST", "/participants/gemini/retry", {"run_id": failed["id"]})
+        snap = self.wait(lambda s: s["room"]["phase"] in ("paused", "done"))
+        self.assertEqual(snap["room"]["phase"], "done", snap["runs"][-1]["error"])
+        self.assertIn(errors[1], prompts[-1])
+        for prompt in prompts[1:]:
+            self.assertNotIn("读取回执覆盖", prompt)
+            self.assertNotIn("补齐缺项", prompt)
 
     def test_auto_scope_without_recommendation_waits_on_invalid_reply_and_honors_freeze_only(self):
         self.api("PATCH", "/discussion", dict(auto_scope=True, max_rounds=1, execution="worktree",
@@ -1463,6 +1455,7 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         self.service.runner = runner
         anchor = self.send("保留这条评议对象")["seq"]
         failed = self.wait(lambda s: s["runs"] and s["runs"][-1]["status"] == "failed")["runs"][-1]
+        self.send("过期的字号要求")
         supplement = self.send("增加字体要求")["seq"]
         self.api("POST", "/participants/gemini/retry", {"run_id": failed["id"]})
         snap = self.wait(lambda s: s["room"]["phase"] == "awaiting_approval")
@@ -1471,6 +1464,88 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         self.assertNotIn("增加字体要求", original[0])
         self.assertIn("增加字体要求", original[1])
         self.assertIn("保留这条评议对象", original[1])
+        self.assertFalse(any("过期的字号要求" in prompt for _, _, prompt, _ in self.calls))
+
+    def test_classic_resume_keeps_only_last_unsent_input_in_context(self):
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def post(text):
+            return self.service.legacy_post(self.rid, {"text": text, "client_id": uuid.uuid4().hex})["seq"]
+
+        def runner(actor, role, prompt, native, *args, **kw):
+            if role == "intake":
+                return "草案\n[[PLAN_READY]]", str(uuid.uuid4())
+            if role == "debate":
+                started.set()
+                release.wait(4)
+                return "评议意见", str(uuid.uuid4())
+            self.calls.append(prompt)
+            if len(self.calls) == 1:
+                raise RuntimeError("中断")
+            return "收到", str(uuid.uuid4())
+
+        self.service.runner = runner
+        post("保留的原始任务")
+        self.assertTrue(started.wait(3))
+        post("旧的未发补充")
+        release.set()
+        failed = self.wait(lambda s: s["room"]["phase"] == "paused")["runs"][-1]
+        self.assertIn("旧的未发补充", self.calls[0])
+        latest = post("最新补充")
+        post("继续")
+        done = self.wait(lambda s: s["runs"][-1]["status"] == "completed")
+        retry = done["runs"][-1]
+        self.assertEqual((retry["source_id"], retry["supplement_ids"]), (failed["source_id"], [latest]))
+        self.assertIn("保留的原始任务", self.calls[-1])
+        self.assertIn("最新补充", self.calls[-1])
+        self.assertNotIn("旧的未发补充", self.calls[-1])
+
+    def test_retry_discards_superseded_supplements_from_cached_prompt_and_later_review(self):
+        self.use_http()
+        self.api("PATCH", "/discussion", dict(manual_approval=True, max_rounds=1))
+        self.send("按这条需求开发")
+        self.wait(lambda s: s["room"]["phase"] == "awaiting_approval")
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        sent = []
+
+        def runner(actor, role, prompt, native, *args, **kw):
+            sent.append(prompt)
+            if len(sent) == 1:
+                started.set()
+                release.wait(4)
+                return "[[LIST_MESSAGES 1]]", str(uuid.uuid4())
+            if len(sent) == 2:
+                raise RuntimeError("断开")
+            return self.run_turn(actor, role, prompt, native, *args, **kw)
+
+        def attach(name):
+            file = self.api("POST", f"/attachments?name={name}.md", name.encode(), content_type="text/markdown")
+            return self.send(name, attachment_ids=[file["id"]])["seq"], file["id"]
+
+        self.service.runner = runner
+        self.api("POST", "/proposals/1/approve", {"scope": "backend"})
+        self.assertTrue(started.wait(3))
+        first, stale = attach("outdated-request")
+        release.set()
+        failed = self.wait(lambda s: s["room"]["phase"] == "paused")["runs"][-1]
+        self.assertIn(first, failed["supplement_ids"])
+        self.assertIn(stale, sent[1])
+        self.send("中间草稿")
+        last, fresh = attach("newest-request")
+        self.api("POST", "/participants/gpt/retry", {"run_id": failed["id"]})
+        finished = self.wait(lambda s: s["room"]["phase"] == "done")
+        retry = next(r for r in finished["runs"] if r["retry_of"] == failed["id"])
+        self.assertEqual(retry["supplement_ids"], [last])
+        self.assertEqual(retry["source_id"], failed["source_id"])
+        self.assertIn("newest-request", sent[2])
+        self.assertIn(fresh, sent[2])
+        for prompt in sent[2:]:
+            self.assertNotIn("中间草稿", prompt)
+            self.assertNotIn("outdated-request", prompt)
+            self.assertNotIn(stale, prompt)
+        self.assertFalse(self.api("GET", "/stage-actions")["pending_supplements"])
 
     def test_hard_interrupt_and_private_history_receipts(self):
         self.api("PATCH", "/discussion", dict(mode="parallel", manual_approval=True, max_rounds=1))
@@ -1565,7 +1640,7 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
             self.assertEqual(snap["room"]["phase"], "done")
             reports = [e for e in snap["events"] if e["event_type"] == "worktree"][-2:]
             self.assertEqual({e["actor"]: e["file_change_count"] for e in reports}, {"gpt": int(change_gpt), "claude": 0})
-            self.assertEqual(worktree_runs.head(work) != before, change_gpt)
+            self.assertEqual(worktree_runs.head(work), before)
         self.assertEqual((work / "result.txt").read_text(encoding="utf8"), "ready")
 
     def test_replacing_a_seat_switches_native_client_and_recovers_original(self):

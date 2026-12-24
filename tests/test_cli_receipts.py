@@ -13,10 +13,24 @@ class CliReceiptTests(unittest.TestCase):
     def test_literal_reader_only_accepts_file_arguments_not_shell_source_text(self):
         for command, expected in (
             ("Get-Content -LiteralPath 'folder/a.md' -Raw", ["folder/a.md"]),
+            ("Get-Content -Raw -LiteralPath 'folder/a.md' -Encoding UTF8 | Select-Object -First 8", ["folder/a.md"]),
+            ('pwsh -NoProfile -Command "Get-Content -Encoding UTF8 -Raw -Path a.py, b.py"', ["a.py", "b.py"]),
+            ("powershell.exe -Command 'Get-Content -Raw -Encoding UTF8 src/main.py'", ["src/main.py"]),
+            ('Get-Content -Path "子目录/a b.md" -TotalCount 5', ["子目录/a b.md"]),
+            ("Get-Content -Raw -LiteralPath 'a''b.md', 'file[1]'", ["a'b.md", "file[1]"]),
+            ('Get-Content "a,b.py", "second.py" -Encoding utf8', ["a,b.py", "second.py"]),
             ("cat -- 'folder/a b' 'c'", ["folder/a b", "c"]),
             ("echo cat README.md", []), ("cat file || echo done", []),
             ("cat $HOME/README.md", []), ("cat --help", []), ("cat 'unterminated", []),
             ("Get-Content -LiteralPath 'a'; echo ok", []),
+            ("Get-Content -Raw -Path src/*.py", []),
+            ("Get-Content -Raw -LiteralPath $file", []),
+            ("Get-Content -LiteralPath 'a' | Write-Output b", []),
+            ("Get-Content -LiteralPath 'a' | Select-String 'sample'; echo ok", []),
+            ("Get-Content -LiteralPath 'a' -ErrorAction SilentlyContinue", []),
+            ('Write-Output "Get-Content -Raw -LiteralPath a"', []),
+            ("Get-Content -Raw -Encoding utf8", []),
+            ("Get-Content @options", []),
         ):
             with self.subTest(command=command):
                 self.assertEqual(drivers.command_reads(command,[{"type":"unknown"}]), expected)

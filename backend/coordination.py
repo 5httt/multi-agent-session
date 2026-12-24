@@ -40,6 +40,15 @@ def members(db, rid):
         "SELECT id,display_tag FROM chat_participants WHERE room_id=? AND removed=0 ORDER BY rowid", (rid,))}
 
 
+def liaison(room, participants):
+    """The user's contact is a specific seat, independent of team scheduling."""
+    seats = [p["id"] for p in participants]
+    if room["liaison_id"] in seats:
+        return room["liaison_id"]
+    pool = [p["id"] for p in participants if p["in_discussion"]] or seats
+    return "gpt" if "gpt" in pool else next(iter(pool), None)
+
+
 def tasks(db, rid):
     return [dict(r, dependencies=json.loads(r["dependencies"]), artifacts=json.loads(r["artifacts"]))
             for r in db.execute("SELECT * FROM group_tasks WHERE room_id=? ORDER BY id", (rid,))]
@@ -145,7 +154,11 @@ def change_task(db, room, data, actor=None):
 def configure(service, db, room, data):
     rid = room["id"]
     action = data.get("action")
-    if action == "settings":
+    if action == "liaison":
+        fields(data, ("action", "seat"))
+        chosen = seat(db, rid, data.get("seat"), optional=True)
+        db.execute("UPDATE rooms SET liaison_id=? WHERE id=?", (chosen or None, rid))
+    elif action == "settings":
         fields(data, ("action", "enabled", "coordinator"))
         if type(data.get("enabled")) is not bool:
             raise ApiError(400, "请指定协作开关")
@@ -208,6 +221,8 @@ def instructions(db, room, run):
     rid = room["id"]
     enabled, _ = settings(db, rid)
     params = json.loads(run["params"])
+    if params.get("_liaison"):
+        return ""
     if params.get("_peer"):
         return "\n公开协作请求。只提供答复或审查意见，禁止改动文件、转派或推进工作流；正文将自动回传。"
     if not enabled:
@@ -219,7 +234,7 @@ def instructions(db, room, run):
              "普通 @ 不触发派发。仅在需要时使用，不可传递私聊或资料内容。"]
     lines.append("调度席位 @" + default_seat(db, room) + "，本群席位 " + "、".join(members(db, rid)))
     own = [t for t in tasks(db, rid) if t["status"] not in ("completed","cancelled") and
-           (not t["owner"] or t["owner"] == pid or run.get("terminal_review") or pid == default_seat(db, room))]
+           (not t["owner"] or t["owner"] == pid or run.get("review_can_finish") or pid == default_seat(db, room))]
     if own:
         lines.append("当前协作任务\n" + json.dumps(own, ensure_ascii=False))
     return "\n" + "\n".join(lines)
@@ -242,7 +257,8 @@ def exchange(service, run, raw, cancel):
         raise ApiError(400, "协作请求格式错误")
     action = data.get("action")
     with service.tx() as db:
-        if (run["visibility"] == "private" or not settings(db, rid)[0] or json.loads(run["params"]).get("_peer")
+        params = json.loads(run["params"])
+        if (run["visibility"] == "private" or not settings(db, rid)[0] or params.get("_peer") or params.get("_liaison")
                 or cancel.is_set() or not db.execute("SELECT 1 FROM runs WHERE id=? AND room_id=? AND status='running'",
                                                    (run["id"],rid)).fetchone()):
             raise ApiError(403, "本次请求不允许主动协作")
@@ -288,7 +304,8 @@ def exchange(service, run, raw, cancel):
 
 
 def inbox(db, run):
-    if run["visibility"] == "private" or json.loads(run["params"]).get("_peer"):
+    params = json.loads(run["params"])
+    if run["visibility"] == "private" or params.get("_peer") or params.get("_liaison"):
         return ""
     pid, rid = run["participant_id"] or run["actor"], run["room_id"]
     pending = db.execute(

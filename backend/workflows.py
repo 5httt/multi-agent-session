@@ -10,11 +10,11 @@ import uuid
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from backend import completion, workflow_routes as routing
+from backend import completion, deliveries, workflow_routes as routing, workflow_status
 from backend.agents import workflow_guard as permissions
 from backend.agents import native_modes, workflow_recovery
 from backend.projects import worktree_runs
-from backend.room_context import HISTORY_INSTRUCTION
+from backend.room_context import HISTORY_INSTRUCTION, VERIFICATION_HINT, role_updates
 from backend.workbench import ApiError, fields
 from backend.workflow_assets import OUTPUT_LABELS, WorkflowAssets, check_seat_override, migrate as migrate_assets
 
@@ -26,7 +26,7 @@ def packed(value):
 READ = dict(read=["."], write=[], terminal=False)
 MODULES = {
     "inspect": dict(name="调查取证", mode="single", agents=[], permissions=READ,
-                    prompt="只核对事实并交接可复查的证据，不改动项目文件。条件不足时写明缺项并选择暂停。",
+                    prompt="只核对事实并交接可复查的证据，不改动项目文件。条件不足时写明缺项。",
                     outputs=["completed", "needs_input"], output_labels=dict(needs_input="缺少条件"),
                     output_conditions=dict(needs_input="无法得到可靠证据，需补充输入或环境。"), pause_outputs=["needs_input"]),
     "implement": dict(name="代码实现", mode="single", agents=[],
@@ -36,7 +36,7 @@ MODULES = {
                                prompt="在自己的 Git 工作树完成本席位分工，报告改动和验证结果。",
                                permissions=permissions.PROJECT, outputs=["completed"]),
     "discussion": dict(name="讨论循环", mode="round_robin", agents=[], max_rounds=None,
-                       prompt="比较各成员观点，同意用 agree，修订用 refine，也可按本块条件选择自定义出口。",
+                       prompt="比较各成员观点，同意用 agree，修订用 refine。",
                       permissions=READ, outputs=["consensus"]),
     "write_frontend": dict(name="写入前端", mode="single", agents=[],
                            prompt="依据输入方案实现前端，说明改动与验证结果。", permissions=dict(read=["."], write=["@frontend"], terminal=False),
@@ -48,7 +48,7 @@ MODULES = {
                             prompt="依据输入方案完成前后端实现，说明改动与验证结果。",
                             permissions=dict(read=["."], write=["@frontend", "@backend"], terminal=False), outputs=["completed"]),
     "review": dict(name="再次审查", mode="review_panel", agents=[],
-                   prompt="核对上游产物，列出具体问题，按本块出口条件选择通过、返工或其他去向。",
+                   prompt="核对上游产物，列出具体问题、验收依据和遗留风险。",
                    permissions=READ, outputs=["approved", "changes_requested"], exclude_previous_writer=False),
     "quick_review": dict(
         name="快速审查", mode="review_panel", agents=[], permissions=READ, exclude_previous_writer=False,
@@ -107,7 +107,8 @@ def migrate(db):
     if "workflow_entry_id" not in {r[1] for r in db.execute("PRAGMA table_info(runs)")}:
         db.execute("ALTER TABLE runs ADD COLUMN workflow_entry_id INTEGER")
     entry_columns = {r[1] for r in db.execute("PRAGMA table_info(workflow_entries)")}
-    for column in ("base_commit", "merge_commit", "edge_id", "route_reason", "handoff", "route_state", "route_actor"):
+    for column in ("base_commit", "merge_commit", "edge_id", "route_reason", "handoff", "route_state", "route_actor",
+                   "review_receipts"):
         if column not in entry_columns:
             db.execute(f"ALTER TABLE workflow_entries ADD COLUMN {column} TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_tasks ON runs(workflow_entry_id)")
@@ -202,19 +203,40 @@ def result(reply, node, entry):
     if not match:
         raise ValueError("缺少末行 WORKFLOW_RESULT")
     try:
-        value = json.loads(match[1], object_pairs_hook=routing.unique)
+        raw = match[1]
+        value, end = json.JSONDecoder(object_pairs_hook=routing.unique).raw_decode(raw)
+        # A stray final brace on a revision is unambiguous. Never repair an
+        # exit vote, duplicate fields, trailing commands or a second object.
+        if end != len(raw) and not (raw[end:] == "}" and node["mode"] == "round_robin"
+                                    and value.get("outcome") == "refine"):
+            raise ValueError
         packed(value)
     except ValueError:
         raise ValueError("WORKFLOW_RESULT 不是有效 JSON") from None
     if not isinstance(value, dict):
         raise ValueError("结果不属于本节点出口")
-    route = routing.normalize_vote(node, value)
-    if node["mode"] == "review_panel" and route["terminal"]:
-        value["completion"] = completion.validate(value.get("completion"))
+    if node.get("_collect"):
+        # A report has no routing authority, even if a client retained an old tool.
+        if node["mode"] == "round_robin":
+            if (set(value) - {"outcome", "proposal_version", "proposal", "reason", "handoff"}
+                    or value.get("outcome") not in ("agree", "refine")):
+                raise ValueError("讨论席位只提交 agree 或 refine，不得选择连线")
+        elif (set(value) - {"outcome", "reason", "handoff"} or value.get("outcome") != "completed"):
+            raise ValueError("执行席位只提交 completed 回执，不得选择连线")
+        if not reply.strip().rpartition("\n")[0].strip():
+            raise ValueError("请在结果标记前说明本次执行依据")
+        routing.validate_notes(value)
+    else:
+        route = routing.normalize_vote(node, value)
+    if node["mode"] == "review_panel" and not node.get("_collect"):
+        if route["terminal"]:
+            value["completion"] = completion.validate(value.get("completion"))
+        elif "completion" in value:
+            raise ValueError("仅直接结束的审查出口需要 completion")
     if node["mode"] == "round_robin":
         if type(value.get("proposal_version")) is not int or value["proposal_version"] != entry["proposal_version"]:
             raise ValueError("讨论结果未引用本轮方案版本")
-        if value["outcome"] == "refine" and not isinstance(value.get("proposal"), str):
+        if value["outcome"] == "refine" and not (isinstance(value.get("proposal"), str) and value["proposal"].strip()):
             raise ValueError("refine 必须给出 proposal 修订正文")
     return value
 
@@ -241,6 +263,50 @@ class Workflows:
                           "WHERE r.room_id=? AND r.status IN ('running','waiting_human','stopping')",
                           (rid,)).fetchone()
 
+    @staticmethod
+    def saved_revision(db, rid):
+        row = db.execute("SELECT revision FROM workflow_drafts WHERE room_id=?", (rid,)).fetchone()
+        return row[0] if row else 0
+
+    def start_revision(self, db, room):
+        """A saved room graph owns new group work, never an in-flight basic task or gate."""
+        rid, phase = room["id"], room["phase"]
+        if phase not in ("intake", "done", "paused") or not (revision := self.saved_revision(db, rid)):
+            return None
+        if phase == "paused":
+            # Cancelling a canvas leaves the room paused. Other pauses belong to the
+            # current step (including a basic task that predates the first draft).
+            last = db.execute("SELECT status,json_extract(snapshot,'$.input_cutoff') AS cutoff "
+                              "FROM workflow_runs WHERE room_id=? ORDER BY id DESC LIMIT 1",
+                              (rid,)).fetchone()
+            if not last or last["status"] != "cancelled":
+                return None
+            # The first block can be a gate and therefore have no task of its own.
+            if db.execute("SELECT 1 FROM runs WHERE room_id=? AND source_id>? AND workflow_entry_id IS NULL "
+                          "AND visibility!='private' AND role NOT IN ('direct','direct_review','alignment') LIMIT 1",
+                          (rid, last["cutoff"] or 0)).fetchone():
+                return None
+        if phase == "done" and (prior := self.completed(db, room)) and prior["revision"] == revision:
+            return None  # Continue the last reached block on an unchanged graph.
+        if phase == "intake" and db.execute(
+                "SELECT 1 FROM runs WHERE room_id=? AND role NOT IN ('direct','direct_review','alignment') "
+                "AND status IN ('queued','running','stopping','waiting_user') LIMIT 1", (rid,)).fetchone():
+            return None
+        return revision
+
+    @staticmethod
+    def resumable_task(db, flow):
+        """Only offer a one-click retry for an interrupted step, never a decision or a route."""
+        if not flow or flow["status"] != "waiting_human":
+            return None
+        task = db.execute(
+            "SELECT r.id FROM workflow_entries e JOIN runs r ON r.workflow_entry_id=e.id "
+            "WHERE e.id=? AND e.status='waiting_human' AND e.route_state IS NULL AND e.outcome IS NULL "
+            "AND (r.id=e.task_id OR (e.task_id IS NULL AND r.role='worktree')) "
+            "AND r.status IN ('interrupted','failed') ORDER BY r.id DESC LIMIT 1",
+            (flow["current_entry_id"],)).fetchone()
+        return task[0] if task else None
+
     def completed(self, db, room):
         if room["phase"] != "done":
             return None
@@ -251,6 +317,51 @@ class Workflows:
             return None
         run = db.execute("SELECT * FROM workflow_runs WHERE room_id=? ORDER BY id DESC LIMIT 1", (room["id"],)).fetchone()
         return run if run and run["status"] == "completed" and run["current_entry_id"] else None
+
+    def group_continuations(self, db, flow):
+        """Only offer a prior implementation that was actually reached on this graph."""
+        if flow["status"] not in ("completed", "waiting_human"):
+            return []
+        eid, wid = flow["current_entry_id"], flow["id"]
+        task = self.resumable_task(db, flow)
+        paused = flow["status"] == "waiting_human"
+        entry, _, snap, node = self.context(db, eid)
+        if paused and not task and entry["error"] != workflow_status.DRAFT_READY:
+            return []
+        if node["mode"] == "human":
+            return []
+        def option(target, label, block):
+            token = f"wf-{wid}-{flow['revision']}-{eid}-{task or 0}-{target}-{block['id']}"
+            return dict(token=token, target=target, label=label, workflow_run_id=wid, node_id=block["id"])
+
+        options = [option("resume", "继续" + (node["name"] or node["id"]), node)]
+        if paused and (entry["base_commit"] or db.execute(
+                "SELECT 1 FROM runs WHERE workflow_entry_id=? AND status IN ('needs_review','running','stopping','queued') "
+                "UNION ALL SELECT 1 FROM workflow_calls WHERE entry_id=? AND status='started'", (eid, eid)).fetchone()):
+            return options
+        for record in db.execute("SELECT node_id FROM workflow_entries WHERE workflow_run_id=? AND status='completed' "
+                                 "GROUP BY node_id ORDER BY max(id) DESC", (wid,)):
+            block = snap["nodes"].get(record[0])
+            if block and block["mode"] in ("single", "worktree") and block.get("module") != "inspect":
+                if block["id"] != node["id"]:
+                    options.append(option("write", "直接改代码 · " + (block["name"] or block["id"]), block))
+                break
+        return options
+
+    def continue_group(self, db, room, choice, source, text):
+        flow = self.get(db, room["id"], choice["workflow_run_id"])
+        wid, eid = flow["id"], flow["current_entry_id"]
+        if flow["status"] == "waiting_human":
+            deliveries.keep_latest(db, room["id"], json.loads(flow["snapshot"])["input_cutoff"])
+            if choice["target"] == "resume":
+                deliveries.bind_workflow_owner(db, flow, source)
+                self.action(db, room["id"], wid, dict(request_id=f"supplement-{source}", entry_id=eid, action="resume"))
+                return dict(ok=True, seq=source, workflow_run_id=wid, resumed=True)
+            # An explicit redirect is not a successful vote or a traversed edge.
+            db.execute("UPDATE workflow_entries SET status='cancelled',route_state='cancelled',error=? WHERE id=?",
+                       ("用户选择直接改代码", eid))
+        destination = self.followup(db, flow, text, source=source, target="node", node_id=choice["node_id"])
+        return dict(ok=True, workflow_run_id=wid, **destination)
 
     @staticmethod
     def smart_target(db, run, nodes, current, text):
@@ -268,7 +379,7 @@ class Workflows:
             return current
         history = db.execute("SELECT node_id FROM workflow_entries WHERE workflow_run_id=? AND status='completed' "
                              "GROUP BY node_id ORDER BY max(id) DESC", (run["id"],))
-        choices = [nodes[row[0]] for row in history if nodes[row[0]]["mode"] in modes]
+        choices = [nodes[row[0]] for row in history if row[0] in nodes and nodes[row[0]]["mode"] in modes]
         for scope, module in (("前端", "write_frontend"), ("后端", "write_backend")):
             if scope in text:
                 for node in choices:
@@ -308,12 +419,16 @@ class Workflows:
         return messages
 
     def compile(self, db, room, graph):
-        from backend.framework import may_ask
+        from backend.framework import config, may_ask
         graph = copy.deepcopy(graph_shape(graph))
         modules, nodes, errors, effective, warnings = self.modules(db), {}, [], {}, []
         root = self.s.workspace(room["id"])
         project = self.policy(db, "project", room["project_id"])
         members, profiles = {}, {}
+        outgoing = {}
+        for edge in graph["edges"]:
+            if identifier(edge.get("source")):
+                outgoing.setdefault(edge["source"], []).append(edge)
 
         def error(code, detail, **where):
             errors.append(dict(code=code, message=detail, **where))
@@ -354,7 +469,7 @@ class Workflows:
                 if node["mode"] == "round_robin" and "round_limit" not in node["outputs"] and (
                     node.get("max_rounds") is not None or "round_limit" in node["pause_outputs"] or
                     isinstance(node["output_labels"], dict) and "round_limit" in node["output_labels"] or
-                    any(e.get("source") == nid and e.get("outcome") == "round_limit" for e in graph["edges"])
+                    any(e.get("outcome") == "round_limit" for e in outgoing.get(nid, ()))
                 ):
                     node["outputs"] = [*node["outputs"], "round_limit"]
                 nodes[nid] = node
@@ -369,7 +484,8 @@ class Workflows:
                 node["output_labels"] = {key: labels.get(key, OUTPUT_LABELS.get(key, key)) for key in node["outputs"]}
                 if "output_conditions" not in raw and "output_conditions" in node:
                     node["output_conditions"] = {k: v for k, v in node["output_conditions"].items() if k in node["outputs"]}
-                if "route_agent" not in raw and node.get("route_policy") != "designated":
+                node.setdefault("route_policy", "manual" if node["mode"] == "human" else "reviewer")
+                if "route_agent" not in raw and node["route_policy"] not in ("designated", "reviewer"):
                     node.pop("route_agent", None)
                 routing.validate_policy(node)
                 if node["mode"] == "round_robin":
@@ -396,7 +512,22 @@ class Workflows:
                     raise ValueError("agent_overrides 只能按本节点绑定的席位 ID 设置")
                 nodes[nid] = node
                 effective[nid] = {}
-                for pid in node["agents"]:
+                seats = list(node["agents"])
+                if node["route_policy"] == "reviewer":
+                    # Count wires, not just outcome names. An unwired pause is a real option.
+                    links = outgoing.get(nid, ())
+                    count = sum(max(1, sum(e.get("outcome", "completed") == out for e in links))
+                                for out in node["outputs"] if node["mode"] != "round_robin" or out != "round_limit")
+                    if count > 1:
+                        reviewer = node.get("route_agent") or config(room)["assignments"]["review"]
+                        if not identifier(reviewer):
+                            raise NodeError("missing_agent", "请指定本群审查席位")
+                        node["route_agent"] = reviewer
+                        if reviewer not in seats:
+                            seats.append(reviewer)
+                    else:
+                        node.pop("route_agent", None)
+                for pid in seats:
                     try:
                         override = overrides.get(pid, {})
                         check_seat_override(override)
@@ -406,7 +537,7 @@ class Workflows:
                             member = members[pid]
                         except ApiError as exc:
                             raise NodeError("missing_agent", "请指定本群有效席位：" + pid, agent=pid) from exc
-                        once = node["parameters"]
+                        once = node["parameters"] if pid in node["agents"] else {}
                         if not isinstance(once, dict) or set(once) - {"model", "effort", "temperature", "max_tokens"}:
                             raise ValueError("步骤 parameters 仅可覆盖模型、推理强度、temperature、max_tokens")
                         key = (pid, packed(once))
@@ -438,6 +569,9 @@ class Workflows:
                 continue
             if src not in nodes or dst is not None and dst not in nodes:
                 error("dangling_edge", "连线引用不存在的节点", edge_id=edge["id"])
+                continue
+            if (nodes[src]["mode"] == "review_panel" or nodes[src].get("route_policy") == "reviewer") and outcome == "stage_passed" and dst in ends:
+                error("invalid_edge", "阶段通过须交接后续步骤，不能直接结束工作流", edge_id=edge["id"])
                 continue
             targets = routes.get((src, outcome), set())
             if (outcome not in nodes[src]["outputs"] or dst in starts or dst in targets
@@ -501,26 +635,40 @@ class Workflows:
             outgoing.setdefault(edge["source"], []).append(edge)
         for record in db.execute("SELECT * FROM workflow_entries WHERE workflow_run_id=? ORDER BY id", (wid,)):
             entry = dict(record)
-            node = snapshot["nodes"][entry["node_id"]]
+            archived = snapshot.get("entry_history", {}).get(str(entry["id"]))
+            node = archived or snapshot["nodes"][entry["node_id"]]
+            entry["revision"] = archived["revision"] if archived else run["revision"]
+            entry["mode"] = node["mode"]
             entry["node_name"] = node.get("name") or node["id"]
-            if node["id"] not in by_node:
+            if not archived and node["id"] not in by_node:
                 by_node[node["id"]] = routing.routes(snapshot, node, outgoing.get(node["id"], ()))
-            choices = by_node[node["id"]]
+            choices = archived["routes"] if archived else by_node[node["id"]]
             if entry["id"] == run["current_entry_id"] and run["status"] in ("running", "waiting_human"):
-                run["available_routes"] = choices
+                run["available_routes"] = routing.business_routes(node, choices) if entry["review_receipts"] is not None else choices
             chosen = routing.resolve(choices, entry["outcome"], entry["edge_id"]) if entry["outcome"] else {}
             entry["edge_id"] = chosen.get("edge_id")
             entry["outcome_label"] = chosen.get("label")
             entry["target_node_id"] = chosen.get("target")
+            entry["target_node_name"] = chosen.get("target_name")
             if not entry["route_state"] and entry["status"] == "completed":
                 entry["route_state"] = "traversed"
             for key in ("members", "votes", "inputs"):
                 entry[key] = json.loads(entry[key])
+            entry["reviewer"] = node.get("route_agent") if node.get("route_policy") == "reviewer" else None
+            reports = entry.pop("review_receipts")
+            entry["reviewing"] = reports is not None and entry["status"] in ("running", "waiting_human")
+            entry["receipts"] = json.loads(reports or "[]")
+            if entry["reviewer"] and reports is None and entry["mode"] != "round_robin":
+                entry["receipts"], entry["votes"] = entry["votes"], []
             entry["route_voters"] = [v["agent"] for v in routing.supporting_votes(
                 node, entry["votes"], entry["outcome"], entry["edge_id"])] if chosen else []
+            if node.get("route_policy") == "reviewer" and reports is None:
+                entry["route_voters"] = []
             entry["calls"] = []
             by_entry[entry["id"]] = entry
             if node["mode"] == "worktree":
+                if entry["base_commit"]:
+                    entry["base_commit"] = entry["base_commit"].rsplit(":", 1)[-1]
                 staging = worktree_runs.worktree_path(self.s.root, rid, f"merge-workflow-{entry['id']}")
                 entry["merge_worktree"] = str(staging) if staging.is_dir() else None
                 parallel[entry["id"]] = entry["tasks"] = []
@@ -533,12 +681,13 @@ class Workflows:
         if parallel:
             for row in db.execute(
                 "SELECT workflow_entry_id,id,participant_id,status,retry_of,worktree,error FROM runs "
-                "WHERE workflow_entry_id IN (SELECT value FROM json_each(?)) ORDER BY workflow_entry_id,id",
+                "WHERE role='worktree' AND workflow_entry_id IN (SELECT value FROM json_each(?)) ORDER BY workflow_entry_id,id",
                 (packed(list(parallel)),)
             ):
                 task = dict(row)
                 parallel[task.pop("workflow_entry_id")].append(task)
         run["effective"] = permission_preview(snapshot["agents"])
+        run["wait_reason"] = workflow_status.wait_reason(db, run)
         if run["status"] == "completed":
             record = db.execute("SELECT report FROM completion_reports WHERE entry_id=?", (run["current_entry_id"],)).fetchone()
             run["completion"] = json.loads(record[0]) if record else None
@@ -560,9 +709,10 @@ class Workflows:
             raise ApiError(400, "启动需要 request_id")
         old = db.execute("SELECT id,revision FROM workflow_runs WHERE room_id=? AND request_id=?", (room["id"], key)).fetchone()
         if old:
-            if data.get("revision", old["revision"]) != old["revision"]:
-                raise ApiError(409, "相同 request_id 不能用于不同草稿版本")
             saved_request = json.loads(self.get(db, room["id"], old["id"])["snapshot"]).get("start_request")
+            started = (saved_request or {}).get("revision", old["revision"])
+            if data.get("revision", started) != started:
+                raise ApiError(409, "相同 request_id 不能用于不同草稿版本")
             if saved_request is not None and saved_request != data:
                 raise ApiError(409, "同一启动 request_id 的内容不能改变")
             return self.state(db, room["id"], old["id"])
@@ -591,20 +741,22 @@ class Workflows:
             raise ApiError(409, "草稿版本已变化，请刷新")
         check, snapshot = self.compile(db, room, draft["graph"])
         if not check["valid"]:
-            raise ApiError(400, "工作流校验失败：" + packed(check["errors"]))
+            raise ApiError(400, "工作流校验失败：" + "；".join(e["message"] for e in check["errors"][:3]))
         snapshot["input_cutoff"] = latest(db, room["id"])
         text = data.get("input", "")
         if not isinstance(text, str) or len(text) > 32000:
             raise ApiError(400, "input 必须为不超过 32000 字符的文本")
         default_ref = room["contract_id"]
         if not default_ref:
-            recent = db.execute("SELECT id FROM events WHERE room_id=? AND kind='user' AND visibility='public' ORDER BY id DESC LIMIT 1",
+            recent = db.execute("SELECT id FROM events WHERE room_id=? AND kind='user' AND visibility='public' "
+                                "AND superseded_by IS NULL AND event_type IS NOT 'workflow_resume' ORDER BY id DESC LIMIT 1",
                                 (room["id"],)).fetchone()
             default_ref = recent[0] if recent else None
         snapshot["input"] = dict(text=text, messages=self.message_inputs(db, room["id"], data.get("refs", [default_ref] if default_ref else [])))
         return self.launch(db, room, draft, snapshot, data)
 
     def launch(self, db, room, version, snapshot, data):
+        snapshot.pop("entry_history", None)
         snapshot["start_request"] = data
         wid = db.execute("INSERT INTO workflow_runs(room_id,request_id,revision,snapshot,status) VALUES(?,?,?,?, 'running')",
                          (room["id"], data["request_id"], version["revision"], packed(snapshot))).lastrowid
@@ -621,7 +773,8 @@ class Workflows:
         return {r[0] for r in db.execute(
             "SELECT participant_id FROM runs WHERE workflow_entry_id=("
             "SELECT max(e.id) FROM runs r JOIN workflow_entries e ON e.id=r.workflow_entry_id "
-            "WHERE e.workflow_run_id=? AND r.role IN ('single','worktree') AND r.status='succeeded')", (wid,))}
+            "WHERE e.workflow_run_id=? AND r.role IN ('single','worktree') AND r.status='succeeded') "
+            "AND role IN ('single','worktree')", (wid,))}
 
     @staticmethod
     def entry_inputs(db, wid, refs, previous, followup):
@@ -643,7 +796,7 @@ class Workflows:
             source += (" UNION ALL " if source else "") + "SELECT ?"
             params += (previous,)
         records = {r["id"]: r for r in db.execute(
-            "SELECT id,node_id,event_id,result,outcome,edge_id,route_actor,route_reason,handoff "
+            "SELECT id,node_id,event_id,result,outcome,edge_id,route_actor,route_reason,handoff,proposal_version,proposal "
             f"FROM workflow_entries WHERE id IN ({source}) ORDER BY id", params)}
         latest = {r["node_id"]: r["id"] for r in records.values()}
         if followup:
@@ -656,6 +809,8 @@ class Workflows:
         for eid in selected:
             record = records[eid]
             item = dict(node_id=record["node_id"], entry_id=eid, text=record["result"], outcome=record["outcome"])
+            if record["proposal_version"] > 1 and record["proposal"]:
+                item["proposal"] = record["proposal"]
             if eid != implicit:
                 item["event_id"] = record["event_id"]
             if eid == previous:
@@ -666,7 +821,7 @@ class Workflows:
             inputs.append(item)
         return inputs
 
-    def enter(self, db, wid, nid, previous, *, followup=False):
+    def enter(self, db, wid, nid, previous, *, followup=False, paused_inputs=None):
         run = db.execute("SELECT r.*,s.id AS workflow_id FROM workflow_runs r JOIN workflow_sessions s USING(room_id) "
                          "WHERE r.id=?", (wid,)).fetchone()
         snap = json.loads(run["snapshot"])
@@ -681,15 +836,29 @@ class Workflows:
             return
         members = list(node["agents"])
         inputs = self.entry_inputs(db, wid, node["inputs"], previous, followup)
-        if node.get("exclude_previous_writer"):
-            writers = self.previous_writers(db, wid)
-            members = [m for m in members if m not in writers]
+        if paused_inputs is not None:
+            explicit = {item["entry_id"] for item in inputs}
+            inputs.extend(item for item in paused_inputs if item["entry_id"] not in explicit)
+        writers = self.previous_writers(db, wid) if node.get("exclude_previous_writer") else set()
+        members = [m for m in members if m not in writers]
+        reviewer = node.get("route_agent") if node.get("route_policy") == "reviewer" else None
+        reviewer_excluded = reviewer in writers
+        if reviewer_excluded:
+            members = []
+        if reviewer and node["mode"] == "review_panel" and reviewer in members:
+            # The designated reviewer hears every other opinion and acts only once.
+            members.remove(reviewer)
+            members.append(reviewer)
         eid = db.execute("INSERT INTO workflow_entries(workflow_run_id,node_id,status,members,inputs,proposal) VALUES(?,?,'running',?,?,?)",
                          (wid, nid, packed(members), packed(inputs), node["task"] or node["prompt"])).lastrowid
         db.execute("UPDATE workflow_runs SET current_entry_id=?,status='running',error=NULL WHERE id=?", (eid, wid))
         db.execute("UPDATE rooms SET phase='workflow' WHERE id=?", (run["room_id"],))
         self.event(db, run["room_id"], f"进入步骤「{node.get('name') or nid}」· 执行 #{eid}")
-        if node["mode"] == "human" or not members:
+        if reviewer_excluded:
+            self.wait_human(db, eid, "排除写入者后没有可用审查席位，请调整本块审查人")
+        elif paused_inputs is not None:
+            self.wait_human(db, eid, "等待人工确认" if node["mode"] == "human" else workflow_status.DRAFT_READY)
+        elif node["mode"] == "human" or not members:
             self.wait_human(db, eid, "等待人工确认" if node["mode"] == "human" else "排除写入者后没有可用审查席位")
         else:
             self.enqueue(db, eid)
@@ -708,7 +877,15 @@ class Workflows:
                 if seat in members:
                     snap["agents"][node["id"]][seat] = dict(json.loads(profile), original=original)
         choices = routing.routes(snap, node)
-        node = dict(node, agents=members, _routes=choices, _terminal_review=node["mode"] == "review_panel"
+        # Old snapshots have no reviewer policy and retain their original voting rules.
+        reviewing = entry["review_receipts"] is not None
+        delegated = node.get("route_policy") == "reviewer" and bool(node.get("route_agent"))
+        if reviewing:
+            choices = routing.business_routes(node, choices)
+            members = [node["route_agent"]]
+            node = dict(node, mode="review_panel", outputs=list(dict.fromkeys(c["outcome"] for c in choices)))
+        node = dict(node, agents=members, _routes=choices, _reviewing=reviewing,
+                    _collect=delegated and not reviewing, _can_finish_review=node["mode"] == "review_panel"
                     and any(c["terminal"] and c["outcome"] != "changes_requested" for c in choices))
         if node.get("route_policy") == "designated":
             for seat in members:
@@ -717,20 +894,34 @@ class Workflows:
                     break
         return entry, run, snap, node
 
+    def begin_review(self, db, entry, node):
+        expected = [pid for pid in node["agents"]
+                    if node["mode"] != "review_panel" or pid != node["route_agent"]]
+        if [v["agent"] for v in json.loads(entry["votes"])] != expected:
+            self.wait_human(db, entry["id"], "执行回执与本次席位不一致，尚未派发审查")
+            return
+        # NULL = executing. Even an empty list is a durable handoff to a sole reviewer.
+        if db.execute("UPDATE workflow_entries SET review_receipts=votes,votes='[]',cursor=0,task_id=NULL,"
+                      "corrections=0 WHERE id=? AND review_receipts IS NULL", (entry["id"],)).rowcount:
+            self.enqueue(db, entry["id"])
+
     def enqueue(self, db, eid, *, retry=False):
         from backend.framework import enqueue, latest
         entry, run, snap, node = self.context(db, eid)
         parallel = node["mode"] == "worktree"
-        members = json.loads(entry["members"])
+        members = node["agents"]
+        if (node["_collect"] and node["mode"] == "review_panel"
+                and members[entry["cursor"]] == node["route_agent"]):
+            self.begin_review(db, entry, node)
+            return
         prior = {}
         if parallel:
             if not entry["base_commit"]:
                 root = Path(snap["project_path"])
                 try:
-                    baseline = worktree_runs.head(root)
-                    worktree_runs.clean(root)
+                    baseline = worktree_runs.snapshot(self.s.root, root, run["room_id"])
                 except (OSError, ValueError, TimeoutExpired) as exc:
-                    self.wait_human(db, eid, f"并行实现需要已有提交且工作区干净的 Git 项目：{exc}")
+                    self.wait_human(db, eid, f"并行实现无法创建本地快照：{exc}")
                     return
                 db.execute("UPDATE workflow_entries SET base_commit=? WHERE id=?", (baseline, eid))
             prior = self.parallel_tasks(db, eid)
@@ -742,11 +933,15 @@ class Workflows:
         refs = list(dict.fromkeys(m["id"] for m in snap["input"]["messages"] + node["message_inputs"]))
         for pid in members:
             role = "worktree" if parallel else "single" if node["mode"] == "single" else "review"
-            source = self.event(db, run["room_id"], f"步骤「{node.get('name') or node['id']}」→ @{pid} · 第 {entry['round_no']} 轮", refs=refs)
+            stage = "审查选线" if node["_reviewing"] else f"第 {entry['round_no']} 轮"
+            source = self.event(db, run["room_id"], f"步骤「{node.get('name') or node['id']}」→ @{pid} · {stage}", refs=refs)
             previous = prior[pid]["id"] if pid in prior else entry["task_id"]
             owner = snap["agents"][node["id"]][pid].get("original")
+            params = {"_original_seat": owner} if owner else {}
+            if node["_reviewing"]:
+                params["_route_review"] = True
             task = enqueue(db, run["room_id"], pid, role, source, latest(db, run["room_id"]), retry=previous if retry else None,
-                           params={"_original_seat": owner} if owner else None)
+                           params=params or None)
             db.execute("UPDATE runs SET workflow_entry_id=? WHERE id=?", (eid, task))
             if not parallel:
                 db.execute("UPDATE workflow_entries SET task_id=? WHERE id=?", (task, eid))
@@ -757,10 +952,12 @@ class Workflows:
     def parallel_tasks(db, eid):
         return {r["participant_id"]: r for r in db.execute(
             "SELECT id,participant_id,role,status,error,json_extract(params,'$._tip') AS tip FROM runs "
-            "WHERE id IN (SELECT max(id) FROM runs WHERE workflow_entry_id=? GROUP BY participant_id) "
+            "WHERE id IN (SELECT max(id) FROM runs WHERE workflow_entry_id=? AND role='worktree' GROUP BY participant_id) "
             "AND participant_id IN (SELECT value FROM workflow_entries e,json_each(e.members) WHERE e.id=?)", (eid, eid))}
 
     def current_task(self, db, entry, node, task):
+        if node["_reviewing"] and task["participant_id"] != node["route_agent"]:
+            return False
         if node["mode"] == "worktree":
             current = db.execute("SELECT max(id) FROM runs WHERE workflow_entry_id=? AND participant_id=?",
                                  (entry["id"], task["participant_id"])).fetchone()
@@ -783,7 +980,7 @@ class Workflows:
         return route, "|".join(alias)
 
     def claim(self, db, row):
-        from backend.deliveries import workflow_inputs, workflow_pending
+        from backend.deliveries import workflow_inputs, workflow_pending, workflow_statement
         from backend.framework import tagged
         entry, flow, snap, node = self.context(db, row["workflow_entry_id"])
         if flow["status"] != "running" or flow["current_entry_id"] != entry["id"] or not self.current_task(db, entry, node, row):
@@ -801,8 +998,8 @@ class Workflows:
         # The first seat using an Agent in a block continues its main chat.
         worktree = row["role"] == "worktree"
         agent = source["agent_id"]
-        primary = next(member for member in json.loads(entry["members"])
-                       if snap["agents"][node["id"]][member]["source"]["agent_id"] == agent)
+        primary = next((member for member in json.loads(entry["members"])
+                        if snap["agents"][node["id"]][member]["source"]["agent_id"] == agent), pid)
         if worktree:
             scope = "r.workflow_entry_id=? AND r.participant_id=?"
             key = (entry["id"], pid)
@@ -844,6 +1041,9 @@ class Workflows:
             opts["role_prompt"] = current[0]
         owner = saved.get("original", pid)
         assignment = node.get("agent_overrides", {}).get(owner, {})
+        original = snap["nodes"][node["id"]]
+        if node["_reviewing"] and original["mode"] != "review_panel":
+            assignment = {}
         card = assignment.get("role_card", "")
         discussion = node["mode"] in ("round_robin", "review_panel")
         prior = None
@@ -851,60 +1051,72 @@ class Workflows:
             prior = db.execute(
                 "SELECT r.id,r.workflow_entry_id,r.cutoff,r.supplement_ids,r.effective_params "
                 "FROM runs r JOIN workflow_entries w ON w.id=r.workflow_entry_id "
-                "WHERE w.workflow_run_id=? AND r.chat_id=? AND r.participant_id=? AND r.status='succeeded' "
+                "WHERE w.workflow_run_id=? AND r.chat_id=? AND r.participant_id=? AND r.status='succeeded' AND r.marker='workflow' "
                 "AND json_extract(r.params,'$._discussion_native')=? "
                 "AND json_extract(r.params,'$._discussion_route') IN (?,?) ORDER BY r.id DESC LIMIT 1",
                 (flow["id"], bind, pid, native, route, equivalent)).fetchone()
-        seen = prior if prior and discussion and prior["workflow_entry_id"] == entry["id"] else None
+        seen = prior if prior and discussion and not node["_reviewing"] and prior["workflow_entry_id"] == entry["id"] else None
         last_task = seen["id"] if seen else 0
-        if discussion:
-            opts["stage_role_card"] = card
-        opts["workflow_routes"] = node["_routes"]
+        opts["stage_role_card"] = card
+        opts["role_in_chat"] = saved["member"].get("role_in_chat", "")
+        if node["_reviewing"] or node.get("route_policy") != "reviewer":
+            opts["workflow_routes"] = node["_routes"]
         opts["workflow_route_mode"] = node["mode"]
         if node["mode"] == "round_robin":
             opts["workflow_proposal_version"] = entry["proposal_version"]
-        roles = [opts.get("source_role_prompt") if opts.get("source_role_prompt") != opts.get("role_prompt") else None,
-                 "全局角色卡\n" + opts["role_prompt"] if opts.get("role_prompt") else "",
-                 saved["member"].get("role_in_chat"),
-                 (f"本块 @{pid} 的阶段角色卡（本次优先于全局卡）\n{card}" if card.strip()
-                  else "本席位在本块没有阶段角色卡。") + "\n此前步骤的阶段角色卡已结束。"]
-        parts = [f"工作流 #{flow['workflow_id']}，步骤 {node['id']}，只履行本步骤任务。"]
+        duty = "只负责核验回执和选线，原任务仅供核对" if node["_reviewing"] else "只履行本步骤任务"
+        parts = [f"工作流 #{flow['workflow_id']}，步骤 {node['id']}，{duty}。"]
+        old = json.loads(prior["effective_params"] or "{}") if prior else {}
+        parts.extend(role_updates(opts, old))
+        if card.strip() and (not seen or card != old.get("stage_role_card")):
+            parts.append(f"本块 @{pid} 的阶段角色卡（本次优先于全局卡）\n{card}")
+        elif not card.strip() and (old.get("stage_role_card") or prior and "stage_role_card" not in old):
+            parts.append("此前步骤的阶段角色卡已结束，恢复全局分工。")
         if owner != pid and not seen:
             parts.append(f"本块由你接替 @{owner}。先核对上次保留的改动和调用结果，继续未完成部分，避免重复写入。")
-        if seen:
-            old = json.loads(seen["effective_params"])
-            if any(opts.get(k) != old.get(k) for k in ("role_prompt", "stage_role_card")):
-                parts.extend(["角色卡已更新，以本次配置为准。", *roles])
-        else:
-            parts.extend([*roles,
+        if not seen:
+            parts.extend([
                  "步骤名称：" + (node.get("name") or node["id"]),
-                 "模块说明\n" + node["prompt"], "步骤任务\n" + node["task"],
+                 ("验收要求\n" if node["_reviewing"] else "模块说明\n") + node["prompt"] if node["prompt"] else "",
+                 ("待核对的任务\n" if node["_reviewing"] else "步骤任务\n") + node["task"] if node["task"] and node["task"] != node["prompt"] else "",
                  "本席位分工\n" + task_text if (task_text := assignment.get("task")) else "",
-                 "本次运行输入\n" + packed(snap["input"]) if not prior else "沿用本会话原始任务。",
+                 "本次运行输入\n" + packed(snap["input"]) if not prior else "",
                  "本节点引用的公开消息\n" + packed(node["message_inputs"]) if node["message_inputs"] else "",
-                 "显式输入及本次交接\n" + packed(workflow_inputs(db, entry, prior, pid, native, bind)),
-                 "本轮方案\n" + entry["proposal"] if node["mode"] == "round_robin" else "",
-                 HISTORY_INSTRUCTION])
-        if discussion:
+                 "显式输入及本次交接\n" + packed(workflow_inputs(db, entry, prior, pid, native, bind, (route, equivalent))),
+                 "本轮方案\n" + entry["proposal"] if node["mode"] == "round_robin" and entry["proposal_version"] > 1 else "",
+                 HISTORY_INSTRUCTION if not prior else ""])
+        if node["_reviewing"]:
+            parts.append("请对照原任务和实际结果统一审查，独立选择一条去向。勿重新执行原任务或修改项目。")
+            if original["mode"] == "round_robin" and entry["proposal_version"] > 1:
+                parts.append(f"达成共识的方案 v{entry['proposal_version']}\n{entry['proposal']}")
+            if entry["merge_commit"]:
+                parts.append("已合并并写回本地项目，工作台合并记录 " + entry["merge_commit"])
+            for report in json.loads(entry["review_receipts"]):
+                link = f" [#{report['event_id']}]" if report.get("event_id") else ""
+                parts.append(f"@{report['agent']} 回执{link}\n" + workflow_statement(report["text"]))
+        elif discussion:
             statements = db.execute(
                 "SELECT e.id,r.participant_id,e.text FROM events e JOIN runs r ON r.id=e.run_id "
                 "WHERE r.workflow_entry_id=? AND r.id>? AND r.participant_id!=? AND e.event_type='workflow_result' "
                 "AND e.visibility='public' AND r.status='succeeded' AND r.marker='workflow' ORDER BY e.id",
                 (entry["id"], last_task, pid))
-            parts.extend(f"@{author} [#{seq}]\n{body}" for seq, author, body in statements)
+            known = entry["proposal"] if not seen and entry["proposal_version"] > 1 else ""
+            parts.extend(f"@{author} [#{seq}]\n{workflow_statement(body, known)}" for seq, author, body in statements)
         supplement_cursor = prior["cutoff"] if prior else snap["input_cutoff"]
         side_replies = db.execute(
             "SELECT id,actor,text FROM events WHERE room_id=? AND id>? AND id<=? AND actor!=? "
             "AND visibility!='private' AND event_type IN ('direct','published') AND kind IN ('message','published') "
             "ORDER BY id", (row["room_id"], supplement_cursor, row["cutoff"], pid))
         parts.extend(f"公开补充 @{author} [#{seq}]\n{body}" for seq, author, body in side_replies)
-        if node.get("_terminal_review"):
+        if node["_can_finish_review"]:
             steps = [f"{r['node_id']} #{r['event_id']} {r['outcome']}" for r in db.execute(
                 "SELECT node_id,event_id,outcome FROM workflow_entries WHERE id IN (SELECT max(id) FROM workflow_entries "
                 "WHERE workflow_run_id=? AND status='completed' AND event_id IS NOT NULL GROUP BY node_id) ORDER BY id",
                 (flow["id"],))]
-            parts.append("终审前请核对各块最近结果，必要时按编号回读原文。\n" + "\n".join(steps))
+            parts.append("各块最近结果（考虑结束全流程时须核对，可按编号回读）。\n" + "\n".join(steps))
         if not seen:
+            if original["mode"] != "round_robin" and original.get("module") != "inspect":
+                parts.append(VERIFICATION_HINT)
             parts.append(self.result_instruction(node, entry))
         elif node["mode"] == "round_robin":
             parts.append(f"请就方案 v{entry['proposal_version']} 发言，沿用 WORKFLOW_RESULT 格式。"
@@ -912,6 +1124,7 @@ class Workflows:
         prompt = "\n\n".join(filter(None, parts))
         receipts = [json.loads(r[0]) for r in db.execute(
             "SELECT c.receipt FROM workflow_calls c JOIN runs t ON t.id=c.task_id WHERE c.entry_id=? "
+            "AND (c.status!='completed' OR t.status!='succeeded' OR t.marker IS NOT 'workflow') "
             "AND c.task_id>? AND (?=0 OR coalesce(json_extract(t.params,'$._original_seat'),t.participant_id)=?) "
             "ORDER BY c.task_id,c.call_id", (entry["id"], last_task, node["mode"] == "worktree", owner))]
         if receipts:
@@ -919,11 +1132,14 @@ class Workflows:
         if row["retry_of"]:
             if node["mode"] == "worktree":
                 prompt += "\n继续本席位原工作树中的任务。先核对已经保留的改动。"
-            elif entry["result"]:
+            elif entry["result"] and not db.execute(
+                    "SELECT 1 FROM events e JOIN runs r ON r.id=e.run_id WHERE e.id=? AND r.marker='workflow'",
+                    (entry["event_id"],)).fetchone():
                 prompt += "\n本步骤上次停点\n" + entry["result"]
+        deliveries.keep_latest(db, row["room_id"], snap["input_cutoff"])
         owed = [m["id"] for m in workflow_pending(db, flow["id"]) if (pid in m["targets"] or owner in m["targets"])
                 and m["node_id"] == node["id"]] if prior and not seen else []
-        supplements = list(db.execute("SELECT id,text,event_type,refs FROM events WHERE room_id=? AND "
+        supplements = list(db.execute("SELECT id,text,event_type,refs FROM events WHERE room_id=? AND superseded_by IS NULL AND "
                                       "((id>? AND id NOT IN (SELECT value FROM json_each(?))) "
                                       "OR id IN (SELECT value FROM json_each(?))) AND "
                                       "((visibility='public' AND event_type IN ('user_interjection','workflow_followup','user_note','question_answer')) "
@@ -955,12 +1171,24 @@ class Workflows:
         tagged(db, row["room_id"], "progress", pid, "已派发工作流步骤「" + (node.get("name") or node["id"]) + "」",
                event_type="member_status", run_id=row["id"])
         return dict(row, chat_id=bind, source=source, settings=opts, native_client=saved["adapter"],
-                    discussion_delta=bool(prior), terminal_review=node.get("_terminal_review", False),
+                    discussion_delta=bool(prior), review_can_finish=node["_can_finish_review"],
                     workflow_skills=snap["skill_injections"], workflow_workspace=snap["project_path"], workflow_turn=marker,
-                    workflow_base=entry["base_commit"], workflow_seat_owner=owner,
+                    workflow_base=entry["base_commit"] if worktree else None, workflow_seat_owner=owner,
                     supplement_ids=packed([m["id"] for m in supplements])), prompt, native
 
     def result_instruction(self, node, entry):
+        if node.get("route_policy") == "reviewer" and not node.get("_reviewing"):
+            if node["mode"] == "round_robin":
+                return ("只讨论方案，不选线。方向一致用 agree，有实质分歧用 refine 并在 proposal 写明修订正文。"
+                        "正文说明依据，最后一行示例 [[WORKFLOW_RESULT " +
+                        packed(dict(outcome="agree", proposal_version=entry["proposal_version"])) + "]]。")
+            if node.get("_collect"):
+                return (f"本次只交回执，由 @{node['route_agent']} 统一选线。正文列出实际结果、证据、阻塞和未验证项。"
+                        '即使有问题也如实报告，completed 仅表示本次发言完成。最后一行 [[WORKFLOW_RESULT {"outcome":"completed"}]]。')
+            route = node["_routes"][0]
+            instruction = ("唯一去向将自动交接。说明完成依据、验证结果和遗留问题。最后一行 [[WORKFLOW_RESULT " +
+                           packed(dict(outcome=route["outcome"])) + "]]。")
+            return instruction + (completion.INSTRUCTION if node["_can_finish_review"] else "")
         example = dict(outcome="<选择一个合法出口>")
         if node["mode"] == "round_robin":
             example["proposal_version"] = entry["proposal_version"]
@@ -974,17 +1202,27 @@ class Workflows:
                         "可用 workflow_list_routes 查看。选择只在本次任务正常结束后计入。")
         if node.get("route_policy") == "manual":
             instruction += "本次选择仅作建议，最终去向由用户确定。"
-        elif node.get("route_policy") == "designated":
+        elif any(r["edge_id"] is None for r in node["_routes"]):
+            instruction += "未编号的暂停出口请在末行按 outcome 提交。"
+        if node.get("route_policy") == "designated":
             instruction += f"本块由 @{node['route_agent']} 选线，其他成员提交建议。"
         elif node.get("route_policy") == "majority":
             instruction += "按具体连线计票，须过半。"
         elif node.get("route_policy") == "consensus":
             instruction += "全员选择同一条线才推进。"
         if node["mode"] == "round_robin":
-            return instruction + "讨论同意用 agree 选择 consensus 的连线，refine 只给出 proposal 修订全文，不选线。round_limit 由系统触发。"
+            return instruction + "方向一致就用 agree 选择 consensus 的连线。只有实质分歧才用 refine，proposal 写清具体修订，不重复发言正文，不选线。round_limit 由系统触发。"
         if node["mode"] == "review_panel":
-            return instruction + "审查打回时在正文说明问题。所有通向结束的连线均须给出终审依据。" + (completion.INSTRUCTION if node.get("_terminal_review") else
-                "逐项说明审查依据、验证结果、遗留问题和未验证范围。")
+            instruction += ("逐项说明本阶段的验收依据和问题，按实际连线条件选路。"
+                            "非结束连线只交接下一步，不提交完成报告。")
+            if "stage_passed" in node["outputs"]:
+                instruction += ("本阶段达标且仍有后续任务时选 stage_passed，交接已完成项、下一阶段范围和验收标准。"
+                                "只有本阶段存在需修复的问题才打回。")
+            if node.get("route_policy", "auto") == "auto":
+                instruction += "所有审查席位选完同一条线后才自动推进。"
+            if node["_can_finish_review"]:
+                instruction += completion.INSTRUCTION
+            return instruction
         return instruction + "说明本块的完成依据、验证结果、遗留问题和未验证范围。"
 
     def correction(self, db, task, reply):
@@ -1009,7 +1247,8 @@ class Workflows:
             db.execute("UPDATE runs SET params=? WHERE id=?", (packed(params), task["id"]))
             db.execute("UPDATE workflow_entries SET corrections=corrections+1 WHERE id=?", (entry["id"],))
             self.event(db, task["room_id"], "结果格式纠偏一次：" + str(exc), run_id=task["id"])
-            return str(exc) + "。只补充本次结果标记，不重复执行工具或写文件。" + self.result_instruction(node, entry)
+            fix = "只补充本次回执正文和结果标记" if node["_collect"] else "只补充本次结果标记"
+            return str(exc) + "。" + fix + "，不重复执行工具或写文件。" + self.result_instruction(node, entry)
 
     def tool(self, db, task, receipt):
         eid = task["workflow_entry_id"]
@@ -1026,7 +1265,8 @@ class Workflows:
                event_type="workflow_tool", run_id=task["id"])
 
     def wait_human(self, db, eid, reason):
-        entry, run, _, _ = self.context(db, eid)
+        entry, run, snap, _ = self.context(db, eid)
+        deliveries.keep_latest(db, run["room_id"], snap["input_cutoff"])
         db.execute("UPDATE workflow_entries SET status='waiting_human',error=? WHERE id=?", (reason, eid))
         db.execute("UPDATE workflow_runs SET status='waiting_human',error=? WHERE id=?", (reason, run["id"]))
         db.execute("UPDATE rooms SET phase='paused' WHERE id=?", (run["room_id"],))
@@ -1047,7 +1287,7 @@ class Workflows:
                     (eid, task["id"])).fetchone()):
             return False
         entry, flow, snap, node = self.context(db, eid)
-        if (flow["current_entry_id"] != eid or flow["status"] not in ("running", "waiting_human")
+        if (node["_reviewing"] or flow["current_entry_id"] != eid or flow["status"] not in ("running", "waiting_human")
                 or flow["status"] == "waiting_human" and task["error"] not in (entry["error"] or "")
                 or not self.current_task(db, entry, node, task)):
             return False
@@ -1058,6 +1298,8 @@ class Workflows:
         members = json.loads(entry["members"])
         tried = {r[0] for r in db.execute("SELECT participant_id FROM runs WHERE workflow_entry_id=?", (eid,))}
         tried.update(snap["nodes"][node["id"]]["agents"])
+        if node["_collect"]:
+            tried.add(node["route_agent"])
         if node.get("exclude_previous_writer"):
             tried.update(self.previous_writers(db, flow["id"]))
         original = snap["agents"][node["id"]][pid].get("original", pid)
@@ -1090,10 +1332,12 @@ class Workflows:
 
     def failed(self, db, task, error, status):
         from backend.framework import availability_error
-        entry, run, _, node = self.context(db, task["workflow_entry_id"])
         updated = db.execute("UPDATE runs SET status=?,error=? WHERE id=? AND status IN ('queued','running','stopping','waiting_user')",
                              (status, error, task["id"]))
-        if not updated.rowcount or entry["id"] != run["current_entry_id"]:
+        if not updated.rowcount:
+            return
+        entry, run, _, node = self.context(db, task["workflow_entry_id"])
+        if entry["id"] != run["current_entry_id"]:
             return
         if status == "failed" and run["status"] == "running" and (reason := availability_error(error)):
             failed = db.execute("SELECT * FROM runs WHERE id=?", (task["id"],)).fetchone()
@@ -1107,6 +1351,8 @@ class Workflows:
                 self.join_parallel(db, entry["id"])
             return
         if entry["task_id"] == task["id"] and run["status"] in ("running", "stopping", "waiting_human"):
+            if run["status"] == "stopping" and status == "interrupted":
+                error = "用户暂停 · " + error
             uncertain = [r[0] for r in db.execute("SELECT call_id FROM workflow_calls WHERE entry_id=? AND status='started'", (entry["id"],))]
             self.wait_human(db, entry["id"], error + ("；继续时由 Agent 核对调用：" + "、".join(uncertain) if uncertain else ""))
 
@@ -1146,22 +1392,27 @@ class Workflows:
         self.failed(db, task, "服务中断，继续时由 Agent 检查上次执行结果", "interrupted")
 
     def invalidate_review(self, db, entry, reason):
-        reason += "。本块旧票已失效，继续后从第一席重新核对当前文件。"
+        _, _, snap, _ = self.context(db, entry["id"])
+        preserve = entry["review_receipts"] is not None and snap["nodes"][entry["node_id"]]["mode"] != "review_panel"
+        reason += ("。继续后由审查人重新核对，保留原执行回执。" if preserve else
+                   "。本块旧票已失效，继续后从第一席重新核对当前文件。")
         db.execute("UPDATE runs SET status=CASE WHEN id=? THEN 'failed' ELSE status END,"
                    "marker='stale_review',error=?,params=json_remove(params,'$._discussion_native') "
-                   "WHERE workflow_entry_id=? AND (id=? OR marker='workflow')",
-                   (entry["task_id"], reason, entry["id"], entry["task_id"]))
+                   "WHERE workflow_entry_id=? AND (id=? OR marker='workflow') "
+                   "AND (?=0 OR json_extract(params,'$._route_review')=1)",
+                   (entry["task_id"], reason, entry["id"], entry["task_id"], preserve))
         db.execute("UPDATE workflow_entries SET votes='[]',cursor=0,corrections=0,result=?,event_id=NULL,"
-                   "outcome=NULL,edge_id=NULL,route_reason=NULL,handoff=NULL,route_state=NULL,route_actor=NULL WHERE id=?",
-                   (reason, entry["id"]))
+                   "outcome=NULL,edge_id=NULL,route_reason=NULL,handoff=NULL,route_state=NULL,route_actor=NULL,"
+                   "review_receipts=? WHERE id=?",
+                   (reason, entry["review_receipts"] if preserve else None, entry["id"]))
         self.wait_human(db, entry["id"], reason)
 
     def finish(self, db, task, reply, changes):
         from backend.framework import tagged
-        entry, run, snap, node = self.context(db, task["workflow_entry_id"])
-        parallel = node["mode"] == "worktree"
         if not db.execute("SELECT 1 FROM runs WHERE id=? AND status IN ('running','stopping')", (task["id"],)).fetchone():
             return
+        entry, run, snap, node = self.context(db, task["workflow_entry_id"])
+        parallel = node["mode"] == "worktree"
         if run["status"] != "running" or run["current_entry_id"] != entry["id"] or not self.current_task(db, entry, node, task):
             if run["status"] == "stopping" and run["current_entry_id"] == entry["id"] and self.current_task(db, entry, node, task):
                 self.failed(db, task, "工作流已暂停", "interrupted")
@@ -1184,13 +1435,22 @@ class Workflows:
             else:
                 db.execute("UPDATE runs SET status='succeeded',marker='invalid_result',"
                            "params=json_remove(params,'$._discussion_native') WHERE id=?", (task["id"],))
-                self.wait_human(db, entry["id"], reason if isinstance(exc, NodeError) else reason + "，请选择出口")
+                suffix = "，请重试当前席位" if node["_collect"] or node["_reviewing"] else "，请选择出口"
+                self.wait_human(db, entry["id"], reason if isinstance(exc, NodeError) else reason + suffix)
             return
-        if node["mode"] == "review_panel" and routing.resolve(node["_routes"], value["outcome"], value["edge_id"])["terminal"]:
+        if node["_collect"] and node["_can_finish_review"]:
+            value["workspace_digest"] = (task["review_digest"] if "review_digest" in task.keys()
+                                         and not task["review_changes"] else None)
+        elif (not node["_collect"] and node["mode"] == "review_panel"
+              and routing.resolve(node["_routes"], value["outcome"], value["edge_id"])["terminal"]):
             digest = task["review_digest"] if "review_digest" in task.keys() else None
             drift = task["review_changes"] if "review_changes" in task.keys() else []
-            if not digest or drift or any(v.get("workspace_digest") != digest for v in json.loads(entry["votes"])
-                                          if routing.resolve(node["_routes"], v["outcome"], v.get("edge_id"))["terminal"]):
+            evidence = [v for v in json.loads(entry["votes"])
+                        if routing.resolve(node["_routes"], v["outcome"], v.get("edge_id"))["terminal"]]
+            if node["_reviewing"] and snap["nodes"][node["id"]]["mode"] == "review_panel":
+                # Old non-terminal opinions had no digest and are advisory only.
+                evidence.extend(v for v in json.loads(entry["review_receipts"]) if "workspace_digest" in v)
+            if not digest or drift or any(v.get("workspace_digest") != digest for v in evidence):
                 reason = ("终审时文件版本已变化" if digest else "中断后无法核对终审文件版本")
                 if drift:
                     reason += "：" + "、".join(drift[:5])
@@ -1208,6 +1468,8 @@ class Workflows:
                 return
             db.execute("UPDATE runs SET params=json_set(params,'$._tip',?) WHERE id=?", (tip, task["id"]))
         db.execute("UPDATE runs SET status='succeeded',marker='workflow' WHERE id=?", (task["id"],))
+        if node["_collect"]:
+            value["event_id"] = seq
         votes = json.loads(entry["votes"]) + [dict(value, agent=task["participant_id"], text=reply)]
         if parallel:
             seats = json.loads(entry["members"])
@@ -1215,10 +1477,7 @@ class Workflows:
         db.execute("UPDATE workflow_entries SET votes=? WHERE id=?", (packed(votes), entry["id"]))
         if parallel:
             self.join_parallel(db, entry["id"])
-        elif (node["mode"] == "review_panel" and node.get("route_policy", "auto") == "auto"
-              and value["outcome"] == "changes_requested"):
-            self.advance(db, entry["id"], "changes_requested", vote=votes[-1])
-        elif entry["cursor"] + 1 < len(json.loads(entry["members"])):
+        elif entry["cursor"] + 1 < len(node["agents"]):
             db.execute("UPDATE workflow_entries SET cursor=cursor+1 WHERE id=?", (entry["id"],))
             self.enqueue(db, entry["id"])
         else:
@@ -1227,7 +1486,13 @@ class Workflows:
     def decide(self, db, eid):
         entry, _, _, node = self.context(db, eid)
         votes = json.loads(entry["votes"])
-        choice, reason = routing.decide(node, json.loads(entry["members"]), votes)
+        if node["_collect"]:
+            choice = next((v for v in votes if v["outcome"] == "refine"), None)
+            if not choice:
+                self.begin_review(db, entry, node)
+                return
+        else:
+            choice, reason = routing.decide(node, node["agents"], votes)
         if node["mode"] == "round_robin" and choice and choice["outcome"] == "refine":
             if node.get("max_rounds") is None or entry["round_no"] < node["max_rounds"]:
                 self.next_discussion_round(db, eid, votes)
@@ -1241,10 +1506,12 @@ class Workflows:
             db.execute("UPDATE workflow_entries SET route_state='awaiting_choice' WHERE id=?", (eid,))
             self.wait_human(db, eid, reason)
             return
+        if node.get("route_policy") == "reviewer" and not node["_reviewing"]:
+            choice = dict(choice, agent=None)  # The scheduler followed the only business wire.
         self.advance(db, eid, routing.vote_outcome(node, choice), vote=choice)
 
     def next_discussion_round(self, db, eid, votes):
-        proposal = "\n\n".join(v["proposal"] for v in votes if v["outcome"] == "refine")
+        proposal = "\n\n".join(dict.fromkeys(v["proposal"].strip() for v in votes if v["outcome"] == "refine"))
         db.execute("UPDATE workflow_entries SET round_no=round_no+1,proposal_version=proposal_version+1,proposal=?,cursor=0,votes='[]',"
                    "outcome=NULL,edge_id=NULL,route_reason=NULL,handoff=NULL,route_state=NULL,route_actor=NULL WHERE id=?",
                    (proposal, eid))
@@ -1275,7 +1542,7 @@ class Workflows:
                 self.wait_human(db, eid, f"并行结果尚未合并：{exc}。工作树已保留，可处理后重试合并。")
                 return
             db.execute("UPDATE workflow_entries SET merge_commit=? WHERE id=?", (tip, eid))
-            self.event(db, flow["room_id"], f"步骤「{node['name']}」并行工作树已合并：{tip}")
+            self.event(db, flow["room_id"], f"步骤「{node['name']}」并行工作树已合并并写回本地：{tip}")
         self.decide(db, eid)
 
     def advance(self, db, eid, outcome, *, vote=None, allow_extra_loop=False):
@@ -1306,6 +1573,8 @@ class Workflows:
             db.execute("UPDATE workflow_entries SET route_state='paused' WHERE id=?", (eid,))
             reason = ("已达到讨论轮次上限" if outcome == "round_limit" else
                       "出口「" + route["label"] + "」配置为暂停")
+            if outcome == "needs_human":
+                reason = vote.get("reason") or vote.get("handoff") or "需要补充信息或人工决策"
             self.wait_human(db, eid, reason)
             return
         edge = next(e for e in snap["graph"]["edges"] if e["id"] == edge_id)
@@ -1314,11 +1583,12 @@ class Workflows:
         if edge.get("loop") or bound is not None:
             if bound is not None and counts.get(edge["id"], 0) >= bound and not allow_extra_loop:
                 db.execute("UPDATE workflow_entries SET route_state='limited' WHERE id=?", (eid,))
-                self.wait_human(db, eid, f"已达到返工上限（{bound} 次）")
+                limit_name = "阶段推进" if outcome == "stage_passed" else "返工"
+                self.wait_human(db, eid, f"已达到{limit_name}上限（{bound} 次）")
                 return
             counts[edge["id"]] = counts.get(edge["id"], 0) + 1
         db.execute("UPDATE workflow_runs SET loop_counts=?,status='running',error=NULL WHERE id=?", (packed(counts), run["id"]))
-        votes = json.loads(entry["votes"])
+        votes = json.loads(entry["review_receipts"] or "[]") + json.loads(entry["votes"])
         report = "\n\n".join(v["text"] for v in votes) or entry["result"] or "人工选择 " + outcome
         db.execute("UPDATE workflow_entries SET status='completed',route_state='traversed',result=?,error=NULL WHERE id=?", (report, eid))
         target = snap["nodes"][edge["target"]]
@@ -1326,21 +1596,159 @@ class Workflows:
                    f" →「{target.get('name') or target['id']}」[{edge_id}]")
         self.enter(db, run["id"], edge["target"], eid)
 
+    def adopt_at_pause(self, db, rid, eid):
+        """Only an explicit pause, after the last worker exits, can switch snapshots."""
+        run = self.active(db, rid)
+        if not run or run["current_entry_id"] != eid or run["status"] != "waiting_human":
+            return
+        revision = self.saved_revision(db, rid)
+        if revision <= run["revision"]:
+            return
+        # A broken edit must never undo the stop or an interrupted worker's receipt.
+        db.execute("SAVEPOINT pause_draft")
+        try:
+            self.apply_draft(db, run, dict(entry_id=eid, revision=revision, run_revision=run["revision"]))
+        except (ApiError, ValueError, OSError) as exc:
+            db.execute("ROLLBACK TO pause_draft")
+            self.wait_human(db, eid, f"草稿未应用，已暂停在 v{run['revision']}。草稿 v{revision}：{exc}")
+        finally:
+            db.execute("RELEASE pause_draft")
+
+    def apply_draft(self, db, run, data):
+        """Adopt a saved graph at a pause. No task may be dispatched by this action."""
+        from backend.framework import require_writer_exit
+        rid, wid, eid = run["room_id"], run["id"], run["current_entry_id"]
+        if any(type(data.get(k)) is not int or data[k] < 1 for k in ("revision", "run_revision")):
+            raise ApiError(400, "需要草稿版本和当前运行版本")
+        if run["status"] != "waiting_human" or type(data.get("entry_id")) is not int or data["entry_id"] != eid:
+            raise ApiError(409, "请暂停并等待当前步骤停止，刷新后再应用草稿")
+        draft = self.draft(db, rid)
+        if run["revision"] != data["run_revision"] or draft["revision"] != data["revision"]:
+            raise ApiError(409, "草稿或运行版本已变化，请刷新后核对")
+        if draft["revision"] == run["revision"]:
+            raise ApiError(409, "本次运行已使用该草稿版本")
+        require_writer_exit(db, rid)
+        tasks = db.execute("SELECT r.id,r.status FROM runs r JOIN workflow_entries e ON e.id=r.workflow_entry_id "
+                           "WHERE e.workflow_run_id=?", (wid,))
+        if any(t["id"] in self.s.active or t["status"] in ("running", "queued", "stopping", "waiting_user") for t in tasks):
+            raise ApiError(409, "当前运行仍有未退出的任务，请等待")
+        entry = db.execute("SELECT * FROM workflow_entries WHERE id=? AND workflow_run_id=?", (eid, wid)).fetchone()
+        if not entry or entry["status"] != "waiting_human":
+            raise ApiError(409, "当前步骤已变化，请刷新后再应用")
+        old = json.loads(run["snapshot"])
+        room = self.s.find(db, rid)
+        check, snap = self.compile(db, room, draft["graph"])
+        if not check["valid"]:
+            raise ApiError(400, "工作流校验失败：" + "；".join(e["message"] for e in check["errors"][:3]))
+        if snap["project_id"] != old["project_id"] or Path(snap["project_path"]) != Path(old["project_path"]):
+            raise ApiError(409, "运行项目或工作目录已变化，不能沿用原任务")
+        nid = entry["node_id"]
+        node = snap["nodes"].get(nid)
+        if not node or node["mode"] in ("start", "end"):
+            raise ApiError(409, "草稿需要保留当前步骤「" + old["nodes"][nid]["name"] + "」才能接续")
+        # Keep the launch context, including the original supplement boundary.
+        for field in ("input", "input_cutoff", "start_request", "skill_injections"):
+            if field in old:
+                snap[field] = old[field]
+
+        def definition(version, *, ignore_reviewer=False):
+            block = version["nodes"][nid]
+            ignored = {"position", "size", "updated_at", "revision"}
+            if ignore_reviewer:
+                ignored.update(("route_policy", "route_agent"))
+                # A stock module's routing instructions changed with the protocol.
+                raw = next(n for n in version["graph"]["nodes"] if n["id"] == nid)
+                if block.get("module") == "review" and not block.get("customized") and "prompt" not in raw:
+                    ignored.add("prompt")
+            settings = {k: v for k, v in block.items() if k not in ignored}
+            choices = [{k: v for k, v in c.items() if k != "target_name"} for c in routing.routes(version, block)]
+            return settings, choices
+
+        changed = definition(old) != definition(snap)
+        reports = None
+        if changed:
+            if entry["base_commit"] or db.execute(
+                    "SELECT 1 FROM runs WHERE workflow_entry_id=? AND status='needs_review' "
+                    "UNION ALL SELECT 1 FROM workflow_calls WHERE entry_id=? AND status='started'", (eid, eid)).fetchone():
+                raise ApiError(409, "当前块有未交接的工作树或工具调用，请先继续原块核对结果")
+            if node.get("exclude_previous_writer"):
+                writers = self.previous_writers(db, wid)
+                if (not set(node["agents"]) - writers or
+                        node.get("route_policy") == "reviewer" and node.get("route_agent") in writers):
+                    raise ApiError(409, "排除写入者后没有可用审查席位")
+            if (node["mode"] == "review_panel" and node["route_policy"] == "reviewer"
+                    and old["nodes"][nid].get("route_policy") != "manual"
+                    and (entry["route_state"] == "awaiting_choice" or entry["review_receipts"] is not None)
+                    and definition(old, ignore_reviewer=True) == definition(snap, ignore_reviewer=True)):
+                # Never count a former vote as a decision under a new reviewer.
+                reports = json.loads(entry["review_receipts"] or entry["votes"])
+                if entry["review_receipts"] is None:
+                    for report in reports:
+                        report.pop("event_id", None)
+        # Never reinterpret past results against renamed, rerouted or removed nodes.
+        history = snap["entry_history"] = old.get("entry_history", {})
+        for record in db.execute("SELECT id,node_id FROM workflow_entries WHERE workflow_run_id=?", (wid,)):
+            key = str(record["id"])
+            if key in history or record["id"] == eid and not changed:
+                continue
+            prior = old["nodes"][record["node_id"]]
+            history[key] = dict(id=prior["id"], name=prior["name"], mode=prior["mode"],
+                                route_policy=prior.get("route_policy"), route_agent=prior.get("route_agent"),
+                                revision=run["revision"], routes=routing.routes(old, prior))
+        def edges(version):
+            return {e["id"]: (e["source"], e["outcome"], e.get("target")) for e in version["graph"]["edges"]}
+        before, after = edges(old), edges(snap)
+        counts = {key: n for key, n in json.loads(run["loop_counts"]).items()
+                  if key in after and before.get(key) == after[key]}
+        db.execute("UPDATE workflow_runs SET revision=?,snapshot=?,loop_counts=? WHERE id=?",
+                   (draft["revision"], packed(snap), packed(counts), wid))
+        if changed:
+            # A fresh visit invalidates stale buttons and ballots. Keep previous
+            # execution records and the actual upstream handoff, never old votes.
+            db.execute("UPDATE workflow_entries SET status='cancelled',error='已按新草稿重新配置' WHERE id=?", (eid,))
+            previous = db.execute("SELECT max(id) FROM workflow_entries WHERE workflow_run_id=? AND status='completed'",
+                                  (wid,)).fetchone()[0]
+            inputs = [i for i in json.loads(entry["inputs"])
+                      if i.get("node_id") not in old["nodes"][nid].get("inputs", [])]
+            self.enter(db, wid, nid, previous, paused_inputs=inputs)
+            if reports is not None:
+                current = self.get(db, rid, wid)["current_entry_id"]
+                seats = db.execute("SELECT members FROM workflow_entries WHERE id=?", (current,)).fetchone()[0]
+                needed = set(json.loads(seats)) - {node["route_agent"]}
+                if needed <= {r["agent"] for r in reports}:
+                    db.execute("UPDATE workflow_entries SET review_receipts=? WHERE id=?", (packed(reports), current))
+        elif (run["error"] or "").startswith("草稿未应用"):
+            self.wait_human(db, eid, workflow_status.DRAFT_READY)
+        self.event(db, rid, f"已应用草稿 v{draft['revision']}，当前步骤「{node['name']}」保持暂停")
+        current = self.get(db, rid, wid)
+        return dict(id=wid, workflow_id=run["workflow_id"], current_entry_id=current["current_entry_id"],
+                    revision=current["revision"], status=current["status"], action="apply_draft", accepted=True)
+
     def action(self, db, rid, wid, data):
         following = data.get("action") == "followup"
-        fields(data, ("request_id", "entry_id", "action", "target", "node_id", "note") if following else
-                     ("request_id", "entry_id", "action", "outcome", "edge_id", "note", "calls"))
+        applying = data.get("action") == "apply_draft"
+        if applying:
+            fields(data, ("request_id", "entry_id", "action", "revision", "run_revision"))
+        elif following:
+            fields(data, ("request_id", "entry_id", "action", "target", "node_id", "note"))
+        else:
+            fields(data, ("request_id", "entry_id", "action", "outcome", "edge_id", "note", "calls"))
         if data.get("action") != "select" and ("edge_id" in data or "outcome" in data):
             raise ApiError(400, "只有选择出口时可以提交连线或出口")
         key = data.get("request_id")
         if not isinstance(key, str) or not 1 <= len(key) <= 128:
             raise ApiError(400, "操作需要 request_id")
+        run = self.get(db, rid, wid)
         prior = db.execute("SELECT * FROM workflow_actions WHERE workflow_run_id=? AND request_id=?", (wid, key)).fetchone()
         if prior:
             if prior["body"] != packed(data):
                 raise ApiError(409, "同一 request_id 的内容不能改变")
             return json.loads(prior["response"])
-        run = self.get(db, rid, wid)
+        if applying:
+            response = self.apply_draft(db, run, data)
+            db.execute("INSERT INTO workflow_actions(workflow_run_id,request_id,body,response) VALUES(?,?,?,?)",
+                       (wid, key, packed(data), packed(response)))
+            return response
         if following:
             latest = self.completed(db, self.s.find(db, rid))
             if not latest or latest["id"] != wid or type(data.get("entry_id")) is not int or data["entry_id"] != run["current_entry_id"]:
@@ -1387,6 +1795,7 @@ class Workflows:
                 db.execute("UPDATE workflow_runs SET status='stopping',error='正在等待原生任务退出' WHERE id=?", (wid,))
             else:
                 self.wait_human(db, eid, "用户暂停")
+                self.adopt_at_pause(db, rid, eid)
         else:
             if action in ("select", "retry", "resume", "acknowledge"):
                 from backend.framework import require_writer_exit
@@ -1432,7 +1841,9 @@ class Workflows:
                         choice = routing.resolve(node["_routes"], data.get("outcome"), data.get("edge_id"))
                     except ValueError as exc:
                         raise ApiError(400, str(exc)) from None
-                    support = routing.supporting_votes(node, json.loads(entry["votes"]), choice["outcome"], choice["edge_id"])
+                    # A receipt or agreement about a proposal cannot endorse a human-selected wire.
+                    support = [] if node["_collect"] else routing.supporting_votes(
+                        node, json.loads(entry["votes"]), choice["outcome"], choice["edge_id"])
                     handoff = note or (routing.joint_choice(support).get("handoff") if support else None)
                     self.event(db, rid, f"人工选择「{choice['label']}」→「{choice['target_name']}」 " + note)
                     self.advance(db, eid, choice["outcome"],
@@ -1440,7 +1851,7 @@ class Workflows:
                 elif action in ("retry", "resume") and (node["mode"] != "human" or limited):
                     if entry["route_state"] == "awaiting_choice":
                         raise ApiError(409, "本步骤已执行，请直接选择下一条连线")
-                    if not limited and entry["cursor"] >= len(json.loads(entry["members"])):
+                    if not limited and entry["cursor"] >= len(node["agents"]):
                         raise ApiError(409, "当前步骤没有可重试的席位，请人工选择出口，或结束本次运行并调整席位后重新启动")
                     db.execute("UPDATE workflow_runs SET status='running',error=NULL WHERE id=?", (wid,))
                     if limited:
@@ -1527,7 +1938,7 @@ class Workflows:
                 if method == "POST":
                     return 201, self.start(db, room, data)
                 if method == "GET":
-                    return 200, dict(runs=[dict(r) for r in db.execute(
+                    return 200, dict(runs=[dict(r, wait_reason=workflow_status.wait_reason(db, r)) for r in db.execute(
                         "SELECT r.id,s.id AS workflow_id,r.revision,r.status,r.current_entry_id,r.error,r.created_at "
                         "FROM workflow_runs r JOIN workflow_sessions s USING(room_id) WHERE r.room_id=? ORDER BY r.id DESC", (rid,))])
             if len(tail) >= 2 and tail[0] == "runs" and tail[1].isdigit():

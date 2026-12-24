@@ -25,7 +25,7 @@ GROUPS = {
         "native_approval": "等待原生确认", "native_approval_answer": "原生确认答复",
         "tool_failed": "工具失败或拒绝", "tool_finished": "工具返回", "tool_repeated": "同一工具连续失败",
         "member_takeover": "候补已接手", "merge_conflict": "合并冲突",
-        "undelivered_supplements": "仍有补充待送达", "supplement_delivered": "补充已送达",
+        "undelivered_supplements": "仍有补充待送达", "supplement_delivered": "补充已加入请求",
         "round_started": "新讨论轮次", "discussion_repeated": "连续重复修订",
         "user_reject": "用户驳回方案", "stage_advance": "手动推进阶段", "workflow_followup": "接续工作流",
         "question_deferred": "问题留待决定", "review_decision": "用户处理审查结果",
@@ -40,6 +40,7 @@ GROUPS = {
         "agent_recovered": "故障后再次执行成功", "fallback_exhausted": "候补失败且无人接替",
     },
     "entry": {"node_entered": "进入步骤", "node_completed": "步骤完成", "review_approved": "审查通过",
+              "stage_passed": "阶段通过",
               "review_changes": "审查打回", "rework_repeated": "连续返工", "consensus": "讨论达成共识",
               "round_limit": "达到讨论上限", "parallel_join": "并行合并完成", "human_gate": "人工确认门已处理"},
     "flow": {"workflow_started": "工作流启动", "workflow_resumed": "工作流继续",
@@ -411,17 +412,21 @@ def describe(db, q):
             if entry["event_id"]:
                 event["message_id"] = entry["event_id"]
                 event["text"] += f" · 参见发言 #{entry['event_id']}"
-            if entry["mode"] == "review_panel":
+            delegated = entry["review_receipts"] is not None
+            if entry["mode"] == "review_panel" or delegated:
                 votes = json.loads(entry["votes"])
-                if status=="approved" and votes and len(votes)==len(json.loads(entry["members"])) and all(
+                expected = 1 if delegated else len(json.loads(entry["members"]))
+                if status=="approved" and votes and len(votes)==expected and all(
                         vote.get("outcome")=="approved" for vote in votes):
                     kinds.add("review_approved")
+                if status == "stage_passed":
+                    kinds.add("stage_passed")
                 if status=="changes_requested":
                     kinds.add("review_changes")
-            elif entry["mode"] == "human":
+            if entry["mode"] == "human":
                 kinds.add("human_gate")
             elif entry["mode"] == "round_robin":
-                kinds.add(status)
+                kinds.add("consensus" if delegated else status)
             if entry["merge_commit"]:
                 kinds.add("parallel_join")
             if "review_changes" in kinds:
@@ -558,7 +563,8 @@ def clock(service, db, room, rule, cfg, now):
         if kind == "review_stale":
             if not flow or not db.execute("SELECT 1 FROM runs r JOIN workflow_entries e ON e.id=r.workflow_entry_id "
                                          "JOIN workflow_runs w ON w.id=e.workflow_run_id WHERE e.id=? "
-                                         "AND json_extract(w.snapshot, '$.nodes.\"' || e.node_id || '\".mode')='review_panel' "
+                                         "AND (e.review_receipts IS NOT NULL OR "
+                                         "json_extract(w.snapshot, '$.nodes.\"' || e.node_id || '\".mode')='review_panel') "
                                          "AND r.status='running'", (flow["id"],)).fetchone():
                 return
             prefix = f"{flow['id']}:"

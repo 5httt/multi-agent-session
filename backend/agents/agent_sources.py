@@ -11,6 +11,7 @@ import sys
 import threading
 import tomllib
 import uuid
+from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -128,8 +129,7 @@ def discovered(work=None, directory=None):
     if path := shutil.which("kimi", path=search_path):
         found.append(dict(kind="acp", runner="acp", name="Kimi Code", path=str(Path(path).resolve()),
                           status="unverified", runnable=False, detail="使用 kimi acp 接入。"))
-    if path := shutil.which("dsh", path=search_path):
-        found.append(dict(kind="cli", runner="custom_cli", name="DeepSeek Harness", adapter="dsh", path=path))
+    found.extend(installations.harness_candidates(directory, search_path))
     for commands, title in ((("deepseek", "deepseek-tui"), "DeepSeek TUI"),
                             (("tutti-agent",), "Tutti Agent")):
         for name in commands:
@@ -370,8 +370,12 @@ class Sources:
                 if login["cli_status"] == "blocked" and status == "logged_in":
                     status = "quota_exhausted" if client == "antigravity" else "blocked"
                 result.update(models=info["models"], status="logging_in" if login["login_pending"] else status,
-                              detail=login.get("login_error") or login.get("cli_detail"))
-            if result["status"] not in ("logged_in", "quota_exhausted"):
+                              detail=login.get("login_error") or info.get("catalog_error") or login.get("cli_detail"),
+                              catalog_pending=bool(info.get("catalog_pending")), catalog_stale=bool(info.get("catalog_stale")))
+                if client == "antigravity":
+                    result["dispatch_ready"] = antigravity.can_dispatch(info["login"], login["cli_status"],
+                                                                         info["installed"], login["login_pending"])
+            if result["status"] not in ("logged_in", "quota_exhausted") and not result.get("catalog_stale"):
                 result["models"] = {}
         return result
 
@@ -382,8 +386,9 @@ class Sources:
         runner = agent["runner"]
         if agent["source_kind"] == "custom_cli":
             adapter = src.get("adapter")
-            title = {"pi":"Pi", "opencode":"OpenCode", "qwen":"Qwen Code", "aider":"Aider",
-                     "dsh":"DeepSeek Harness"}.get(adapter)
+            title = {"pi":"Pi", "opencode":"OpenCode", "qwen":"Qwen Code", "aider":"Aider"}.get(adapter)
+            if adapter == "dsh":
+                title = installations.harness_name((src.get("command") or ["dsh"])[0])
             return dict(client_id=agent["id"], client_name=title or agent["name"], login_account_id=None)
         if agent["source_kind"] == "acp":
             return dict(client_id=agent["id"], client_name=agent["name"], login_account_id=None)
@@ -437,6 +442,7 @@ class Sources:
         favorites = dict(self.db.execute("SELECT model,alias FROM model_aliases WHERE agent_id=?", (aid,)))
         result = dict(agent_id=aid, favorites=favorites, **self.identity(a))
         driver = installations.catalog_driver(a)
+        desktop = driver == "acp" and installations.is_workbuddy(src.get("command") or [])
         if pid := config.get("provider_id"):
             p = self.one("providers", pid)
             if driver == "pi":
@@ -457,6 +463,7 @@ class Sources:
                 return dict(result, model_options=result["models"])
             available = account["status"] in ("logged_in", "quota_exhausted")
             result.update(source="account", models=account["models"], login_status=account["status"],
+                          catalog_pending=account.get("catalog_pending", False), catalog_stale=account.get("catalog_stale", False),
                           status=("ready" if account["models"] else "unavailable") if available else account["status"])
         elif driver:
             cached = src.get("local_catalog", {})
@@ -471,6 +478,10 @@ class Sources:
                           auth_methods=methods, login_agent_id=aid, login_url=self.local_login_urls.get(aid),
                           login_status="logging_in" if aid in self.local_logins else cached.get("dispatch_status") or cached.get("login_status", "unknown"),
                           login_error=cached.get("login_error") or cached.get("dispatch_error"))
+            if desktop:
+                result["catalog_stale"] = (not result["models"] or set(result["models"]) <= installations.WORKBUDDY_TIERS
+                                           or bool(cached.get("catalog_error")) or result["login_status"] == "needs_login")
+                result["catalog_error"] = cached.get("catalog_error")
             if driver == "pi" and result["login_status"] in ("unknown","needs_login"):
                 result["login_status"] = "select_api"
             if driver == "dsh" and result["login_status"] == "unknown":
@@ -482,9 +493,16 @@ class Sources:
         options = runner_catalog.model_options(result["models"])
         cached = {} if config.get("provider_id") else src.get("local_catalog", {})
         labels = cached.get("model_labels", {})
+        names = Counter(labels.values()) if desktop else None
         for opt in options:
             if labels.get(opt["id"]) and labels[opt["id"]] != opt["id"]:
                 opt["name"] = labels[opt["id"]]
+            if desktop:
+                label = labels.get(opt["id"]) or opt["id"]
+                if opt["id"] in installations.WORKBUDDY_TIERS:
+                    opt["name"] = "自动路由 · " + label
+                elif names[label] > 1:
+                    opt["name"] = f"{label} ({opt['id']})"
             if group := cached.get("model_providers", {}).get(opt["id"]):
                 opt["provider"] = group
             elif driver in ("pi", "opencode", "dsh") and not config.get("provider_id") and "/" in opt["id"]:
@@ -856,7 +874,7 @@ class Sources:
         methods = catalog["auth_methods"] or []
         status = catalog["login_status"]
         response = dict(login=status, login_pending=status == "logging_in", methods=methods,
-                        login_url=catalog["login_url"], detail=catalog["login_error"])
+                        login_url=catalog["login_url"], detail=catalog["login_error"] or catalog.get("catalog_error"))
         if not start or response["login_pending"]:
             return response
         if not method_id and len(methods) == 1:
@@ -1000,6 +1018,7 @@ class Sources:
                         catalog = self.agent_catalog(agent["id"])
                         groups.append(dict(client_id=agent["id"], client_name=catalog["client_name"], agent_id=agent["id"],
                                            account_ids=[], login_status=catalog["login_status"], login_url=catalog.get("login_url"),
+                                           catalog_stale=catalog.get("catalog_stale", False),
                                            source=catalog["source"], provider_id=catalog.get("provider_id"),
                                            can_refresh_models=bool(catalog.get("can_refresh_models"))))
                     return 200, {"accounts": accounts, "clients": groups}

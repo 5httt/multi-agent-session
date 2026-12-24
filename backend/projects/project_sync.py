@@ -138,6 +138,8 @@ def sync_member(work, actor, servers, installation, previous):
 
 
 def readiness(installation, trust):
+    if installation["installed"] and installation.get("catalog_pending") and installation["login"] == "unknown":
+        return "unknown", "正在检查本机客户端"
     if not installation["installed"] or not installation["version"]:
         return "failed", "找不到可执行的 CLI 或无法读取版本"
     if installation["login"] == "needs_login":

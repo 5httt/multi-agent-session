@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.agents import dsh, local_agents
+from backend.agents import agent_sources, dsh, installations, local_agents
 from backend.agents.installations import BUNDLED_WORKBUDDY
 from tests.test_framework import FrameworkFixture
 
@@ -60,7 +60,18 @@ elif kind == "dsh":
             emit(workbench="dsh", type="done", text="[[LIST_MESSAGES 1]]")
 elif kind == "pi" and "rpc" in args:
     request = json.loads(sys.stdin.readline())
-    emit(id=request["id"], success=True, data=dict(models=[dict(provider="team", id="chat")]))
+    if request["type"] == "prompt":
+        assert "say which model" in request["message"]
+        emit(type="extension_ui_request", id="ui", method="select")
+        assert json.loads(sys.stdin.readline()) == dict(type="extension_ui_response", id="ui", cancelled=True)
+        text = kind + " " + args[args.index("--model")+1]
+        emit(type="message_end", message=dict(role="assistant", content=[dict(type="text", text=text)]))
+        emit(type="agent_end")
+        emit(type="response", command="prompt", id=request["id"], success=True)
+    else:
+        assert request["type"] == "get_available_models"
+        emit(type="response", command=request["type"], id=request["id"], success=True,
+             data=dict(models=[dict(provider="team", id="chat")]))
 elif kind == "pi" and args[0] == "auth":
     emit(status="ready", authType="api_key")
 elif kind == "opencode" and args[0] == "models":
@@ -80,6 +91,64 @@ else:
 
 
 class ClientImportTests(FrameworkFixture, unittest.TestCase):
+    def harness_desktops(self):
+        drive = self.root.resolve() / "安装位置 D"
+        paths = {}
+        for short, title, command in (("dsh", "DeepSeek Harness", "dsh.cmd"),
+                                      ("DSHU", "DeepSeek Harness Uncensored", "dsh-uncensored.cmd")):
+            home = drive / short
+            cli = home / "resources/runtime/cli/bin" / command
+            cli.parent.mkdir(parents=True)
+            (home / (title + ".exe")).touch()
+            (home / "resources/app.asar").touch()
+            cli.touch()
+            paths[cli] = f"{title} ({short.upper()})"
+        return drive, paths
+
+    def test_harness_desktops_import_separately_from_drive_and_install_folders(self):
+        self.use_http()
+        drive, paths = self.harness_desktops()
+
+        def scan(directory):
+            return self.api("POST", "/api/agents/discover", {"directory": str(directory)})["profiles"]
+
+        items = scan(drive)
+        self.assertEqual({Path(i["path"]): i["name"] for i in items}, paths)
+        ids = {}
+        for row in items:
+            path = Path(row["path"])
+            self.assertEqual(row["kind"], "cli")
+            self.assertEqual(row["adapter"], "dsh")
+            self.assertEqual([i["candidate_id"] for i in scan(path.parents[4])], [row["candidate_id"]])
+            created = self.api("POST", "/api/agents/import",
+                               dict(directory=str(drive), candidate_id=row["candidate_id"]))
+            self.assertEqual(created["source_config"]["command"], [str(path)])
+            self.assertEqual(created["source_config"]["adapter"], "dsh")
+            ids[created["id"]] = paths[path]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual({i["agent_id"]: i["name"] for i in scan(drive)}, ids)
+        accounts = self.api("GET", "/api/accounts")["clients"]
+        self.assertEqual({c["agent_id"]: c["client_name"] for c in accounts if c.get("agent_id") in ids}, ids)
+
+        # A partial installation must not launch its GUI or import a stale command.
+        (drive / "DSHU/resources/app.asar").unlink()
+        self.assertFalse(any(i["kind"] == "cli" for i in scan(drive / "DSHU")))
+
+    def test_harness_automatic_scan_preserves_standalone_and_deduplicates_desktop(self):
+        drive, paths = self.harness_desktops()
+        npm = drive / "npm/dsh.cmd"
+        npm.parent.mkdir()
+        npm.touch()
+        locations = [drive / "dsh", drive / "dsh/DeepSeek Harness.exe",
+                     drive / "DSHU/DeepSeek Harness Uncensored.exe"]
+        with patch.object(installations, "_windows_app_paths", return_value=locations), \
+             patch.object(installations, "windows_workbuddy", return_value=[]), \
+             patch.object(agent_sources.runner_catalog, "local_profiles", return_value=[]), \
+             patch.object(installations.shutil, "which", side_effect=lambda name, **kw: str(npm) if name == "dsh" else None):
+            rows = [r for r in agent_sources.discovered() if r.get("adapter") == "dsh"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({Path(i["path"]): i["name"] for i in rows}, {**paths, npm: "DeepSeek Harness"})
+
     def test_dsh_rejects_incomplete_foreign_or_failed_turns(self):
         sid = "session-12345678-1234-1234-1234-123456789abc"
         source = dict(kind="custom_cli", adapter="dsh", command=["dsh"])

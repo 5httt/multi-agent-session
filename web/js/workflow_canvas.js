@@ -18,6 +18,7 @@ import {
   openModal,
   state,
   toast,
+  waitReasonHtml,
 } from './state.js';
 
 let hooks = {
@@ -37,6 +38,9 @@ export const BUILTIN_OUTPUT_LABELS = {
   approved: '通过',
   rejected: '否决',
   changes_requested: '打回修改',
+  stage_passed: '阶段通过',
+  design_conflict: '方案分歧',
+  needs_human: '等待人工',
 };
 
 const MODE_ACCENT = {
@@ -87,6 +91,8 @@ const wf = {
   refreshSerial: 0,
   startRetry: null,
   actionRetries: new Map(),
+  actionNote: null,
+  applyingDraft: null,
   busyAction: false,
   creatingNew: false,
 };
@@ -139,10 +145,13 @@ export function initWorkflowCanvas(callbacks = {}) {
 }
 
 export function getActiveWorkflowRun() {
-  if (wf.runState && ['running', 'waiting_human', 'stopping'].includes(wf.runState.status)) {
-    return wf.runState;
-  }
-  return wf.runs.find((r) => ['running', 'waiting_human', 'stopping'].includes(r.status)) || null;
+  // The list has no entries to determine whether the live seat can resume while inspecting history.
+  const active = r => ['running', 'waiting_human', 'stopping'].includes(r?.status);
+  return [wf.runState, wf.overviewRun].find(active) || wf.runs.find(active) || null;
+}
+
+function waitingTone(reason) {
+  return reason?.severity === 'error' ? 'err' : reason?.severity === 'info' ? 'blue' : 'warn';
 }
 
 export function updateWorkflowModeBadge() {
@@ -152,13 +161,17 @@ export function updateWorkflowModeBadge() {
     badge.hidden = true;
     return;
   }
-  const status = getActiveWorkflowRun()?.status || state.stageActions?.workflow_status;
+  const run = getActiveWorkflowRun();
+  const status = run?.status || state.stageActions?.workflow_status;
+  badge.title = '';
   if (['running', 'waiting_human', 'stopping'].includes(status) ||
       (!status && (state.chatData?.chat?.phase === 'workflow' || state.stageActions?.phase === 'workflow'))) {
     badge.hidden = false;
     if (status === 'waiting_human') {
-      badge.className = 'ws-mode-badge warn';
-      badge.textContent = '待人工';
+      const reason = run?.wait_reason || state.stageActions?.wait_reason;
+      badge.className = reason?.severity === 'error' ? 'ws-mode-badge err' : 'ws-mode-badge warn';
+      badge.textContent = reason?.label || '待人工';
+      badge.title = [reason?.message, reason?.action].filter(Boolean).join(' ');
     } else if (status === 'stopping') {
       badge.className = 'ws-mode-badge warn';
       badge.textContent = '停止中';
@@ -260,11 +273,12 @@ export function ensureEditableSeatOverrides(rawNode, modulesById) {
 }
 
 const ROUTE_POLICIES = {
-  auto: '自动选择', designated: '指定席位', consensus: '全员一致', majority: '多数票', manual: '由我选择',
+  reviewer: '审查人选线', manual: '由我选择', auto: '成员选线（旧版）',
+  designated: '指定执行席位', consensus: '全员一致', majority: '多数票',
 };
 
 function policyOptions(mode) {
-  return mode === 'human' ? ['manual'] : mode === 'single' ? ['auto', 'manual'] : Object.keys(ROUTE_POLICIES);
+  return mode === 'human' ? ['manual'] : mode === 'single' ? ['reviewer', 'manual', 'auto'] : Object.keys(ROUTE_POLICIES);
 }
 
 function requiredOutputs(node) {
@@ -473,8 +487,8 @@ export function resolveDisplayNode(raw, modulesById) {
   merged.output_labels = labels;
   merged.output_conditions = Object.fromEntries(Object.entries(merged.output_conditions || {})
     .filter(([out, value]) => merged.outputs.includes(out) && value));
-  merged.route_policy = merged.mode === 'human' ? 'manual' : merged.route_policy || 'auto';
-  if (merged.route_policy !== 'designated') delete merged.route_agent;
+  merged.route_policy = merged.mode === 'human' ? 'manual' : merged.route_policy || 'reviewer';
+  if (!['designated','reviewer'].includes(merged.route_policy)) delete merged.route_agent;
   return merged;
 }
 
@@ -987,7 +1001,7 @@ export function buildModulePayloadFromNode(rawNode, modulesById, customName, { i
     output_labels: outputLabels,
     output_conditions: { ...disp.output_conditions },
     route_policy: disp.route_policy === 'designated' && !includeSeats ? 'auto' : disp.route_policy,
-    ...(includeSeats && disp.route_policy === 'designated' ? {route_agent:disp.route_agent} : {}),
+    ...(includeSeats && disp.route_agent && ['designated','reviewer'].includes(disp.route_policy) ? {route_agent:disp.route_agent} : {}),
     pause_outputs: (disp.pause_outputs || []).filter((o) => outputs.includes(o)),
   };
   if (includeSeats && savedAgents.length) {
@@ -1049,7 +1063,9 @@ export function resetWorkflowForChat(cid) {
   wf.expandedSeats.clear();
   wf.startRetry = null;
   wf.actionRetries.clear();
+  wf.actionNote = null;
   wf.busyAction = false;
+  wf.applyingDraft = null;
   updateWorkflowModeBadge();
   if (cid) void loadWorkflowForChat(cid, { quiet: state.workspaceMode !== 'workflow' });
 }
@@ -1194,6 +1210,8 @@ function markDraftDirty({ validateSoon = true } = {}) {
   if (!wf.dirty) {
     const tag = $('workflow-workspace')?.querySelector('.wf-ver-tag');
     if (tag) tag.textContent = `草稿 v${wf.draftRevision} · 未保存`;
+    const apply = $('workflow-workspace')?.querySelector('#wf-btn-apply');
+    if (apply && !wf.conflictMsg && !wf.busyAction && !wf.applyingDraft) apply.disabled = false;
   }
   ++wf.editSerial;
   wf.dirty = true;
@@ -1256,15 +1274,22 @@ async function saveDraft({ silent = false } = {}) {
       return false;
     }
     wf.savedGraph = res.graph;
+    if (!silent) void hooks.onRefreshChat();
     if (wf.editSerial !== editSerial) {
       toast('已保存，后续修改尚未保存');
       renderWorkflowWorkspace({ fromPoll: true });
       return false;
     }
     wf.dirty = false;
-    if (!silent) toast(`已保存草稿 v${res.revision}`);
     renderWorkflowWorkspace({ fromPoll: true });
-    await validateDraft({ silent: true });
+    const check = await validateDraft({ silent: true });
+    if (!silent && wf.draftGraph === draftGraph && !wf.dirty && wf.draftRevision === res.revision) {
+      const live = getActiveWorkflowRun();
+      const hint = check && !check.valid ? '请修正画布中的错误后再启动' :
+        live?.status === 'running' || live?.status === 'stopping' ? '手动暂停后应用' :
+        live ? '可应用到本次运行' : '全群新任务将使用此版本';
+      toast(`已保存草稿 v${res.revision}，${hint}`);
+    }
     return wf.draftGraph === draftGraph && !wf.dirty;
   } catch (err) {
     if (wf.draftGraph !== draftGraph || wf.draftRevision !== draftRevision) return false;
@@ -1274,6 +1299,28 @@ async function saveDraft({ silent = false } = {}) {
       toast('保存草稿失败：' + err.message);
     }
     return false;
+  }
+}
+
+async function applyDraftToPausedRun(run) {
+  const cid = state.activeChatId;
+  if (!cid || wf.chatId !== cid || !run || run.status !== 'waiting_human' ||
+      wf.busyAction || wf.applyingDraft || wf.conflictMsg) return;
+  const graph = wf.draftGraph;
+  wf.applyingDraft = graph;
+  try {
+    if (wf.dirty && !await saveDraft({ silent: true })) return;
+    if (state.activeChatId !== cid || wf.chatId !== cid || wf.draftGraph !== graph || wf.dirty ||
+        wf.runState?.id !== run.id || wf.runState?.current_entry_id !== run.current_entry_id ||
+        wf.runState?.revision !== run.revision || wf.runState?.status !== 'waiting_human') return;
+    await submitWorkflowAction({
+      action: 'apply_draft', revision: wf.draftRevision, run_revision: run.revision,
+    }, run);
+  } finally {
+    if (wf.applyingDraft === graph) {
+      wf.applyingDraft = null;
+      renderWorkflowWorkspace({ fromPoll: true });
+    }
   }
 }
 
@@ -1313,6 +1360,7 @@ async function applySavedWorkflow(tplSummary) {
     wf.applyNotice = hints.length ? `已载入「${tplSummary.name}」：${hints.join('，')}` : '';
     closeModal();
     toast(wf.applyNotice || `已载入工作流「${tplSummary.name}」`);
+    void hooks.onRefreshChat();
     await validateDraft({ silent: true });
     if (wf.draftGraph !== nextGraph || wf.editSerial !== editSerial) return;
     fitCanvasToGraph();
@@ -1398,6 +1446,7 @@ async function createNewWorkflow() {
     if (editSerial !== wf.editSerial) return showDraftConflict();
     wf.draftRevision = draftRes.revision;
     wf.savedGraph = draftRes.graph;
+    void hooks.onRefreshChat();
     wf.draftGraph = normalizeGraph(draftRes.graph);
     wf.activeTemplateMeta = null;
     wf.dirty = false;
@@ -1734,7 +1783,7 @@ function openSaveNodeAsModuleModal(rawNode) {
       ${
         hasSeatConfig
           ? `<label class="clean-check">
-              <input id="wfsavemod-seats" type="checkbox" ${hasSeatOverrides || disp.route_policy === 'designated' ? 'checked' : ''} />
+              <input id="wfsavemod-seats" type="checkbox" ${hasSeatOverrides || disp.route_agent ? 'checked' : ''} />
               <span>同时保留席位分工和阶段角色卡（${disp.agents.map((s) => '@' + escapeHtml(s)).join('、')}）</span>
             </label>`
           : ''
@@ -1781,6 +1830,10 @@ function openSaveNodeAsModuleModal(rawNode) {
 function routeEditorHtml(node, {graph, readonly = false, prefix = 'wfi'} = {}) {
   const disabled = readonly ? 'disabled' : '';
   const policies = policyOptions(node.mode);
+  const reviewer = state.discussion?.assignments?.review;
+  const seats = (state.chatData?.participants || []).map(p => p.id);
+  const routes = node.outputs.filter(out => node.mode !== 'round_robin' || out !== 'round_limit')
+    .reduce((n, out) => n + Math.max(1, outputEdges(graph, node.id, out).length), 0);
   return `<div class="wf-ins-section wf-route-editor">
     <div class="ins-row"><strong>出口与去向</strong>
       ${readonly ? '' : `<button type="button" class="link-btn" id="${prefix}-add-output">＋ 新建出口</button>`}
@@ -1792,6 +1845,17 @@ function routeEditorHtml(node, {graph, readonly = false, prefix = 'wfi'} = {}) {
           ${p === 'designated' && !node.agents.length ? 'disabled' : ''}>${ROUTE_POLICIES[p]}</option>`).join('')}
       </select>
     </div>
+    ${node.route_policy === 'reviewer' ? graph && routes === 1
+      ? '<span class="card-actor-role">唯一去向自动交接</span>'
+      : `<div class="ins-row">
+        <label class="ins-label" for="${prefix}-route-agent">选线审查人</label>
+        <select id="${prefix}-route-agent" class="select" ${disabled}>
+          <option value="">本群审查席位${reviewer ? ' · @' + escapeHtml(reviewer) : ''}</option>
+          ${node.route_agent && !seats.includes(node.route_agent)
+            ? `<option selected disabled value="${escapeHtml(node.route_agent)}">@${escapeHtml(node.route_agent)}（不在本群）</option>` : ''}
+          ${seats.map(sid => `<option value="${escapeHtml(sid)}" ${sid === node.route_agent ? 'selected' : ''}>@${escapeHtml(sid)}</option>`).join('')}
+        </select>
+      </div>` : ''}
     ${node.route_policy === 'designated' ? `<div class="ins-row">
       <label class="ins-label" for="${prefix}-route-agent">指定席位</label>
       <select id="${prefix}-route-agent" class="select" ${disabled} required>
@@ -1835,7 +1899,9 @@ function bindRouteEditor(root, raw, {graph, modules, prefix = 'wfi', redraw, edi
     redraw();
   };
   root.querySelector(`#${prefix}-route-agent`)?.addEventListener('change', e => {
-    raw.route_agent = e.target.value;
+    raw.route_policy = node().route_policy;
+    // An explicit null clears an inherited module reviewer.
+    raw.route_agent = e.target.value || null;
     edited();
   });
   root.querySelector(`#${prefix}-add-output`).onclick = () => {
@@ -2140,7 +2206,7 @@ async function openStartRunModal() {
     <div class="modal-head">
       <div>
         <h2 class="modal-title">启动「${escapeHtml(wf.draftGraph.name)}」</h2>
-        <p class="modal-sub">将锁定当前草稿 v${wf.draftRevision} 快照；运行期间可继续修改草稿，不影响本次执行</p>
+        <p class="modal-sub">使用草稿 v${wf.draftRevision}。后续修改可在暂停后应用。</p>
       </div>
       <button type="button" class="icon-btn" data-close-modal>✕</button>
     </div>
@@ -2296,15 +2362,22 @@ export async function submitWorkflowAction(actionPayload, run = wf.runState) {
       : await api.workflowRunAction(cid, run.id, { ...base, request_id: reqId });
     if (wf.busyAction !== reqId) return;
     wf.actionRetries.delete(retryKey);
+    if (actionPayload.action === 'select') wf.actionNote = null;
     if (restarting) {
       wf.runState = wf.overviewRun = result;
       wf.selectedRunId = result.id;
       wf.canvasMode = 'run';
     }
+    if (actionPayload.action === 'apply_draft') {
+      wf.canvasMode = 'run';
+      wf.selection = null;
+      wf.floatingMenu = null;
+    }
     await Promise.all([refreshWorkflowRun(cid, result.id), hooks.onRefreshChat()]);
     if (wf.busyAction !== reqId) return;
     const labels = {
       pause: '已请求暂停当前步骤',
+      apply_draft: `已应用草稿 v${result.revision}，仍处于暂停状态`,
       resume: '已继续当前步骤',
       followup: `已接续「${result.node_name}」`,
       restart: '已从第一个步骤重新开始',
@@ -2443,9 +2516,10 @@ function renderEdgesSvgHtml(displayNodes, edges, { errors, loopCounts, selectedE
              : baseLbl;
       const charUnits = [...labelText].reduce((s, ch) => s + (ch.charCodeAt(0) > 127 ? 12 : 7), 0);
       const pillW = Math.max(48, charUnits + 20);
-      const cls = `wf-edge${geom.isLoop ? ' is-loop' : ''}${isSel ? ' selected' : ''}${isErr ? ' is-error' : ''}`;
+      const warnLoop = geom.isLoop && edge.outcome !== 'stage_passed';
+      const cls = `wf-edge${warnLoop ? ' is-loop' : ''}${isSel ? ' selected' : ''}${isErr ? ' is-error' : ''}`;
       const isTaken = taken.get(edge.source) === edge.id;
-      const suffix = isErr ? '-err' : isSel ? '-sel' : isTaken ? '-taken' : geom.isLoop ? '-warn' : '';
+      const suffix = isErr ? '-err' : isSel ? '-sel' : isTaken ? '-taken' : warnLoop ? '-warn' : '';
       const marker = `url(#${markerId}${suffix})`;
 
       const wps = Array.isArray(edge.waypoints) ? edge.waypoints : [];
@@ -2532,8 +2606,9 @@ export function workflowRouteRecommendations(entry, choices) {
 }
 
 function requiresRouteSelection(entry, node) {
-  if (entry?.route_state === 'limited') return false;
+  if (entry?.route_state === 'limited' || entry?.reviewing) return false;
   return entry?.route_state === 'awaiting_choice' || node?.mode === 'human' ||
+    (Array.isArray(entry?.members) && (entry.cursor || 0) >= entry.members.length) ||
     (node?.mode === 'worktree' && Boolean(entry?.merge_commit));
 }
 
@@ -2546,20 +2621,20 @@ function renderRunPanelHtml() {
   const isStopping = run.status === 'stopping';
   const isRunning = run.status === 'running';
   const isWaiting = run.status === 'waiting_human';
-  const isCurrentWorktree = currentNode?.mode === 'worktree';
+  const reason = isWaiting && run.wait_reason;
+  const isCurrentWorktree = currentNode?.mode === 'worktree' && !currentEntry?.reviewing;
   const curTasks = currentEntry?.tasks || [];
   const hasFailedTask = curTasks.some((t) => t.status && t.status !== 'succeeded' && t.status !== 'queued' && t.status !== 'running');
-  const hasMergeConflict = Boolean(isCurrentWorktree && currentEntry?.merge_worktree);
+  const hasMergeConflict = Boolean(isCurrentWorktree && currentEntry?.merge_worktree && !currentEntry.merge_commit);
   const blockSelectUntilMerged = Boolean(isCurrentWorktree && !currentEntry?.merge_commit);
   const hasRetryableMember = Boolean(
     currentNode &&
       !requiresRouteSelection(currentEntry, currentNode) &&
       currentEntry?.route_state !== 'limited' &&
-      currentEntry &&
-      (currentEntry.cursor || 0) < (currentEntry.members || []).length,
+      currentEntry?.members?.length,
   );
   const canProceed = isWaiting && !wf.busyAction;
-  const retryBtnLabel = hasMergeConflict
+  const retryBtnLabel = currentEntry?.reviewing ? '重试审查选线' : hasMergeConflict
     ? '重试合并'
     : isCurrentWorktree && hasFailedTask
       ? '仅重试未成功席位'
@@ -2577,9 +2652,9 @@ function renderRunPanelHtml() {
       ? 'ready'
       : run.status === 'running'
         ? 'blue'
-        : run.status === 'waiting_human' || run.status === 'stopping'
-          ? 'warn'
-          : run.status === 'failed' || run.status === 'cancelled'
+        : isWaiting || isStopping
+          ? waitingTone(reason)
+          : run.status === 'failed'
             ? 'err'
             : '';
 
@@ -2595,26 +2670,26 @@ function renderRunPanelHtml() {
     : isRunning && currentEntry
       ? `<div class="wf-run-action-bar">
           <span class="card-actor-role">正在执行：<strong>${escapeHtml(curTitle)}</strong>${
-            isCurrentWorktree ? '（Git Worktree 并行）' : ''
+            currentEntry.reviewing ? ' · 审查选线 @' + escapeHtml(currentEntry.reviewer) : isCurrentWorktree ? '（Git Worktree 并行）' : ''
           }</span>
         </div>`
       : isWaiting && currentEntry
         ? `<div class="wf-human-box">
-            <div class="ins-row">
+            ${reason ? waitReasonHtml(reason) : `<div class="ins-row">
               <strong>等待人工处理 · ${escapeHtml(curTitle)}</strong>
               <span class="card-actor-role">${escapeHtml(run.error || currentEntry.error || '')}</span>
-            </div>
+            </div>`}
             ${
               hasMergeConflict
                 ? `<div class="wf-merge-box">
                     <div class="ins-row">
-                      <strong style="color:var(--warn)">并行合并冲突待处理</strong>
+                      <strong style="color:var(--warn)">本地合并未完成</strong>
                       <button type="button" class="btn btn-ghost btn-xs" data-wf-copy-path="${escapeHtml(
                         currentEntry.merge_worktree,
                       )}">复制暂存目录</button>
                     </div>
                     <div class="mono wf-eff-meta">${escapeHtml(currentEntry.merge_worktree)}</div>
-                    <div class="card-actor-role">请在该暂存工作树内解决冲突并执行 <code class="mono">git add</code> / <code class="mono">git commit</code>，然后点击下方「重试合并」（不会重跑已成功席位）。</div>
+                    <div class="card-actor-role">席位间有冲突时，在暂存工作树解决并提交。若本地文件也有改动，请保留双方修改，让冲突文件与暂存工作树的提交一致，再重试合并。</div>
                   </div>`
                 : ''
             }
@@ -2623,10 +2698,10 @@ function renderRunPanelHtml() {
                 blockSelectUntilMerged
                   ? `<div class="fwd-share-warn" style="font-size:11.5px;padding:6px 9px">${
                       hasMergeConflict
-                        ? '并行产物尚未合并完成，解决冲突提交后请点击「重试合并」；确认合并前不可手动跳过到下一步。'
-                        : '并行实现尚未完成合并；点击「仅重试未成功席位」会保留已成功席位的提交并只重跑失败席位。'
+                        ? '重试合并会保留已完成席位的成果。'
+                        : hasFailedTask ? '仅重试未成功的席位，保留已完成席位的成果。' : '从当前项目创建本地快照，无需上传。'
                     }</div>`
-                  : currentNode && currentNode.mode !== 'human' && !hasRetryableMember && !currentEntry.route_state
+                  : !reason && currentNode && currentNode.mode !== 'human' && !hasRetryableMember && !currentEntry.route_state
                     ? `<div class="fwd-share-warn" style="font-size:11.5px;padding:6px 9px">当前步骤无可用重试席位（如已排除最近写入者）；可直接选择出口推进，或点击「结束流程」调整草稿席位后重新启动。</div>`
                     : ''
               }
@@ -2660,12 +2735,13 @@ function renderRunPanelHtml() {
     .reverse()
     .map((ent) => {
       const isCurrent = ent.id === run.current_entry_id;
+      const entryReason = isCurrent && ent.status === 'waiting_human' && reason;
       const entNode = run.nodes?.[ent.node_id];
-      const isWt = entNode?.mode === 'worktree';
+      const isWt = (ent.mode ?? entNode?.mode) === 'worktree';
       const stepLabel = ent.node_name || entNode?.name || ent.node_id;
       const chosen = ent.edge_id && run.graph?.edges?.find(e => e.id === ent.edge_id && e.source === ent.node_id);
       const targetId = ent.target_node_id || chosen?.target;
-      const destination = run.nodes?.[targetId]?.name || targetId;
+      const destination = ent.target_node_name || run.nodes?.[targetId]?.name || targetId;
       const outLbl = ent.outcome_label || chosen?.label || entNode?.output_labels?.[ent.outcome] || BUILTIN_OUTPUT_LABELS[ent.outcome] || ent.outcome;
       const tasksHtml =
         isWt && Array.isArray(ent.tasks) && ent.tasks.length
@@ -2720,7 +2796,7 @@ function renderRunPanelHtml() {
                       }
                     </div>
                     ${t.worktree ? `<div class="mono wf-eff-meta">${escapeHtml(t.worktree)}</div>` : ''}
-                    ${t.error ? `<div class="wf-task-err">${escapeHtml(t.error)}</div>` : ''}
+                    ${t.error ? `<div class="${t.status === 'failed' ? 'wf-task-err' : 'card-actor-role'}">${escapeHtml(t.error)}</div>` : ''}
                   </div>`;
                 })
                 .join('')}
@@ -2770,10 +2846,11 @@ function renderRunPanelHtml() {
         <summary>
           <span class="wf-entry-head-left">
             <strong>${escapeHtml(stepLabel)}</strong>
+            ${ent.revision && ent.revision !== run.revision ? `<span class="pill">v${ent.revision}</span>` : ''}
             ${isWt ? `<span class="wf-mode-badge worktree">并行</span>` : ''}
             <span class="sync-badge ${
-              ent.status === 'completed' ? 'ready' : ent.status === 'running' ? 'blue' : ent.status === 'waiting_human' ? 'warn' : ''
-            }">${escapeHtml(RUN_STATUS_LABELS[ent.status] || ent.status)}</span>
+              ent.status === 'completed' ? 'ready' : ent.status === 'running' ? 'blue' : ent.status === 'waiting_human' ? waitingTone(entryReason) : ''
+            }">${escapeHtml(entryReason?.label || RUN_STATUS_LABELS[ent.status] || ent.status)}</span>
             ${outLbl ? `<span class="pill contract" ${ent.edge_id ? `data-wf-chosen="${escapeHtml(ent.edge_id)}"` : ''}>
               ${escapeHtml(outLbl)}${destination ? ` → ${escapeHtml(destination)}` : ''}</span>` : ''}
             ${ent.round_no > 1 ? `<span class="pill round">第 ${ent.round_no} 轮</span>` : ''}
@@ -2785,6 +2862,7 @@ function renderRunPanelHtml() {
           </span>
         </summary>
         <div class="wf-entry-body">
+          ${ent.reviewer ? `<div class="card-actor-role">选线审查人 @${escapeHtml(ent.reviewer)} · 已收 ${ent.receipts?.length || 0} 份回执</div>` : ''}
           ${ent.route_actor && ent.route_actor !== 'user' && ent.route_voters?.length > 1 && entNode?.route_policy !== 'designated' && !(isWt && (!entNode?.route_policy || entNode.route_policy === 'auto'))
             ? `<div class="card-actor-role">同意该去向 · ${escapeHtml(ent.route_voters.join("、"))}</div>`
             : ent.route_actor ? `<div class="card-actor-role">选线人 · ${ent.route_actor === 'user' ? '你' : escapeHtml(ent.route_actor)}</div>` : ''}
@@ -2807,8 +2885,8 @@ function renderRunPanelHtml() {
                 </div>`
               : ''
           }
-          ${ent.error && !(ent.status === 'waiting_human' && (ent.route_state || entNode?.mode === 'human'))
-            ? `<div class="form-error" style="padding:5px 8px;font-size:11.5px">${escapeHtml(ent.error)}</div>` : ''}
+          ${ent.error && !entryReason && !(ent.status === 'waiting_human' && (ent.route_state || entNode?.mode === 'human'))
+            ? `<div class="${ent.status === 'cancelled' ? 'card-actor-role' : 'form-error'}" style="padding:5px 8px;font-size:11.5px">${escapeHtml(ent.error)}</div>` : ''}
           ${tasksHtml}
           ${callsHtml}
           ${
@@ -2826,8 +2904,8 @@ function renderRunPanelHtml() {
       <div class="wf-run-dock-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <strong>工作流 #${run.workflow_id ?? wf.runs.at(-1)?.id ?? run.id}</strong>
-          <span class="pill">锁定草稿 v${run.revision}</span>
-          <span class="sync-badge ${stCls}">${escapeHtml(RUN_STATUS_LABELS[run.status] || run.status)}</span>
+          <span class="pill">本次运行 v${run.revision}</span>
+          <span class="sync-badge ${stCls}">${escapeHtml(reason?.label || RUN_STATUS_LABELS[run.status] || run.status)}</span>
           <span class="card-actor-role">${entries.length} 条执行记录</span>
           ${
             runInputRefs.length
@@ -2858,7 +2936,7 @@ function renderRightDrawerHtml(display) {
   if (wf.selection.type === 'node') {
     const raw = graph.nodes.find((n) => n.id === wf.selection.id);
     if (!raw) return '';
-    const node = readonly ? resolveDisplayNode(wf.runState.nodes[raw.id], null) : resolveDisplayNode(raw, wf.modulesById);
+    const node = readonly ? resolveDisplayNode({route_policy:'auto', ...wf.runState.nodes[raw.id]}, null) : resolveDisplayNode(raw, wf.modulesById);
     const isStep = node.kind === 'step';
     const canWrite = node.mode === 'single' || node.mode === 'worktree';
     const nodeErrors = errors.filter((e) => e.node_id === node.id);
@@ -3029,7 +3107,7 @@ function renderRightDrawerHtml(display) {
                     ).join('')}</div>` : ''}
                   ${
                     node.mode === 'worktree'
-                      ? `<div class="wf-wt-hint">各席位在独立 Git 工作树实现自己的分工，全部完成后合并。</div>`
+                      ? `<div class="wf-wt-hint">各席位从同一份本地快照并行开发，合并后写回项目，无需提前提交或上传。</div>`
                       : ''
                   }
                   ${seatCardsHtml}
@@ -3181,7 +3259,8 @@ function renderRightDrawerHtml(display) {
                 placeholder="例如：需要修改前端时，交给前端实现" ${readonly ? 'disabled' : ''}>${escapeHtml(edge.condition || '')}</textarea>`}
           </div>
           <div class="field-group">
-            ${edge.target && (isLoopEdge(edge) || wouldCreateCycle(graph, edge.source, edge.target)) ? roundLimitField('wfi-loops', edge.max_loops, 1000, readonly, '最多返工次数') : ''}
+            ${edge.target && (isLoopEdge(edge) || wouldCreateCycle(graph, edge.source, edge.target)) ? roundLimitField('wfi-loops', edge.max_loops, 1000, readonly,
+              edge.outcome === 'stage_passed' ? '最多推进次数' : '最多返工次数') : ''}
             <label class="ins-label" for="wfi-edge-outcome">对应步骤出口</label>
             <select id="wfi-edge-outcome" class="select" ${readonly ? 'disabled' : ''}>
               ${(srcNode?.outputs || [edge.outcome])
@@ -3298,7 +3377,9 @@ function renderFloatingMenuHtml() {
 
 // ==================== MAIN RENDERER ====================
 export function workflowNodes(graph, run) {
-  const members = new Map((run?.entries || []).map(e => [e.node_id, e.members]));
+  const members = new Map((run?.entries || [])
+    .filter(e => e.revision == null || e.revision === run.revision)
+    .map(e => [e.node_id, e.members]));
   return graph.nodes.map(raw => {
     const node = resolveDisplayNode(
       run?.nodes ? { ...raw, ...run.nodes[raw.id], position: raw.position, size: raw.size } : raw, run?.nodes ? null : wf.modulesById,
@@ -3313,6 +3394,9 @@ export function codeWorkflowOverview() {
   const lastTask = state.chatData.runs?.findLast(r => r.visibility !== 'private' && !['direct', 'direct_review'].includes(r.role));
   const current = wf.runs.find(r => ['running', 'waiting_human', 'stopping'].includes(r.status));
   const run = wf.overviewRun;
+  if (!current && state.stageActions?.start_workflow_revision === wf.draftRevision && wf.savedGraph) {
+    return { graph: wf.savedGraph, revision: wf.draftRevision };
+  }
   if (current || chat.phase === 'workflow' || lastTask?.workflow_entry_id) {
     if (run && (!current || run.id === current.id)) return run;
     return {loading: true};
@@ -3364,7 +3448,8 @@ export function workflowPlaybackHtml(run) {
   if (run.status === 'waiting_human') {
     const current = run.entries?.find(e => e.id === run.current_entry_id);
     if (!current || requiresRouteSelection(current, run.nodes?.[current.node_id])) return restart;
-    return button('resume', current.route_state === 'limited' ? '继续本次返工' : '继续', 'btn-primary') + restart;
+    const resumeLabel = current.outcome === 'stage_passed' ? '继续下一阶段' : '继续本次返工';
+    return button('resume', current.route_state === 'limited' ? resumeLabel : '继续', 'btn-primary') + restart;
   }
   if (run.status === 'completed' && run.current_entry_id) {
     return button('smart', '智能接续', 'btn-primary', 'followup')
@@ -3397,6 +3482,7 @@ function workflowNodeCards(displayNodes, { readonly, selectedNode, errNodes = ne
       const isErr = errNodes.has(node.id);
       const isWarn = warnNodes.has(node.id);
       const isCurrent = runCurrentNodeId === node.id;
+      const reason = isCurrent && run.status === 'waiting_human' && run.wait_reason;
       const isDone = !isCurrent && completedNodeIds.has(node.id);
 
       if (node.kind === 'start') {
@@ -3452,7 +3538,8 @@ function workflowNodeCards(displayNodes, { readonly, selectedNode, errNodes = ne
             )}"></span>
             <span class="wf-card-title" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span>
             ${isCurrent && run.status === 'running' ? '<span class="wf-running-spinner" role="img" aria-label="运行中"></span>' : ''}
-            ${node.mode === 'worktree' ? '<span class="wf-card-parallel-tag" title="Git Worktree 多席并行实现">并行</span>' : ''}
+            ${reason ? `<span class="sync-badge ${waitingTone(reason)}" title="${escapeHtml(reason.message || '')}">${escapeHtml(reason.label)}</span>`
+              : node.mode === 'worktree' ? '<span class="wf-card-parallel-tag" title="Git Worktree 多席并行实现">并行</span>' : ''}
             ${isErr ? '<span class="wf-card-flag err" title="有待处理配置">!</span>' : isWarn ? '<span class="wf-card-flag warn" title="校验提示">⚠</span>' : ''}
           </div>
           <div class="wf-card-meta">
@@ -3489,6 +3576,11 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
 
   const display = activeDisplayGraph();
   const { graph, readonly, warnings, errors, loopCounts } = display;
+  const paused = wf.runState?.status === 'waiting_human' ? wf.runState : null;
+  const showApply = paused && (!readonly || (!wf.dirty && wf.draftRevision > paused.revision));
+  const versionLabel = readonly && wf.runState
+    ? `运行 v${wf.runState.revision}${wf.draftRevision > wf.runState.revision ? ' · 草稿 v' + wf.draftRevision : ''}`
+    : `草稿 v${wf.draftRevision}${wf.dirty ? ' · 未保存' : ''}`;
   const displayNodes = workflowNodes(graph, readonly ? wf.runState : null);
   const errNodes = new Set(errors.filter((e) => e.node_id).map((e) => e.node_id));
   const warnNodes = new Set(warnings.filter((w) => w.node_id).map((w) => w.node_id));
@@ -3546,6 +3638,7 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
   const hasRight = Boolean(wf.selection);
   const studioCls = `wf-studio${readonly ? ' run-view' : ''}${wf.leftCollapsed ? ' left-collapsed' : ''}${hasRight ? ' has-right' : ''}`;
 
+  const openDetail = root.querySelector('.wf-human-box .wait-reason details[open]')?.textContent;
   root.innerHTML = `
     <div class="wf-topbar">
       <div class="wf-topbar-left">
@@ -3554,7 +3647,7 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
         }</button>
         <button type="button" class="wf-title-btn" id="wf-btn-library" title="打开工作流库（切换 / 管理已保存工作流）">
           <span>${escapeHtml(graph.name || '未命名工作流')}</span>
-          <span class="wf-ver-tag">草稿 v${wf.draftRevision}${wf.dirty ? ' · 未保存' : ''}</span>
+          <span class="wf-ver-tag">${escapeHtml(versionLabel)}</span>
           <span style="color:var(--text-muted)">▾</span>
         </button>
         <button type="button" class="btn btn-ghost btn-xs" id="wf-btn-new" title="自动将当前草稿保存为临时草稿（n），并新建空白工作流">＋ 新建</button>
@@ -3573,7 +3666,7 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
                   .map(
                     (r, index) =>
                       `<option value="${r.id}" ${r.id === wf.selectedRunId ? 'selected' : ''}>${index === 0 ? '最近' : '历史'} · ${escapeHtml(r.created_at || '')} · ${escapeHtml(
-                        RUN_STATUS_LABELS[r.status] || r.status,
+                        r.wait_reason?.label || RUN_STATUS_LABELS[r.status] || r.status,
                       )}</option>`,
                   )
                   .join('')}
@@ -3589,8 +3682,11 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
 
       <div class="wf-topbar-right">
         <button type="button" class="btn btn-ghost btn-xs" id="wf-btn-layout" ${readonly ? 'disabled' : ''} title="自动整理节点间距并居中">整理布局</button>
-        <button type="button" class="btn btn-secondary btn-xs" id="wf-btn-save" ${readonly ? 'disabled' : ''}>保存草稿</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="wf-btn-save" ${readonly ? 'disabled' : ''} title="保存为本群全群新任务的默认工作流">保存草稿</button>
         <button type="button" class="btn btn-secondary btn-xs" id="wf-btn-save-lib">保存工作流</button>
+        ${showApply ? `<button type="button" class="btn btn-primary btn-xs" id="wf-btn-apply"
+          title="保存并更新当前及后续步骤，保留历史，等待你点继续"
+          ${wf.busyAction || wf.applyingDraft || wf.conflictMsg || (!wf.dirty && wf.draftRevision === paused.revision) ? 'disabled' : ''}>应用到本次运行</button>` : ''}
         ${workflowPlaybackHtml(getActiveWorkflowRun() || (wf.runState?.id === wf.runs[0]?.id ? wf.runState : null))}
         ${readonly || getActiveWorkflowRun() ? '' : `<button type="button" class="btn btn-ok btn-xs" id="wf-btn-start">${wf.runs.length ? '运行草稿' : '▶ 运行'}</button>`}
       </div>
@@ -3703,6 +3799,10 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
     </div>
   `;
 
+  if (openDetail) {
+    const detail = root.querySelector('.wf-human-box .wait-reason details');
+    if (detail?.textContent === openDetail) detail.open = true;
+  }
   bindWorkflowEvents(root, display);
 }
 
@@ -3891,7 +3991,17 @@ function bindWorkflowEvents(root, display) {
   root.querySelector('#wf-btn-library')?.addEventListener('click', () => openWorkflowLibraryModal());
   root.querySelector('#wf-btn-new')?.addEventListener('click', () => void createNewWorkflow());
   root.querySelector('#wf-btn-save-lib')?.addEventListener('click', () => openSaveWorkflowModal());
-  root.querySelector('#wf-btn-save')?.addEventListener('click', () => void saveDraft());
+  root.querySelector('#wf-btn-save')?.addEventListener('click', () => {
+    const paused = wf.runState?.status === 'waiting_human' ? wf.runState : null;
+    if (paused && ['user_pause', 'draft_applied', 'draft_conflict'].includes(paused.wait_reason?.code) &&
+        (wf.dirty || wf.draftRevision > paused.revision)) {
+      void applyDraftToPausedRun(paused);
+    } else {
+      void saveDraft();
+    }
+  });
+  const displayedRun = wf.runState;
+  root.querySelector('#wf-btn-apply')?.addEventListener('click', () => void applyDraftToPausedRun(displayedRun));
   root.querySelector('#wf-btn-reload')?.addEventListener('click', () => {
     void loadWorkflowForChat(state.activeChatId, { keepDraft: false });
   });
@@ -4722,6 +4832,15 @@ function bindRunPanelEvents(root) {
       copyPathText(b.dataset.wfCopyPath);
     };
   });
+  const noteField = root.querySelector('#wf-act-note');
+  if (noteField && run) {
+    // Renders during editing, saving and polling must not erase a pending handoff.
+    const key = JSON.stringify([wf.chatId, run.id, run.current_entry_id]);
+    if (wf.actionNote?.key === key) noteField.value = wf.actionNote.text;
+    noteField.addEventListener('input', () => {
+      wf.actionNote = { key, text: noteField.value };
+    });
+  }
   root.querySelector('#wf-act-retry')?.addEventListener('click', () => void submitWorkflowAction({ action: 'retry' }));
   root.querySelector('#wf-act-cancel')?.addEventListener('click', () => void submitWorkflowAction({ action: 'cancel' }));
   root.querySelectorAll('[data-wf-select]').forEach((b) => {

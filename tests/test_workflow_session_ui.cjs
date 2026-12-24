@@ -22,6 +22,25 @@ test('a workflow supplement changes from pending to delivered on the first publi
   assert.equal(supplementDeliveryIndex([run], [], null, false)(event), 'delivered');
 });
 
+test('only the affected dispatch shows the current stop in its code pane', t => {
+  const {state} = require('../web/js/state.js');
+  const {renderSplitPaneHtml} = require('../web/js/code_view.js');
+  const previous = {stageActions:state.stageActions,chatData:state.chatData};
+  t.after(() => Object.assign(state,previous));
+  const run = {id:332, workflow_entry_id:40, role:'review', actor:'gpt', status:'failed', error:'raw error'};
+  state.chatData = {chat:{phase:'paused'},runs:[run],participants:[]};
+  const render = () => renderSplitPaneHtml('gpt', [run], [], new Map());
+  state.stageActions = {workflow_status:'waiting_human', wait_reason:{
+    code:'codex_busy', label:'Codex 会话被占用', severity:'error', task_id:332,
+    seat:'gpt', message:'该席位本轮请求尚未发送。', action:'释放后点「继续」。', detail:'active writer',
+  }};
+  assert.match(render(), /pane-status-chip[^>]*>\s*Codex 会话被占用/);
+  assert.match(render(), /该席位本轮请求尚未发送。.*释放后点「继续」。/);
+  run.id = 331;
+  assert.doesNotMatch(render(), /Codex 会话被占用/);
+  assert.match(render(), /raw error/);
+});
+
 test('the code pane offers the active review destinations and removes them after rework begins', () => {
   const {state} = require('../web/js/state.js');
   const {renderSplitPaneHtml} = require('../web/js/code_view.js');
@@ -149,6 +168,9 @@ test('a running block shows the actual substitute and leaves the saved assignmen
     entries:[{id:1,node_id:'build',members:['writer']},{id:2,node_id:'build',members:['backup']}]};
   assert.deepEqual(workflowNodes(graph,run)[0].agents, ['backup']);
   assert.deepEqual(run.nodes.build.agents, ['writer']);
+  run.revision = 4;
+  for (const entry of run.entries) entry.revision = 3;
+  assert.deepEqual(workflowNodes(graph,run)[0].agents, ['writer']);
 });
 
 test('the workflow badge must not announce a completed delivery as running', t => {

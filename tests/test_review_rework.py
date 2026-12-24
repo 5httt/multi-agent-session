@@ -112,7 +112,6 @@ class ReviewReworkTests(FrameworkFixture, unittest.TestCase):
                 review_count += 1
                 if review_count <= 2:
                     (cwd / "result.txt").write_text(str(review_count), encoding="utf-8")
-                callback("read", "result.txt")
                 return "审查席位同意\n[[APPROVED]]", native
             return self.run_turn(actor, role, prompt, native, cwd, callback, cancel, **opts)
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.agents import drivers, local_agents, workflow_tools
+from backend import workflow_presets, workflow_routes
 from tests.test_framework import FrameworkFixture
 from tests.test_workflows import graph, review_details
 
@@ -40,6 +41,27 @@ def unpack(reply):
 
 
 class RouteToolTests(unittest.TestCase):
+    def test_staged_review_exposes_each_wire_and_only_end_accepts_completion(self):
+        fields, edges = workflow_presets.staged_review()
+        node = dict(id="review", mode="review_panel", **fields)
+        snapshot = dict(graph=dict(edges=edges), nodes={"end": dict(mode="end")})
+        routes = workflow_routes.routes(snapshot, node)
+        for wire, outcome in (("next_stage", "stage_passed"), ("next_implement", "stage_passed"),
+                              ("needs_human", "needs_human")):
+            cfg = {}
+            with self.subTest(wire=wire), workflow_tools.grant(options("review_panel", workflow_routes=routes), cfg) as finish:
+                available, invalid, ok = exchange(
+                    cfg["workflow_server"], ("tools/call", dict(name="workflow_list_routes")),
+                    select(edge_id=wire, reason="premature", completion=review_details()),
+                    select(edge_id=wire, reason="reviewed", handoff="next steps"))
+                self.assertEqual({r["edge_id"] for r in unpack(available)["routes"]},
+                                 {"next_stage", "next_implement", "rework", "clarify", "needs_human", "pass"})
+                self.assertTrue(invalid["isError"])
+                self.assertFalse(ok["isError"])
+                vote = json.loads(finish("完成检查").split("[[WORKFLOW_RESULT ")[1][:-2])
+                self.assertEqual((vote["edge_id"], vote["outcome"]), (wire, outcome))
+                self.assertNotIn("completion", vote)
+
     def test_only_current_routes_once_and_expire_at_exit(self):
         cfg = {}
         opts = options()
@@ -180,6 +202,27 @@ for line in sys.stdin:
 
 
 class RouteDispatchTests(FrameworkFixture, unittest.TestCase):
+    def test_default_reviewer_alone_has_scoped_mcp_grant(self):
+        value = graph()
+        value["nodes"][2]["agents"] = ["gemini"]
+        def respond(actor, role, prompt, native, cwd, callback, cancel, **options):
+            server = options["settings"].get("workflow_server")
+            self.calls.append((actor, bool(server)))
+            if actor != "claude":
+                return '已核对\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', native or str(uuid.uuid4())
+            result, = exchange(server, select(edge_id="c", reason="全量通过", completion=review_details()))
+            self.assertFalse(result["isError"])
+            return "已做最终确认", native or str(uuid.uuid4())
+        self.service.runner = respond
+        self.api("PUT", "/workflow", dict(graph=value, revision=0))
+        run = self.api("POST", "/workflow/runs", dict(request_id="only-reviewer"))
+        path = f'/workflow/runs/{run["id"]}'
+        self.wait(lambda _: self.api("GET", path)["status"] in ("completed", "waiting_human"))
+        final = self.api("GET", path)
+        self.assertEqual(self.calls, [("gpt", False), ("gemini", False), ("claude", True)])
+        self.assertEqual(final["status"], "completed", final["error"])
+        self.assertEqual(final["entries"][-1]["route_actor"], "claude")
+
     def run_turn(self, actor, role, prompt, native, cwd, callback, cancel, **options):
         server = options["settings"]["workflow_server"]
         self.calls.append(server)
@@ -194,7 +237,12 @@ class RouteDispatchTests(FrameworkFixture, unittest.TestCase):
 
     def drive(self, interrupted, status, value=None):
         self.interrupt = interrupted
-        self.api("PUT", "/workflow", dict(graph=value or graph(), revision=0))
+        value = value or graph()
+        # Legacy clients explicitly requesting a route grant on a single wire.
+        for step in value["nodes"]:
+            if step.get("module") in ("implement", "write_frontend"):
+                step["route_policy"] = "auto"
+        self.api("PUT", "/workflow", dict(graph=value, revision=0))
         run = self.api("POST", "/workflow/runs", dict(request_id=uuid.uuid4().hex))
         path = f'/workflow/runs/{run["id"]}'
         self.wait(lambda _: self.api("GET", path)["status"] == status)

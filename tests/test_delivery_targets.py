@@ -9,6 +9,66 @@ from tests.test_workflows import graph
 
 
 class DeliveryTests(FrameworkFixture, unittest.TestCase):
+    def test_native_chat_receives_changed_roles_and_explicit_references_only(self):
+        self.use_http()
+        self.api("PATCH", "/api/agents/gpt", {"role_prompt": "global-A"})
+        self.api("PATCH", "/participants/gpt", {"role_in_chat": "seat-A"})
+        first = self.send("first-message-text", targets=["gpt"], visibility="directed")
+        self.wait(lambda s: s["runs"][-1]["status"] == "completed")
+        self.send("second-message-text", targets=["gpt"], visibility="directed")
+        self.wait(lambda s: len(s["runs"]) == 2 and s["runs"][-1]["status"] == "completed")
+        self.api("PATCH", "/api/agents/gpt", {"role_prompt": "global-B"})
+        self.api("PATCH", "/participants/gpt", {"role_in_chat": ""})
+        self.send("quoted", targets=["gpt"], visibility="directed", refs=[first["seq"]])
+        self.wait(lambda s: len(s["runs"]) == 3 and s["runs"][-1]["status"] == "completed")
+        initial, second, third = [call[2] for call in self.calls]
+        for text in ("first-message-text", "global-A", "seat-A"):
+            self.assertIn(text, initial)
+            self.assertNotIn(text, second)
+        self.assertIn("second-message-text", second)
+        self.assertIn("global-B", third)
+        self.assertIn("分工已清除", third)
+        self.assertIn("first-message-text", third)
+        self.assertNotIn("second-message-text", third)
+
+    def test_retry_of_incremental_direct_message_rebuilds_for_a_new_native_session(self):
+        self.use_http()
+        self.api("PATCH", "/api/agents/gpt", {"role_prompt": "unchanged global card"})
+        self.send("original goal", targets=["gpt"], visibility="directed")
+        self.wait(lambda s: s["runs"][-1]["status"] == "completed")
+        def fail_once(actor, role, prompt, native, *args, **kw):
+            self.calls.append((actor, role, prompt, native))
+            raise RuntimeError("disconnected")
+        self.service.runner = fail_once
+        self.send("second requirement", targets=["gpt"], visibility="directed")
+        failed = self.wait(lambda s: s["runs"][-1]["status"] == "failed")["runs"][-1]
+        self.assertNotIn("original goal", self.calls[-1][2])
+        with self.service.tx() as db:
+            db.execute("UPDATE session_routes SET native=? WHERE binding_id=(SELECT chat_id FROM runs WHERE id=?)",
+                       (str(uuid.uuid4()), failed["id"]))
+        self.service.runner = self.run_turn
+        self.api("POST", "/participants/gpt/retry", {"run_id": failed["id"]})
+        self.wait(lambda s: s["runs"][-1]["status"] == "completed")
+        self.assertNotEqual(self.calls[-2][3], self.calls[-1][3])
+        for text in ("unchanged global card", "original goal", "second requirement"):
+            self.assertEqual(self.calls[-1][2].count(text), 1, text)
+
+    def test_delivered_supplement_after_cutoff_does_not_hide_an_intervening_peer(self):
+        from backend.framework import tagged
+        self.send("initial-task", targets=["gpt"], visibility="directed")
+        first = self.wait(lambda s: s["runs"][-1]["status"] == "completed")["runs"][-1]
+        with self.service.tx() as db:
+            tagged(db, self.rid, "message", "gemini", "unseen-peer")
+            note = tagged(db, self.rid, "user", "user", "seen-supplement", event_type="user_interjection")
+            # A frozen board may include a late user note, but not later peer replies.
+            db.execute("UPDATE runs SET supplement_ids=? WHERE id=?", (json.dumps([note]), first["id"]))
+        self.send("next-task", targets=["gpt"], visibility="directed")
+        self.wait(lambda s: len(s["runs"]) == 2 and s["runs"][-1]["status"] == "completed")
+        prompt = self.calls[-1][2]
+        self.assertIn("unseen-peer", prompt)
+        self.assertIn("next-task", prompt)
+        self.assertNotIn("seen-supplement", prompt)
+
     def block_writer(self, role, reviewer=None):
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
@@ -30,7 +90,7 @@ class DeliveryTests(FrameworkFixture, unittest.TestCase):
             draft = self.api("GET", "/workflow")
             definition = graph()
             if reviewer:
-                definition["nodes"][2]["agents"] = [reviewer]
+                definition["nodes"][2].update(agents=[reviewer], route_agent=reviewer)
             self.api("PUT", "/workflow", dict(graph=definition, revision=draft["revision"]))
             self.flow = self.api("POST", "/workflow/runs", dict(request_id="start"))
         else:
@@ -133,7 +193,7 @@ class DeliveryTests(FrameworkFixture, unittest.TestCase):
 
     def test_same_native_across_nodes_avoids_self_replay_and_accepts_public_mentions(self):
         current = graph()
-        current["nodes"][2]["agents"] = ["gpt"]
+        current["nodes"][2].update(agents=["gpt"], route_agent="gpt")
         draft = self.api("GET", "/workflow")
         self.api("PUT", "/workflow", dict(graph=current, revision=draft["revision"]))
         entered, release = threading.Event(), threading.Event()

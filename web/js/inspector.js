@@ -943,7 +943,7 @@ function renderFlowTab(body) {
         </button>
         <button type="button" class="preset-card${activePreset === 'worktree' ? ' active' : ''}" data-preset="worktree">
           <strong>并行 Worktree 开发</strong>
-          <span>多成员在独立 Git 工作树同时写代码，完成后合并</span>
+          <span>各席位从本地快照并行开发，合并后写回项目</span>
         </button>
       </div>
     </div>
@@ -1416,7 +1416,7 @@ function renderProjectTab(body, proj) {
   const syncRows = (proj.members || []).map((m) => {
     const runner = m.runner;
     const [label, cls] = SYNC_LABELS[m.status] || [m.status, ''];
-    const busy = state.syncingRunners.has(runner) || state.syncingRunners.has('all');
+    const busy = state.syncingRunners.has(proj.id + ':' + runner) || state.syncingRunners.has(proj.id + ':all');
     const note = m.status !== 'ready' ? m.native_project_error || m.detail || '' : '';
     return `
       <div class="compact-sync-item">
@@ -1491,7 +1491,7 @@ function renderProjectTab(body, proj) {
     <div class="card" style="gap:6px">
       <div class="ins-row">
         <span class="ins-label">运行器同步</span>
-        <button type="button" class="link-btn" id="ins-sync-all" ${state.syncingRunners.size ? 'disabled' : ''}>全部同步</button>
+        <button type="button" class="link-btn" id="ins-sync-all" ${[...state.syncingRunners].some(k => k.startsWith(proj.id + ':')) ? 'disabled' : ''}>全部同步</button>
       </div>
       <div class="compact-sync-list">${syncRows}</div>
     </div>
@@ -1576,21 +1576,34 @@ function renderProjectTab(body, proj) {
   });
 }
 
-async function runSync(pid, runner) {
-  const key = runner || 'all';
+export async function runSync(pid, runner, activate = false) {
+  const key = pid + ':' + (runner || 'all');
+  if (state.syncingRunners.has(key) || state.syncingRunners.has(pid + ':all') ||
+      (!runner && [...state.syncingRunners].some(k => k.startsWith(pid + ':')))) return;
   state.syncingRunners.add(key);
-  renderInspector(true);
+  renderInspector();
   try {
-    const updated = await api.syncProject(pid, runner);
-    state.projectDetails.set(pid, updated);
-    await hooks.onLoadModels();
+    const original = state.projectDetails.get(pid);
+    const updated = await (activate ? api.activateProject(pid) : api.syncProject(pid, runner));
+    if (state.projectDetails.get(pid) === original) state.projectDetails.set(pid, updated);
+    else if (activate && pid === state.activeProjectId) {
+      // The catalog can finish while activation is still in flight.
+      const current = state.projectDetails.get(pid);
+      const fresh = await api.getProject(pid);
+      if (state.projectDetails.get(pid) === current) state.projectDetails.set(pid, fresh);
+    }
+    if (activate) {
+      if (pid === state.activeProjectId && state.chatData && !state.chatData.events.length) await hooks.onRefreshChat();
+      return;
+    }
+    await hooks.onRefreshSources();
     await hooks.onRefreshProject();
-    toast(runner ? `${updated.members?.find((m) => m.runner === runner)?.client_name || BRAND[runner]?.name || runner} 同步完成` : '全部同步完成');
+    if (pid === state.activeProjectId) toast(runner ? `${updated.members?.find((m) => m.runner === runner)?.client_name || BRAND[runner]?.name || runner} 同步完成` : '全部同步完成');
   } catch (err) {
-    toast(err.message);
+    if (pid === state.activeProjectId) toast('项目同步失败，' + err.message);
   } finally {
     state.syncingRunners.delete(key);
-    renderInspector(true);
+    if (pid === state.activeProjectId) renderInspector();
   }
 }
 

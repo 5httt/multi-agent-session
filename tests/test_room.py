@@ -291,6 +291,30 @@ class RoomHTTPTests(unittest.TestCase):
         self.assertTrue(self.has_event(recovered, "error", "fixture-402"))
         self.assertIn("fixture-402", self.calls[2][2])
 
+    def test_classic_group_inserts_into_first_running_turn(self):
+        received = []
+
+        def live(actor, role, prompt, native, cwd, callback, cancel):
+            if role == "intake":
+                with callback.steering() as inbox:
+                    self.entered.set()
+                    self.release.wait(5)
+                    received.append(inbox.take())
+                    if received[-1]:
+                        inbox.settle("accepted")
+                    received.append(inbox.take())
+            return self.runner(actor, role, prompt, native, cwd, callback, cancel)
+
+        self.service.runner = live
+        self.send("只讨论。起草订单设计。")
+        self.assertTrue(self.entered.wait(4))
+        note = self.send("补一个分页", "classic-insert")["seq"]
+        self.send("补一个分页", "classic-insert")
+        self.release.set()
+        state = self.wait_idle()
+        self.assertEqual(received, ["补一个分页", None])
+        self.assertEqual(state["runs"][0]["supplement_ids"], [note])
+
     def test_interjection_on_final_vote_is_seen_before_dispatch(self):
         self.block_role = "synthesis"
         self.send("只讨论。起草订单设计。")
@@ -314,6 +338,8 @@ class RoomHTTPTests(unittest.TestCase):
             "intake", "debate", "synthesis", "backend", "review", "backend", "review", "frontend",
         ])
         self.assertIn("fix-5pnL", self.calls[5][2])
+        for _, role, prompt, _ in self.calls:
+            self.assertEqual(prompt.count("条件未变可复用本轮已通过的全量测试结果"), int(role in ("backend", "frontend", "review")))
 
     def test_single_layer_scopes_run_only_required_roles(self):
         for scope, expected in (("BACKEND", ["backend", "review"]), ("FRONTEND", ["frontend"])):
@@ -606,18 +632,14 @@ class RoomHTTPTests(unittest.TestCase):
         self.assertEqual(frontend["file_change_count"], 1)
         self.assertNotIn("0 个文件变更", frontend["text"])
 
-    def test_approved_marker_without_review_read_receipt_stops_frontend(self):
+    def test_approved_review_without_read_receipts_advances_to_frontend(self):
         self.skip_review_read = True
         self.send("实现订单取消。")
-        self.wait_until(lambda s: any(e["kind"] == "error" for e in s["events"]))
-        self.assertEqual([c[1] for c in self.calls], ["intake", "debate", "synthesis", "backend", "review"])
-        error = self.snapshot()["runs"][-1]["error"]
-        self.assertEqual(error, "审查读取回执覆盖 0/1 个变更文件，缺少：api.py")
-        self.skip_review_read = False
-        self.send("继续")
-        self.assertEqual(self.wait_idle()["room"]["phase"], "done")
-        self.assertEqual([c[1] for c in self.calls[-2:]], ["review","frontend"])
-        self.assertIn(error, self.calls[-2][2])
+        done = self.wait_idle()
+        self.assertEqual(done["room"]["phase"], "done", done["runs"][-1]["error"])
+        self.assertEqual([c[1] for c in self.calls[-3:]], ["backend", "review", "frontend"])
+        self.assertIn("api.py", self.calls[-2][2])
+        self.assertNotIn("逐一读取", self.calls[-2][2])
 
     def test_named_project_switches_member_or_team_and_keeps_history(self):
         self.room = self.request("/api/rooms", {"project_name": "订单台"})["id"]

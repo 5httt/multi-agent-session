@@ -15,6 +15,59 @@ from backend.workbench import ApiError
 
 BUNDLED_WORKBUDDY = Path("resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs")
 WORKBUDDY_ARGS = ["--serve", "--acp", "--host", "127.0.0.1", "--port", "0"]
+WORKBUDDY_TIERS = frozenset(("auto", "default-model", "fast-model", "balanced-model", "primary-model", "deep-model", "max-model"))
+
+
+def is_workbuddy(command):
+    return len(command) > 1 and Path(command[1]).name.lower() == BUNDLED_WORKBUDDY.name
+
+
+def _workbuddy_root(path):
+    if not path.is_absolute() or path.parts[-len(BUNDLED_WORKBUDDY.parts):] != BUNDLED_WORKBUDDY.parts:
+        return None
+    root = path.parents[len(BUNDLED_WORKBUDDY.parts) - 1]
+    if root.parent.name == "versions" and re.fullmatch(r"\d+(?:\.\d+){1,3}", root.name):
+        root = root.parent.parent
+    return root
+
+
+def workbuddy_env(command, env):
+    """Use the matching desktop's product file only for its bundled child process."""
+    if not is_workbuddy(command) or command[2:] != WORKBUDDY_ARGS:
+        return env
+    base = os.environ if env is None else env
+    if any(k.startswith("ACC_PRODUCT_CONFIG") or k in ("CODEBUDDY_CONFIG_DIR", "CODEBUDDY_DATA_ROOT",
+                                                      "WORKBUDDY_CONFIG_DIR") for k in base):
+        return env
+    root = _workbuddy_root(Path(command[1]))
+    if not root:
+        return env
+    if (root / "WorkBuddyAI.exe").is_file():
+        product, folder = "WorkBuddy AI", ".workbuddy-ai"
+    elif (root / "WorkBuddy.exe").is_file():
+        product, folder = "WorkBuddy", ".workbuddy"
+    else:
+        return env
+    # Never mix the two editions or pass account data, credentials or agent templates through the API.
+    try:
+        home = Path.home().resolve() / folder
+        snapshots = sorted((home / "product-snapshots").glob("acc-product-config-v3-*.json"),
+                           key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    except (OSError, RuntimeError):
+        return env
+    for path in [*snapshots[:3], home / "cache" / "acc-product-config-v3.json"]:
+        try:
+            if not path.is_file() or path.resolve() != path or path.stat().st_size > 4_000_000:
+                continue
+            doc = json.loads(path.read_text("utf-8-sig"))
+            if (isinstance(doc, dict) and doc.get("productName") == product and doc.get("dataFolderName") == folder
+                    and isinstance(doc.get("models"), list) and doc["models"] and isinstance(doc.get("agents"), list)
+                    and any(isinstance(a, dict) and a.get("name") == "cli" and isinstance(a.get("models"), list)
+                            and a["models"] for a in doc["agents"])):
+                return {**base, "ACC_PRODUCT_CONFIG_PATH": str(path)}
+        except (OSError, ValueError, RecursionError, RuntimeError):
+            continue
+    return env
 
 
 def workbuddy_bundle(root):
@@ -49,12 +102,9 @@ def updated_workbuddy_path(source):
     """Follow only auto-imported WorkBuddy commands within their original install."""
     path = Path(source.get("discovered_from") or "")
     command = source.get("command") or []
-    if (not path.is_absolute() or path.parts[-len(BUNDLED_WORKBUDDY.parts):] != BUNDLED_WORKBUDDY.parts
-            or command[1:] != [str(path), *WORKBUDDY_ARGS]):
+    root = _workbuddy_root(path)
+    if not root or command[1:] != [str(path), *WORKBUDDY_ARGS]:
         return None
-    root = path.parents[len(BUNDLED_WORKBUDDY.parts) - 1]
-    if root.parent.name == "versions" and re.fullmatch(r"\d+(?:\.\d+){1,3}", root.name):
-        root = root.parent.parent
     if not any((root / name).is_file() for name in ("WorkBuddyAI.exe", "WorkBuddy.exe")):
         return None
     bundle = workbuddy_bundle(root)
@@ -62,7 +112,9 @@ def updated_workbuddy_path(source):
         return str(bundle)
 
 
-def windows_workbuddy():
+def _windows_app_paths(keyword):
+    if os.name != "nt":
+        return
     import winreg
 
     for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
@@ -76,7 +128,7 @@ def windows_workbuddy():
                 for i in range(winreg.QueryInfoKey(key)[0]):
                     try:
                         with winreg.OpenKey(key, winreg.EnumKey(key, i)) as app:
-                            if "workbuddy" not in str(winreg.QueryValueEx(app, "DisplayName")[0]).lower():
+                            if keyword not in str(winreg.QueryValueEx(app, "DisplayName")[0]).casefold():
                                 continue
                             for field in ("DisplayIcon", "InstallLocation"):
                                 try:
@@ -88,9 +140,63 @@ def windows_workbuddy():
                                     continue
                     except OSError:
                         continue
+
+
+def windows_workbuddy():
+    yield from _windows_app_paths("workbuddy")
     for var in ("APPDATA", "PROGRAMDATA"):
         if base := os.getenv(var):
             yield from (Path(base) / "Microsoft/Windows/Start Menu/Programs").rglob("*WorkBuddy*.lnk")
+
+
+_HARNESS = {
+    "dsh": ("DeepSeek Harness", "DSH"),
+    "dsh-uncensored": ("DeepSeek Harness Uncensored", "DSHU"),
+}
+_HARNESS_BIN = Path("resources/runtime/cli/bin")
+
+
+def _harness_edition(path):
+    return _HARNESS["dsh-uncensored" if path.stem.casefold() in ("dshu", "dsh-uncensored") else "dsh"]
+
+
+def harness_name(path):
+    path = Path(path)
+    title, short = _harness_edition(path)
+    return f"{title} ({short})" if path.parent.match(_HARNESS_BIN) else title
+
+
+def harness_candidates(directory, search_path):
+    """Discover packaged launchers without starting Electron or changing PATH."""
+    if directory is None:
+        roots = {p if p.is_dir() else p.parent for p in _windows_app_paths("deepseek harness")}
+    else:
+        roots = {Path(directory)}
+    commands = []
+    for stem, (title, short) in _HARNESS.items():
+        for root in sorted(roots):
+            # A manual selection may be the app itself or the parent of both installs.
+            for home in (root, root / short.lower(), root / short, root / title):
+                if (home / (title + ".exe")).is_file():
+                    commands.append(home / _HARNESS_BIN / (stem + ".cmd"))
+    for name in (*_HARNESS, "dshu"):
+        if path := shutil.which(name, path=search_path):
+            commands.append(Path(path))
+
+    for cli in dict.fromkeys(commands):
+        bundled = cli.parent.match(_HARNESS_BIN)
+        if bundled:
+            title, _ = _harness_edition(cli)
+            home = cli.parents[len(_HARNESS_BIN.parts)]
+            required = (cli, home / "resources/app.asar", home / (title + ".exe"))
+            if missing := [p.name for p in required if not p.is_file()]:
+                yield dict(kind="installed_cli", runner="custom_cli", name=harness_name(cli), path=str(home),
+                           status="incomplete", runnable=False, detail="桌面版缺少 " + "、".join(missing))
+                continue
+            # Normalize the casing from PATHEXT, a drive scan and the uninstall registry.
+            cli = cli.resolve()
+        yield dict(kind="cli", runner="custom_cli", name=harness_name(cli), adapter="dsh", path=str(cli),
+                   detail=f"桌面版内置命令 · {cli.name}" if bundled else f"独立命令 · {cli.name}")
 
 
 def candidates(directory=None):
@@ -145,7 +251,7 @@ def acp_command(path):
 
 
 @contextmanager
-def acp_probe(name, command, cwd, timeout, cancel=None):
+def acp_probe(name, command, cwd, timeout, cancel=None, *, catalog_only=False):
     from backend.agents.native_turns import RpcProcess
 
     cancel = cancel or threading.Event()
@@ -154,7 +260,10 @@ def acp_probe(name, command, cwd, timeout, cancel=None):
     timer.start()
     try:
         with ExitStack() as stack:
-            client = RpcProcess(stack, name, command, cwd, None, lambda *_: None, cancel, jsonrpc=True)
+            env = workbuddy_env(command, None)
+            if catalog_only and is_workbuddy(command) and command[2:] == WORKBUDDY_ARGS and env:
+                command = [*command, "--no-session-persistence"]
+            client = RpcProcess(stack, name, command, cwd, env, lambda *_: None, cancel, jsonrpc=True)
             result = client.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"auth": {"terminal": True}}})
             if result.get("protocolVersion") != 1 or not isinstance(result.get("agentCapabilities"), dict):
                 raise ValueError("未返回 ACP v1 能力声明")
@@ -295,7 +404,7 @@ def acp_catalog(name, command, *, methods_only=False, cancel=None):
     from backend.agents.native_turns import RpcError, acp_config_call, acp_model_catalog
 
     with tempfile.TemporaryDirectory(prefix="workbench-models-") as tmp:
-        with acp_probe(name, command, Path(tmp), 30, cancel) as (client, hello):
+        with acp_probe(name, command, Path(tmp), 30, cancel, catalog_only=True) as (client, hello):
             capabilities = hello["agentCapabilities"]
             details = dict(auth_methods=auth_methods(hello))
             if isinstance((capabilities.get("auth") or {}).get("status"), dict):
@@ -304,11 +413,22 @@ def acp_catalog(name, command, *, methods_only=False, cancel=None):
                                            "not_required":"not_required"}.get(status, "unknown")
             if methods_only:
                 return details
+            # Wait for WorkBuddy to initialize its account before taking the session's model snapshot.
+            desktop = is_workbuddy(command)
+            if desktop and details.get("login_status", "unknown") == "unknown":
+                if status := codebuddy_auth_status(client, command):
+                    details["login_status"] = status
             try:
                 info = acp_config_call(client, "session/new", {"cwd": tmp, "mcpServers": []})
             except RpcError as exc:
+                if desktop and details.get("login_status") == "logged_in" and exc.code == -32603:
+                    return dict(details, catalog_error="WorkBuddy 已登录，但会话初始化失败（-32603）。请刷新模型。")
                 if exc.code != -32000:
                     raise
+                if desktop:
+                    message = ("桌面账号已登录，但 WorkBuddy 拒绝了本次会话授权。请在客户端确认账号后重新检测。"
+                               if details.get("login_status") == "logged_in" else None)
+                    return dict(details, login_status="needs_login", catalog_error=message)
                 return dict(details, models={}, model_labels={}, model_providers={}, login_status="needs_login")
             session = {"sessionId": info["sessionId"]}
             if details.get("login_status", "unknown") == "unknown":
@@ -320,6 +440,8 @@ def acp_catalog(name, command, *, methods_only=False, cancel=None):
             elif isinstance(supported.get("close"), dict):
                 client.call("session/close", session)
             details.setdefault("login_status", "available")
+            if desktop:
+                details["catalog_error"] = None
             return dict(details, **acp_model_catalog(info))
 
 

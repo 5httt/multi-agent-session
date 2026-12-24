@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -21,8 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from backend import ROOT, coordination, framework, media, skills, triggers, workbench, workflows
-from backend.agents import agent_sources, drivers, runner_catalog, skill_reader
+from backend import ROOT, coordination, framework, liaison, media, skills, triggers, workbench, workflows
+from backend.agents import agent_sources, antigravity, drivers, runner_catalog, skill_reader
 from backend.projects import chat_index, file_library, library, library_storage, workspace_files
 from backend.paths import DEFAULT_DATA, WEB_ROOT, resolved_folder
 from backend.workbench import ApiError
@@ -39,7 +40,8 @@ from backend.room_context import (
 )
 
 BASE = ROOT  # Also exposed by the original main.py launcher.
-WORKFLOW_NODE_NAME = """(SELECT coalesce(json_extract(w.snapshot, '$.nodes."' || e.node_id || '".name'), e.node_id)
+WORKFLOW_NODE_NAME = """(SELECT coalesce(json_extract(w.snapshot, '$.entry_history."' || e.id || '".name'),
+                                       json_extract(w.snapshot, '$.nodes."' || e.node_id || '".name'), e.node_id)
                          FROM workflow_entries e JOIN workflow_runs w ON w.id=e.workflow_run_id
                          WHERE e.id=runs.workflow_entry_id AND w.room_id=runs.room_id) AS workflow_node_name"""
 
@@ -67,7 +69,7 @@ CREATE TABLE IF NOT EXISTS rooms(
 CREATE TABLE IF NOT EXISTS events(
  id INTEGER PRIMARY KEY, room_id TEXT NOT NULL REFERENCES rooms(id), kind TEXT NOT NULL,
  actor TEXT NOT NULL, text TEXT NOT NULL, run_id INTEGER, client_id TEXT, created_at TEXT DEFAULT ({NOW}),
- visibility TEXT DEFAULT 'public', event_type TEXT,
+ visibility TEXT DEFAULT 'public', event_type TEXT, superseded_by INTEGER,
  UNIQUE(room_id,client_id));
 CREATE INDEX IF NOT EXISTS room_events ON events(room_id,id);
 CREATE INDEX IF NOT EXISTS run_tool_events ON events(run_id) WHERE kind IN ('tool','review_read');
@@ -150,6 +152,7 @@ class RoomService:
                     "rooms",
                     {
                         "scope": "TEXT",
+                        "liaison_id": "TEXT",
                         "native_index_title": "TEXT",
                         "folder_id": "TEXT REFERENCES sidebar_folders(id) ON DELETE SET NULL",
                         "library_deleting": "INTEGER DEFAULT 0",
@@ -245,7 +248,7 @@ class RoomService:
         self.runner = runner or drivers.run_agent
         self.condition = threading.Condition(threading.RLock())
         self.transaction = threading.local()
-        self.workbench = workbench.Workbench(self)
+        self.workbench = workbench.Workbench(self, background_catalog=runner is None)
         self.framework = framework.Framework(self)
         self.workflows = workflows.Workflows(self)
         self.library = library.Library(self, native_store)
@@ -296,6 +299,8 @@ class RoomService:
         self.threads.append(threading.Thread(target=triggers.listen, args=(self,), daemon=True, name="room-signals"))
         for thread in self.threads:
             thread.start()
+        if runner is None:
+            self.workbench.start_catalog_refresh()
 
     @contextmanager
     def tx(self):
@@ -363,7 +368,7 @@ class RoomService:
         with self.condition:
             return self.room_snapshot(self.find(self.db, room_id), after)
 
-    def room_snapshot(self, room, after):
+    def room_snapshot(self, room, after, *, before=None):
         with self.condition:
             room = dict(room)
             room_id = room["id"]
@@ -387,7 +392,7 @@ class RoomService:
                     )
                 ]
             else:
-                events = self.framework.view_events(self.db, room_id, after)
+                events = self.framework.view_events(self.db, room_id, after, before)
             runs = [
                 dict(r)
                 for r in self.db.execute(
@@ -558,9 +563,13 @@ class RoomService:
             elif control:
                 self.control(db, room, last, text)
             else:
-                if last and room["phase"] not in ("done", "intake"):
+                if last and (room["phase"] not in ("done", "intake") or
+                             room["phase"] == "intake" and last["status"] in ("queued", "running")):
                     owner = last["id"] if room["contract_id"] and last["role"] in framework.STAGES else None
                     db.execute("UPDATE events SET event_type='user_interjection',owner_run_id=? WHERE id=?", (owner, user))
+                    window = self.framework.live_turns.get((rid, last["actor"]))
+                    if window and window.broadcast and window.run["id"] == last["id"]:
+                        window.offer(db, user)
                 if room["title"] == "新题目":
                     db.execute(
                         "UPDATE rooms SET title=? WHERE id=?",
@@ -810,6 +819,7 @@ class RoomService:
                             (room["id"], run["actor"]),
                         ).fetchone()
                         chat = chat_index.binding(chat, self.workbench.gemini_mode == "account")
+                        framework.prepare_retry(self.db, room, run)
                         prompt, cutoff, compact = build_prompt(self.db, run, room, chat)
                         try:
                             settings = self.workbench.turn_settings(room, run["actor"], chat)
@@ -901,7 +911,7 @@ class RoomService:
                                 "AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
                                 (run["room_id"], bool(run["workflow_entry_id"]), run["room_id"], json.dumps(new)))]
                     if relevant:
-                        framework.tagged(db, run["room_id"], "progress", "system", "补充已送达 @" + run["actor"] + "：" +
+                        framework.tagged(db, run["room_id"], "progress", "system", "补充已加入请求 @" + run["actor"] + "：" +
                                          "、".join(f"#{n}" for n in relevant), event_type="supplement_delivered",
                                          refs=relevant, run_id=run["id"])
                 run["_sent_ids"] = ids
@@ -927,10 +937,16 @@ class RoomService:
         # Publish the result and retire its cancellation handle under the same
         # lock. A client may resume a paused step as soon as the result is visible.
         with self.tx() as db:
+            eid = run["workflow_entry_id"]
+            pausing = eid and db.execute(
+                "SELECT 1 FROM workflow_runs WHERE current_entry_id=? AND status='stopping'", (eid,)
+            ).fetchone()
             yield db
             db.execute("UPDATE runs SET duration_ms=? WHERE id=?",
                        (int((time.monotonic() - started) * 1000), run["id"]))
             self.active.pop(run["id"], None)
+            if pausing:
+                self.workflows.adopt_at_pause(db, run["room_id"], eid)
             self.framework.finish_handoff(db, run["room_id"])
 
     def work(self):
@@ -992,19 +1008,23 @@ class RoomService:
                 first_request = True
                 library_request = None
                 recent_parts = []
+                callback.steering = liaison.LiveTurn(self.framework, run, cancel).open
                 with drivers.dispatch_runner(self.runner, actor) as cli_runner:
                     while True:
                         if cancel.is_set():
                             raise RuntimeError("本轮已中断。")
                         if first_request:
                             auth = self.workbench.turn_login(actor)
-                        if run["native_client"] == "antigravity" and auth["cli_status"] != "ready":
-                            raise RuntimeError("Antigravity 额度暂不可用。" + (auth["cli_detail"] or "请在 Agent 中心检查账号。"))
                         if not auth["installed"]:
                             raise RuntimeError(f"未安装 {drivers.NAMES[actor]} CLI，请先安装后继续。")
-                        if auth["cli_status"] == "blocked":
-                            raise RuntimeError(auth["cli_detail"])
                         ready = auth["login"] in runner_catalog.READY_LOGINS
+                        if run["native_client"] == "antigravity":
+                            ready = antigravity.can_dispatch(auth["login"], auth["cli_status"], auth["installed"],
+                                                             auth["login_pending"])
+                            if not ready and auth["cli_status"] == "blocked":
+                                raise RuntimeError("Antigravity 额度暂不可用。" + (auth["cli_detail"] or "请在 Agent 中心检查账号。"))
+                        elif auth["cli_status"] == "blocked":
+                            raise RuntimeError(auth["cli_detail"])
                         if auth["login_pending"] and (not ready or auth["reauth_pending"]):
                             raise RuntimeError(f"{NAME[actor]} 正在完成原生登录流程，请稍后继续。")
                         if not ready:
@@ -1031,8 +1051,6 @@ class RoomService:
                             collaboration += coordination.inbox(db, run)
                             if collaboration:
                                 prompt = collaboration.strip() + "\n" + prompt
-                            if first_request and role == "review" and run["retry_of"]:
-                                prompt = framework.review_retry_note(db, current, run).strip() + "\n" + prompt
                             references = media.reference_note(db, current, run)
                             query = (references + "\n" if references else "") + prompt
                             if library_request:
@@ -1335,11 +1353,6 @@ class RoomService:
                     if actual != expected:
                         self.fail(db, run, "审查期间后端文件版本发生变化：" + relative, review_action_required=True)
                         return
-                required = [p for p in json.loads(room["manifest"] or "[]") if p not in recorded or recorded[p] is not None]
-                if error := framework.review_coverage_error(required, framework.review_reads(db, run)):
-                    self.fail(db, run, error)
-                    return
-            if marker == "[[APPROVED]]":
                 if room["scope"] == "backend":
                     phase = "done"
                 elif room["scope"] == "fullstack":
@@ -1687,6 +1700,17 @@ def make_server(service, port=8768):
 
 def open_existing(port, data):
     # Check the local listener before opening the database or starting another scheduler.
+    if os.name == "nt":
+        # Windows can spend two seconds retrying a refused loopback connection.
+        # Exclusive bind succeeds only when the address is free. On any failure
+        # keep the full HTTP identity check, including the data directory.
+        try:
+            with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                probe.bind(("127.0.0.1", port))
+            return False
+        except OSError:
+            pass
     client = HTTPConnection("127.0.0.1", port, timeout=4)
     try:
         client.request("GET", "/api/clock")

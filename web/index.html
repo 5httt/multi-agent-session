@@ -164,6 +164,7 @@
             </div>
             <div id="scroll-view" class="scroll-view">
               <div id="empty-state" class="empty-state" hidden></div>
+              <button id="older-messages" type="button" class="link-btn" hidden>加载更早消息</button>
               <section id="timeline" class="timeline" aria-label="会话共享储存库时间线"></section>
               <section id="live-streams" class="live-streams" aria-label="当前想法" hidden></section>
               <section id="decision-gate" class="decision-gate" aria-label="方案拍板闸门" hidden></section>
@@ -187,20 +188,31 @@
                 <div id="notice-bar" class="notice-bar" role="alert" hidden></div>
 
                 <form id="composer" class="composer">
+                  <div id="contact-bar" class="contact-bar" hidden>
+                    <div id="contact-choice" class="contact-choice">
+                      <button type="button" data-comp-contact id="contact-target">对接人</button>
+                      <label title="更换本群对接人" class="contact-switch">▾
+                        <select id="contact-seat" aria-label="更换本群对接人"></select>
+                      </label>
+                    </div>
+                    <select id="group-continuation" class="mini-select" aria-label="全群消息接续位置" hidden></select>
+                    <span id="contact-progress" class="contact-progress"></span>
+                    <button id="ask-progress" type="button" class="link-btn" title="把进度问题填入输入框" hidden>问进度</button>
+                  </div>
                   <div id="composer-attachments" class="composer-attachments" hidden></div>
                   <input id="composer-file-input" type="file" multiple hidden />
                   <label for="draft" class="visually-hidden">给当前群聊或指定 Agent 发言</label>
                   <textarea
                     id="draft"
                     rows="2"
-                    placeholder="输入需求开始讨论，拖放/粘贴文件，或点下方 @席位 单独下令…"
+                    placeholder="先和对接人聊聊…"
                   ></textarea>
 
                   <!-- Collapsible Options Drawer inside Composer (hidden by default) -->
                   <div id="composer-options-tray" class="composer-options-tray" hidden>
                     <div class="composer-opt-row">
                       <span class="once-label">发送方式</span>
-                      <select id="composer-mode" class="mini-select" title="普通发送默认沿当前流程补充，不重开讨论">
+                      <select id="composer-mode" class="mini-select" title="切换到全群后可补充、重新讨论或记录旁白">
                         <option value="soft">补充继续（不重开）</option>
                         <option value="interrupt">中断当前并重新讨论</option>
                         <option value="note">仅写入背景旁白</option>

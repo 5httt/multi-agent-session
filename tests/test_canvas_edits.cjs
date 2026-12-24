@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { state, toast } = require('../web/js/state.js');
 const { api } = require('../web/js/api.js');
-const { resetWorkflowForChat, loadWorkflowForChat, codeWorkflowOverview, initWorkflowCanvas } = require('../web/js/workflow_canvas.js');
+const { resetWorkflowForChat, loadWorkflowForChat, codeWorkflowOverview, initWorkflowCanvas, refreshWorkflowRun } = require('../web/js/workflow_canvas.js');
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function sample(name, revision = 3) {
@@ -22,13 +22,13 @@ function editor(t, methods = {}) {
     querySelectorAll: selector => ({ '[data-wf-node]': [node], '[data-wf-empty-apply]': [template], '[data-wfi-join-agent]': [agent] }[selector] || []),
     querySelector(selector) {
       if (selector === '#wf-inspector') return this;
-      return ['#wfi-task', '#wf-btn-save', '#wf-btn-new', '#wf-btn-reload', '#wfi-add-chat-seat'].includes(selector)
+      return ['#wfi-task', '#wf-btn-save', '#wf-btn-apply', '#wf-btn-new', '#wf-btn-reload', '#wfi-add-chat-seat'].includes(selector)
         ? { addEventListener: (_, handle) => { listeners[selector] = handle; } } : null;
     },
   };
-  const toastBox = {};
+  const toastBox = {}, badge = {};
   global.document = {
-    getElementById: id => id === 'workflow-workspace' ? root : id === 'toast' ? toastBox : null,
+    getElementById: id => ({ 'workflow-workspace': root, toast: toastBox, 'workflow-mode-badge': badge }[id] || null),
     querySelector: () => null,
   };
   t.after(() => {
@@ -52,7 +52,7 @@ function editor(t, methods = {}) {
   for (const [method, fn] of Object.entries(mocks)) t.mock.method(api, method, fn);
   state.workspaceMode = 'workflow';
   return {
-    requests, root, template, agent,
+    requests, root, template, agent, badge,
     addAnother: () => listeners['#wfi-add-chat-seat'](),
     async select(cid) {
       state.activeChatId = cid;
@@ -67,6 +67,96 @@ function editor(t, methods = {}) {
     click: button => listeners['#wf-btn-' + button](),
   };
 }
+
+test('only the stopped step shows the cause, recovery action and escaped technical detail', async t => {
+  const error = 'Codex thread/resume 失败 <session> already has an active writer';
+  const run = { id: 5, current_entry_id: 40, revision: 2, status: 'waiting_human', error,
+    graph: sample('讨论循环').graph, nodes: { work: { id: 'work', name: '讨论循环', mode: 'round_robin' } },
+    entries: [{ id: 39, node_id: 'work', status: 'cancelled', error:'已按新草稿重新配置' },
+      { id: 40, node_id: 'work', status: 'waiting_human', error, members: ['gemini', 'gpt'] }],
+    wait_reason: { code: 'codex_busy', severity: 'error', label: 'Codex 会话被占用', message: '本轮尚未发送。',
+      action: '释放后点继续。', detail: error, seat: 'gpt', task_id: 332, node_name: '讨论循环' } };
+  const ui = editor(t, { listWorkflowRuns: async () => ({ runs: [run] }), getWorkflowRun: async () => run });
+  await ui.select('A');
+  assert.equal(ui.badge.textContent, 'Codex 会话被占用');
+  assert.match(ui.badge.className, /\berr\b/);
+  const html = ui.root.innerHTML;
+  assert.match(html, /data-wf-play="resume"\s+data-flow-id="5" data-flow-entry="40"\s*>继续/);
+  assert.match(html, /wf-card-top[\s\S]*?Codex 会话被占用[\s\S]*?wf-card-meta/);
+  assert.match(html, /wf-run-dock-head[\s\S]*?Codex 会话被占用[\s\S]*?wf-human-box/);
+  assert.match(html, /wf-entry-card is-current[\s\S]*?Codex 会话被占用[\s\S]*?<\/summary>/);
+  assert.doesNotMatch(html.slice(html.lastIndexOf('wf-entry-card')), /Codex 会话被占用/);
+  for (const text of ['@gpt', '#332', '本轮尚未发送。', '释放后点继续。', '&lt;session&gt;']) assert.ok(html.includes(text), text);
+  assert.equal(html.match(/active writer/g)?.length, 1);
+  assert.match(html, /已按新草稿重新配置/);
+  assert.doesNotMatch(html, /<session>|等待人工处理|form-error/);
+  run.wait_reason = {code:'round_limit', severity:'warning', label:'已达讨论上限', message:'已讨论 2 轮'};
+  await refreshWorkflowRun();
+  assert.equal(ui.badge.textContent, '已达讨论上限');
+  assert.doesNotMatch(ui.root.innerHTML, /active writer|form-error|sync-badge err/);
+  delete run.wait_reason;
+  await refreshWorkflowRun();
+  assert.match(ui.root.innerHTML, /等待人工处理[\s\S]*?active writer/);
+  run.status = run.entries[1].status = 'running';
+  run.error = run.entries[1].error = null;
+  await refreshWorkflowRun();
+  assert.equal(ui.badge.textContent, '运行中');
+  assert.doesNotMatch(ui.root.innerHTML, /active writer|已达讨论上限|等待人工/);
+});
+
+test('while viewing history, resume targets the occupied live seat and never bypasses manual selection', async t => {
+  const entry = {id:40, node_id:'work', status:'waiting_human', members:['gpt']};
+  const live = {id:5, current_entry_id:40, status:'waiting_human', entries:[entry],
+    wait_reason:{code:'codex_busy', severity:'error', label:'Codex 会话被占用'},
+    graph: sample('讨论循环').graph, nodes:{work:{id:'work',mode:'round_robin'}}};
+  const past = {id:4,status:'completed',graph:sample('历史运行').graph,entries:[]};
+  const ui = editor(t, {
+    listWorkflowRuns: async () => ({runs:[{id:live.id, status:live.status, current_entry_id:40}, past]}),
+    getWorkflowRun: async (_,id) => id === 5 ? live : past,
+  });
+  await ui.select('A');
+  await refreshWorkflowRun('A', 4);
+  assert.match(ui.root.innerHTML, /历史运行/);
+  assert.match(ui.root.innerHTML, /data-wf-play="resume"\s+data-flow-id="5" data-flow-entry="40"/);
+  entry.route_state = 'awaiting_choice';
+  live.wait_reason = {code:'route_choice', severity:'warning', label:'待选择去向'};
+  await refreshWorkflowRun();
+  assert.equal(ui.badge.textContent, '待选择去向');
+  assert.doesNotMatch(ui.root.innerHTML, /data-wf-play="resume"/);
+  entry.route_state = null;
+  entry.members = [];
+  live.wait_reason = {code:'no_reviewer', severity:'warning', label:'缺少审查席位', action:'请调整审查席位并应用草稿。'};
+  await refreshWorkflowRun('A', 5);
+  assert.match(ui.root.innerHTML, /请调整审查席位并应用草稿/);
+  assert.doesNotMatch(ui.root.innerHTML, /data-wf-play="resume"|结束流程」调整草稿/);
+});
+
+test('applying a saved draft targets the selected pause, refreshes the overview and never resumes', async t => {
+  const actions = [];
+  let run = { id: 8, workflow_id: 18, current_entry_id: 24, revision: 2, status: 'waiting_human',
+    graph: sample('old').graph, nodes: { work: { id: 'work', mode: 'single', agents: ['gemini'] } },
+    entries: [{ id: 24, node_id: 'work', status: 'waiting_human', members: ['gemini'] }] };
+  const ui = editor(t, {
+    listWorkflowRuns: async () => ({runs:[run]}), getWorkflowRun: async () => run,
+    workflowRunAction: async (cid, wid, body) => {
+      actions.push({cid, wid, ...body});
+      run = {...run, revision:3, current_entry_id:25, graph:sample('new').graph,
+        nodes:{work:{id:'work',mode:'single',agents:['gpt']}},
+        entries:[...run.entries, {id:25,node_id:'work',members:['gpt'],status:'waiting_human'}]};
+      return run;
+    },
+  });
+  await ui.select('A');
+  assert.match(ui.root.innerHTML, /id="wf-btn-apply"/);
+  ui.click('apply');
+  await tick();
+  assert.equal(actions.length, 1);
+  assert.deepEqual(actions[0], {cid:'A',wid:8,action:'apply_draft',entry_id:24,revision:3,run_revision:2,
+    request_id:actions[0].request_id});
+  assert.equal(codeWorkflowOverview().current_entry_id,25);
+  assert.equal(codeWorkflowOverview().status,'waiting_human');
+  assert.equal(ui.requests.length,0);
+});
 
 test('Codex joins as the legacy gpt agent and the new seat is immediately bound to the edited step', async t => {
   const ui = editor(t);

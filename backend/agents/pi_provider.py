@@ -60,6 +60,15 @@ def _handler(provider, model, opts, suffix, key, stopped):
         def log_message(self, *args):
             pass
 
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except (ConnectionAbortedError, ConnectionResetError):
+                # Pi can close an unused preconnected socket when its RPC session ends.
+                if getattr(self, "raw_requestline", b""):
+                    raise
+                self.close_connection = True
+
         def do_POST(self):
             token = (self.headers.get("x-api-key") or self.headers.get("x-goog-api-key")
                      or self.headers.get("Authorization", "").removeprefix("Bearer "))

@@ -73,8 +73,13 @@ def run(command, packet, cwd, options, notify, cancel, role):
         raise ValueError("DeepSeek Harness 会话编号无效")
     turn = drivers.Turn("dsh", role, cwd, notify, workflow=bool(options.get("workflow_step")))
     env = {**os.environ, **options.get("process_env", {})}
-    with _client(command, cwd, env, notify, cancel) as client:
-        client.send(packet)
+    with _client(command, cwd, env, notify, cancel) as client, ExitStack() as stack:
+        inbox = None
+
+        def steer(text):
+            client.send(dict(type="steer", id=inbox.inflight, session_id=turn.session, text=text))
+
+        client.send(dict(packet, steering=bool(getattr(notify, "steering", None))))
         while True:
             event = _next(client)
             kind = event.get("type")
@@ -88,6 +93,11 @@ def run(command, packet, cwd, options, notify, cancel, role):
                     notify("model", event["model"])
             elif kind == "sent":
                 notify("request_sent", "")
+                if turn.session and event.get("steering") is True and not inbox:
+                    inbox = stack.enter_context(client.steering(notify, steer))
+            elif kind == "steer" and inbox and inbox.inflight and event.get("id") == inbox.inflight:
+                if event.get("session_id") == turn.session:
+                    inbox.settle("accepted" if event.get("accepted") is True else "uncertain")
             elif kind == "tool":
                 name = event.get("name") or ""
                 turn.tool(name, event["status"], call_id=event.get("call_id"),

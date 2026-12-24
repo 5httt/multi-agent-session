@@ -55,9 +55,6 @@ export function initHub(callbacks) {
 
 export function switchHubTab(tab, rescan = false) {
   state.hubTab = tab;
-  if (tab === 'accounts') {
-    for (const [id, quota] of codexQuotas) if (!quota.loading) codexQuotas.delete(id);
-  }
   document.querySelectorAll('[data-hub-tab]').forEach((b) => {
     b.classList.toggle('active', b.dataset.hubTab === tab);
     b.setAttribute('aria-selected', String(b.dataset.hubTab === tab));
@@ -72,7 +69,8 @@ export function switchHubTab(tab, rescan = false) {
       if (agent.source_kind !== 'acp' || !src?.discovered_from ||
           !src.command?.includes(src.discovered_from) || initialClientChecks.has(agent.id)) continue;
       const client = state.clients.find(c => c.agent_id === agent.id);
-      if (client?.login_status !== 'unknown') continue;
+      const stale = client?.catalog_stale && ['logged_in', 'available', 'needs_login'].includes(client.login_status);
+      if (client?.login_status !== 'unknown' && !stale) continue;
       initialClientChecks.add(agent.id);
       void recheckLocalLogin(agent.id, false, true);
     }
@@ -110,10 +108,10 @@ export async function refreshLoginView() {
   }
 }
 
-export async function refreshSourcesData() {
+export async function refreshSourcesData(agents = null) {
   ++loginViewRevision;
   const [agentsRes, providersRes, accountsRes] = await Promise.all([
-    api.listAgents(),
+    agents || api.listAgents(),
     api.listProviders().catch(() => ({ providers: [] })),
     api.listAccounts().catch(() => ({ accounts: [], clients: [] })),
   ]);
@@ -150,7 +148,7 @@ export function renderRunnerDots() {
   const native = state.runners.map((info) => ({
     name: info.client_name || BRAND[info.runner]?.name || info.runner,
     status: !info.installed ? 'missing' : info.cli_status === 'blocked' ? 'blocked' : info.login,
-    detail: info.cli_detail,
+    detail: info.catalog_pending ? '正在检查' : info.catalog_error || info.cli_detail,
   }));
   const registered = state.clients.filter((c) => c.agent_id).map((c) => ({
     name: c.client_name, status: c.login_status,
@@ -307,7 +305,7 @@ async function pollAccountStatus() {
       const completed = changed.filter(c => state.clients.find(item => item.agent_id === c.agent_id)?.login_status !== 'logging_in');
       if (completed.length) toast(completed.map((c) => {
         const cat = state.modelsByAgent.get(c.agent_id);
-        return `${c.client_name} · ${cat?.login_error || LOGIN_LABELS[cat?.login_status] || '已更新'}`;
+        return `${c.client_name} · ${localIssue(cat) || LOGIN_LABELS[cat?.login_status] || '已更新'}`;
       }).join(' · '));
     }
   } catch {
@@ -456,7 +454,8 @@ export function localLoginControls(catalog) {
   const aid = catalog.login_agent_id;
   if (catalog.source === 'dsh') return '';
   if (aid && catalog.source === 'pi') {
-    return `<button type="button" class="btn btn-secondary btn-xs" data-select-api="${escapeHtml(aid)}">选择 API</button>`;
+    return `<button type="button" class="btn btn-secondary btn-xs" data-import-api="${escapeHtml(aid)}">导入 API</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-select-api="${escapeHtml(aid)}">选择 API</button>`;
   }
   if (!aid || catalog.auth_methods?.length === 0 || catalog.login_status === 'not_required') return '';
   const methods = catalog.auth_methods || [];
@@ -481,6 +480,10 @@ export function localLoginControls(catalog) {
   </span>${actions}`;
 }
 
+function localIssue(catalog) {
+  return catalog?.login_error || catalog?.catalog_error;
+}
+
 async function recheckLocalLogin(aid, cancel = false, quiet = false) {
   if (localChecks.has(aid)) return;
   localChecks.add(aid);
@@ -494,7 +497,7 @@ async function recheckLocalLogin(aid, cancel = false, quiet = false) {
     if (quiet) return;
     const cat = state.modelsByAgent.get(aid);
     toast(cancel ? '已取消等待' : cat?.login_status === 'logging_in'
-      ? '客户端还未确认登录。请完成原生授权后重新检测。' : cat?.login_error || LOGIN_LABELS[cat?.login_status] || '已更新');
+      ? '客户端还未确认登录。请完成原生授权后重新检测。' : localIssue(cat) || LOGIN_LABELS[cat?.login_status] || '已更新');
   } catch (err) { if (!quiet) toast(err.message); }
   finally { localChecks.delete(aid); }
 }
@@ -504,6 +507,7 @@ export function bindLocalControls(root) {
   root.querySelectorAll('[data-local-check]').forEach(b => b.onclick = () => recheckLocalLogin(b.dataset.localCheck));
   root.querySelectorAll('[data-cancel-login]').forEach(b => b.onclick = () => recheckLocalLogin(b.dataset.cancelLogin, true));
   root.querySelectorAll('[data-select-api]').forEach(b => b.onclick = () => openRegisteredAgent(b.dataset.selectApi));
+  root.querySelectorAll('[data-import-api]').forEach(b => b.onclick = () => openRegisteredAgent(b.dataset.importApi, { importApi: true }));
   root.querySelectorAll('[data-local-auth]').forEach((box) => {
     const btn = box.querySelector('button'), select = box.querySelector('select');
     select.onchange = () => selectedLoginMethods.set(box.dataset.localAuth, select.value);
@@ -530,7 +534,7 @@ export function bindLocalControls(root) {
         hooks.onCatalogChanged();
         if (state.view === 'hub') renderHub();
         const cat = state.modelsByAgent.get(aid);
-        toast(cat?.login_status === 'logging_in' ? '等待客户端授权' : cat?.login_error || result.detail || LOGIN_LABELS[cat?.login_status || result.login] || '已更新');
+        toast(cat?.login_status === 'logging_in' ? '等待客户端授权' : localIssue(cat) || result.detail || LOGIN_LABELS[cat?.login_status || result.login] || '已更新');
       } catch (err) { toast(err.message); }
       finally { btn.disabled = false; }
     };
@@ -545,7 +549,7 @@ export function bindLocalControls(root) {
         await refreshSourcesData();
         hooks.onCatalogChanged();
         if (state.view === 'hub') renderHub();
-        toast([LOGIN_LABELS[catalog.login_status], catalog.login_error || `已读取 ${catalog.models.length} 个模型`].filter(Boolean).join(' · '));
+        toast([LOGIN_LABELS[catalog.login_status], localIssue(catalog) || `已读取 ${catalog.models.length} 个模型`].filter(Boolean).join(' · '));
       } catch (err) { toast(err.message); }
       finally { btn.disabled = false; }
     };
@@ -565,9 +569,9 @@ function loginBadge(status = 'unknown') {
 
 function accountModelList(models = [], clientName = '') {
   if (!models.length) return '';
-  const routesOnly = /workbuddy|codebuddy/i.test(clientName) &&
-    models.every(m => !m.provider && /^(fast|balanced|primary|deep)$/i.test(m.name || m.id));
-  return `<details class="model-catalog"><summary>${routesOnly ? '客户端选项' : '可用模型'}（${models.length}）</summary>
+  const routesOnly = models.every(m => m.name?.startsWith('自动路由 · ')) ||
+    (/workbuddy|codebuddy/i.test(clientName) && models.every(m => !m.provider && /^(fast|balanced|primary|deep)$/i.test(m.name || m.id)));
+  return `<details class="model-catalog"><summary>${routesOnly ? '自动路由' : '可用模型'}（${models.length}）</summary>
     ${routesOnly ? '<div class="card-actor-role">客户端仅返回这些选项，未提供具体厂商和模型。</div>' : ''}
     <ul>${models.map(m => `<li><span title="${escapeHtml(m.id)}">${escapeHtml(m.name || m.id)}</span>
       <span>${escapeHtml((m.efforts || []).filter(level => level !== 'auto').map(level => EFFORT_LABELS[level] || level).join(' / '))}</span></li>`).join('')}</ul></details>`;
@@ -604,12 +608,12 @@ function renderHubAccounts(body) {
       ${actorBadgeHtml({id:aid,agent_id:aid,display_tag:group.client_name})}
       <strong>${escapeHtml(agent ? agentLabel(agent, group.client_name) : group.client_name)}</strong></div>${loginBadge(cat.login_status)}</div>
       ${cat.source === 'pi' ? `<div class="card-actor-role">${escapeHtml(provider?.name || cat.provider_name || 'Pi 本机配置')}</div>` : ''}
-      ${cat.source === 'dsh' ? '<div class="card-actor-role">使用 dsh 的本机模型配置。更换提供方后请刷新模型。</div>' : ''}
+      ${cat.source === 'dsh' ? '<div class="card-actor-role">使用该客户端的本机模型配置。更换提供方后请刷新模型。</div>' : ''}
       ${manual ? '<div class="card-actor-role">在客户端配置账号，在 Agent 中填写模型 ID。</div>' : ''}
       ${group.legacy ? '<div class="card-actor-role">重启工作台后可使用此客户端的登录接口。</div>' : ''}
       <div class="seat-action-bar">${group.legacy || manual ? '' : localLoginControls(cat) + localRefreshButton(aid)}
         <button type="button" class="btn btn-ghost btn-xs" data-local-edit="${escapeHtml(aid)}">配置 Agent</button></div>
-      ${cat.login_error && cat.login_status !== 'logging_in' ? `<div class="form-error">${escapeHtml(cat.login_error)}</div>` : ''}
+      ${localIssue(cat) && cat.login_status !== 'logging_in' ? `<div class="form-error">${escapeHtml(localIssue(cat))}</div>` : ''}
       ${accountModelList(cat.models, group.client_name)}</div>`;
   });
   const accounts = state.accounts.filter(acc => acc.id === (acc.login_account_id || acc.id));
@@ -627,7 +631,7 @@ function renderHubAccounts(body) {
     const title = acc.label && acc.label !== group.client_name ? group.client_name + ' · ' + acc.label : group.client_name;
     return `<div class="hub-card"><div class="card-head"><div class="card-actor">
       ${actorBadgeHtml(badge)}<strong title="${escapeHtml(acc.config_dir || id)}">${escapeHtml(title)}</strong></div>
-      ${loginBadge(status)}</div>
+      ${acc.catalog_pending && status === 'unknown' ? '<span class="sync-badge warn">检查中</span>' : loginBadge(status)}</div>
       <div class="seat-action-bar">
         <button type="button" class="btn ${ready ? 'btn-secondary' : 'btn-primary'} btn-xs" data-acc-login="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>${pending ? '等待授权…' : ready ? '重新登录' : '登录'}</button>
         <button type="button" class="btn btn-ghost btn-xs" data-acc-check="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>检查状态 / 刷新模型</button>
@@ -637,6 +641,7 @@ function renderHubAccounts(body) {
         const a = state.agents.find(a => a.id === aid);
         return a ? `<button type="button" class="btn btn-ghost btn-xs" data-local-edit="${escapeHtml(aid)}">配置 ${escapeHtml(agentLabel(a, group.client_name))}</button>` : '';
       }).join('')}</div>
+      ${acc.catalog_stale ? '<div class="card-actor-role">上次的模型目录</div>' : ''}
       ${acc.detail ? `<div class="card-actor-role">${escapeHtml(acc.detail)}</div>` : ''}
       ${acc.runner === 'gpt' && status === 'logged_in' ? codexQuotaHtml(id) : ''}
       ${accountModelList(normalizeModelsResponse({models:acc.models || {}}).models)}</div>`;
@@ -849,13 +854,13 @@ function renderHubAgents(body) {
           <div style="display:flex;gap:5px;flex-wrap:wrap">
             <span class="pill evidence">模型：${escapeHtml(a.model || '运行器默认')}</span>
             <span class="pill evidence">强度：${escapeHtml(EFFORT_LABELS[a.effort] || a.effort || '自动')}</span>
-            <span class="pill">目录：${catalog.models.length} 项</span>
+            <span class="pill">${loginAcc?.catalog_stale || catalog.catalog_error ? '上次目录' : '目录'}：${catalog.models.length} 项</span>
             ${loginStatus ? loginBadge(loginStatus) : ''}
             ${imgMeta ? `<span class="sync-badge ${imgMeta[1]}">${escapeHtml(imgMeta[0])}</span>` : ''}
             ${paramPills}
           </div>
           ${
-            !catalog.models.length
+            !catalog.models.length && !loginAcc?.catalog_pending
               ? `<div class="card-actor-role">${
                   loginAccId
                     ? `模型目录为空：请先登录 ${escapeHtml(clientName || '客户端')} 或点击「刷新模型」`
@@ -887,7 +892,7 @@ function renderHubAgents(body) {
                   : `<button type="button" class="btn btn-ghost btn-xs" data-edit-agent="${escapeHtml(a.id)}">配置来源</button>`
             }
           </div>
-          ${catalog.login_error && loginStatus !== 'logging_in' ? `<div class="form-error">${escapeHtml(catalog.login_error)}</div>` : ''}
+          ${localIssue(catalog) && loginStatus !== 'logging_in' ? `<div class="form-error">${escapeHtml(localIssue(catalog))}</div>` : ''}
           ${accountModelList(catalog.models, clientName)}
           <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">${
             a.role_prompt
@@ -1004,7 +1009,7 @@ function renderHubDiscover(body) {
               ? 'Codex 配置来源'
               : missingRuntime
                 ? '缺少运行环境'
-                : item.kind === 'installed_cli' ? '尚未适配' : '参考来源'
+                : item.status === 'incomplete' ? '安装不完整' : item.kind === 'installed_cli' ? '尚未适配' : '参考来源'
         }</span>`;
         if (item.agent_id) {
           actionHtml = `<button type="button" class="btn btn-secondary btn-xs" data-config-agent="${escapeHtml(item.agent_id)}">配置 Agent</button>`;
@@ -1275,20 +1280,13 @@ function openAccountModal() {
   );
 }
 
-export function openProviderModal(existing) {
+const PI_PROTOCOLS = ['openai_compatible', 'anthropic', 'gemini_api', 'ollama'];
+const NEW_PI_PROVIDER = '__new_pi_provider__';
+
+function providerFields(existing, forPi = false) {
   const isEdit = Boolean(existing?.id);
   const initialAuthMode = existing?.secret_ref?.startsWith('env:') ? 'env' : 'key';
-  openModal(
-    `
-    <div class="modal-head">
-      <div>
-        <h2 class="modal-title">${isEdit ? '编辑 API 提供方' : '添加 API / 模型网关提供方'}</h2>
-        <p class="modal-sub">支持 OpenAI 兼容（DeepSeek / OpenRouter / vLLM）、Anthropic、Gemini API、Ollama、Webhook</p>
-      </div>
-      <button type="button" class="icon-btn" data-close-modal>✕</button>
-    </div>
-    <form id="prov-form" class="modal-body" autocomplete="off">
-      <div id="prov-err" class="form-error" hidden></div>
+  return `
       <div class="form-grid-2">
         <div class="field-group">
           <label class="ins-label" for="pf-name">提供方名称</label>
@@ -1300,6 +1298,7 @@ export function openProviderModal(existing) {
           <label class="ins-label" for="pf-proto">协议类型</label>
           <select id="pf-proto" class="select">
             ${Object.entries(PROTOCOL_LABELS)
+              .filter(([k]) => !forPi || PI_PROTOCOLS.includes(k))
               .map(
                 ([k, v]) =>
                   `<option value="${k}" ${(existing?.protocol || 'openai_compatible') === k ? 'selected' : ''}>${escapeHtml(
@@ -1325,7 +1324,7 @@ export function openProviderModal(existing) {
             <button type="button" class="seg-btn" data-auth-mode="none">无需凭据</button>
           </div>
         </div>
-        <input id="pf-key" class="input mono" type="password" placeholder="${
+        <input id="pf-key" autocomplete="new-password" class="input mono" type="password" placeholder="${
           isEdit && existing.secret_ref ? '留空保持原密钥不变，输入新 Key 将更新' : '输入 API Key（自动交给系统 Keyring 保存）'
         }" ${initialAuthMode !== 'key' ? 'hidden' : ''} />
         <input id="pf-env" class="input mono" type="text" placeholder="env:MY_API_KEY" value="${escapeHtml(
@@ -1349,6 +1348,59 @@ export function openProviderModal(existing) {
           </div>
         </div>
       </details>
+  `;
+}
+
+function bindProviderFields(dialog, forPi = false) {
+  let authMode = dialog.querySelector('[data-auth-mode].active').dataset.authMode;
+  const keyInput = dialog.querySelector('#pf-key');
+  const envInput = dialog.querySelector('#pf-env');
+  dialog.querySelectorAll('[data-auth-mode]').forEach((btn) => {
+    btn.onclick = () => {
+      authMode = btn.dataset.authMode;
+      dialog.querySelectorAll('[data-auth-mode]').forEach((x) => x.classList.toggle('active', x === btn));
+      keyInput.hidden = authMode !== 'key';
+      envInput.hidden = authMode !== 'env';
+    };
+  });
+  return () => {
+    const headersRaw = dialog.querySelector('#pf-headers').value.trim();
+    const extraRaw = dialog.querySelector('#pf-extra').value.trim();
+    const payload = {
+      name: dialog.querySelector('#pf-name').value.trim(),
+      protocol: dialog.querySelector('#pf-proto').value,
+      base_url: dialog.querySelector('#pf-url').value.trim(),
+      enabled: forPi || dialog.querySelector('#pf-enabled').checked,
+      headers: headersRaw ? JSON.parse(headersRaw) : {},
+      extra_body: extraRaw ? JSON.parse(extraRaw) : {},
+    };
+    if (authMode === 'key' && keyInput.value.trim()) {
+      payload.api_key = keyInput.value.trim();
+    } else if (authMode === 'env' && envInput.value.trim()) {
+      payload.secret_ref = envInput.value.trim();
+    } else if (authMode === 'none') {
+      payload.secret_ref = null;
+    } else if (forPi) {
+      throw new Error(authMode === 'env' ? '请填写环境变量引用，例如 env:MY_API_KEY' : '请输入 API Key，或选「无需凭据」');
+    }
+    return payload;
+  };
+}
+
+export function openProviderModal(existing) {
+  const isEdit = Boolean(existing?.id);
+  openModal(
+    `
+    <div class="modal-head">
+      <div>
+        <h2 class="modal-title">${isEdit ? '编辑 API 提供方' : '添加 API / 模型网关提供方'}</h2>
+        <p class="modal-sub">支持 OpenAI 兼容（DeepSeek / OpenRouter / vLLM）、Anthropic、Gemini API、Ollama、Webhook</p>
+      </div>
+      <button type="button" class="icon-btn" data-close-modal>✕</button>
+    </div>
+    <form id="prov-form" class="modal-body" autocomplete="off">
+      <div id="prov-err" class="form-error" hidden></div>
+      ${providerFields(existing)}
     </form>
     <div class="modal-foot">
       <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
@@ -1362,41 +1414,15 @@ export function openProviderModal(existing) {
     </div>
     `,
     (dialog) => {
-      let authMode = initialAuthMode;
       dialog.querySelectorAll('[data-close-modal]').forEach((b) => (b.onclick = closeModal));
-      const keyInput = dialog.querySelector('#pf-key');
-      const envInput = dialog.querySelector('#pf-env');
-      dialog.querySelectorAll('[data-auth-mode]').forEach((btn) => {
-        btn.onclick = () => {
-          authMode = btn.dataset.authMode;
-          dialog.querySelectorAll('[data-auth-mode]').forEach((x) => x.classList.toggle('active', x === btn));
-          keyInput.hidden = authMode !== 'key';
-          envInput.hidden = authMode !== 'env';
-        };
-      });
+      const readProvider = bindProviderFields(dialog);
       dialog.querySelector('#prov-form').onsubmit = async (e) => {
         e.preventDefault();
         const errBox = dialog.querySelector('#prov-err');
         const btn = dialog.querySelector('#pf-submit');
         errBox.hidden = true;
         try {
-          const headersRaw = dialog.querySelector('#pf-headers').value.trim();
-          const extraRaw = dialog.querySelector('#pf-extra').value.trim();
-          const payload = {
-            name: dialog.querySelector('#pf-name').value.trim(),
-            protocol: dialog.querySelector('#pf-proto').value,
-            base_url: dialog.querySelector('#pf-url').value.trim(),
-            enabled: dialog.querySelector('#pf-enabled').checked,
-            headers: headersRaw ? JSON.parse(headersRaw) : {},
-            extra_body: extraRaw ? JSON.parse(extraRaw) : {},
-          };
-          if (authMode === 'key' && keyInput.value.trim()) {
-            payload.api_key = keyInput.value.trim();
-          } else if (authMode === 'env' && envInput.value.trim()) {
-            payload.secret_ref = envInput.value.trim();
-          } else if (authMode === 'none') {
-            payload.secret_ref = null;
-          }
+          const payload = readProvider();
           btn.disabled = true;
           const saved = isEdit ? await api.updateProvider(existing.id, payload) : await api.createProvider(payload);
           await refreshSourcesData();
@@ -1413,10 +1439,10 @@ export function openProviderModal(existing) {
   );
 }
 
-export async function openRegisteredAgent(aid) {
+export async function openRegisteredAgent(aid, prefill = {}) {
   try {
     const [agent] = await Promise.all([api.getAgent(aid), loadAgentModels([aid])]);
-    openAgentModal(agent);
+    openAgentModal(agent, prefill);
   } catch (err) {
     toast('读取 Agent 配置失败：' + err.message);
   }
@@ -1486,6 +1512,7 @@ export function openAgentModal(existing, prefill = {}) {
           <label class="ins-label" for="ag-provider">API 提供方</label>
           <select id="ag-provider" class="select">
             <option value="">— 选择提供方 —</option>
+            <option value="${NEW_PI_PROVIDER}" hidden>＋ 导入新 API</option>
             ${state.providers
               .map(
                 (p) =>
@@ -1507,6 +1534,7 @@ export function openAgentModal(existing, prefill = {}) {
         </div>
       </div>
 
+      <fieldset id="ag-pi-fields" class="field-group" hidden disabled></fieldset>
       <!-- Custom CLI / ACP / MCP command -->
       <div id="ag-cmd-section" class="field-group" hidden>
         <label class="ins-label" for="ag-cmd">启动命令与参数（JSON 数组）</label>
@@ -1614,6 +1642,10 @@ export function openAgentModal(existing, prefill = {}) {
       const provSel = dialog.querySelector('#ag-provider');
       const adapterSel = dialog.querySelector('#ag-adapter');
       const isPi = () => kindSel.value === 'custom_cli' && adapterSel.value === 'pi';
+      const addingPiApi = () => isPi() && provSel.value === NEW_PI_PROVIDER;
+      const piFields = dialog.querySelector('#ag-pi-fields');
+      const agentForm = dialog.querySelector('#ag-form');
+      let readPiProvider;
       const usesProvider = () => ['api','webhook','mcp'].includes(kindSel.value) || isPi();
       const cliSec = dialog.querySelector('#ag-cli-section');
       const apiSec = dialog.querySelector('#ag-api-section');
@@ -1727,13 +1759,16 @@ export function openAgentModal(existing, prefill = {}) {
         currentCatalog = resolveModalCatalog();
         const opts = currentCatalog.models || [];
         const harness = kindSel.value === 'custom_cli' && adapterSel.value === 'dsh';
-        modelInput.placeholder = harness ? 'provider/model' : '手填模型 ID（留空使用默认）';
+        const piApi = isPi() && Boolean(provSel.value);
+        if (piApi && !opts.length) manualMode = true;
+        modelInput.placeholder = piApi ? '必填，填写提供方的模型 ID' : harness ? 'provider/model' : '手填模型 ID（留空使用默认）';
+        modelInput.required = piApi && manualMode;
         const knownIds = opts.map((m) => m.id);
         if (selectedModel && !knownIds.includes(selectedModel)) {
           manualMode = true;
         }
         modelSel.innerHTML =
-          `<option value="" ${!selectedModel && !manualMode ? 'selected' : ''}>使用默认模型</option>` +
+          `<option value="" ${!selectedModel && !manualMode ? 'selected' : ''} ${piApi ? 'disabled' : ''}>${piApi ? '选择 API 模型' : '使用默认模型'}</option>` +
           opts
             .map(
               (m) =>
@@ -1750,7 +1785,8 @@ export function openAgentModal(existing, prefill = {}) {
         const loginAccId = currentCatalog.login_account_id || null;
         const loginAcc = loginAccId ? state.accounts.find((a) => a.id === loginAccId) : null;
         const isPending = loginAcc?.status === 'logging_in';
-        const emptyHint = harness ? '选择模型或手填 provider/model，留空沿用本机配置。' : !opts.length
+        const emptyHint = addingPiApi() ? '可直接填模型 ID，也可保存接口后读取模型。' :
+          harness ? '选择模型或手填 provider/model，留空沿用本机配置。' : !opts.length
           ? loginAccId
             ? `当前「${cName || '客户端'}」模型目录为空，请先登录或刷新模型`
             : provSel.value && usesProvider()
@@ -1759,7 +1795,7 @@ export function openAgentModal(existing, prefill = {}) {
           : `${cName || '当前来源'} · ${opts.length} 个可用模型`;
 
         catalogBar.innerHTML = `
-          <span class="card-actor-role">${escapeHtml(currentCatalog.login_error || emptyHint)}</span>
+          <span class="card-actor-role">${escapeHtml(localIssue(currentCatalog) || emptyHint)}</span>
           <div style="display:flex;gap:5px;flex-shrink:0">
             ${
               loginAccId
@@ -1770,7 +1806,7 @@ export function openAgentModal(existing, prefill = {}) {
                 : currentCatalog.can_refresh_models
                   ? (isPi() ? '' : localLoginControls(currentCatalog)) + '<button type="button" class="btn btn-secondary btn-xs" id="ag-acp-models">读取模型</button>'
                 : provSel.value && usesProvider()
-                  ? `<button type="button" class="btn btn-ghost btn-xs" id="ag-test-prov-btn">刷新模型</button>`
+                  ? `<button type="button" class="btn btn-ghost btn-xs" id="ag-test-prov-btn">${addingPiApi() ? '保存 API 并读取模型' : '刷新模型'}</button>`
                   : ''
             }
           </div>
@@ -1790,7 +1826,7 @@ export function openAgentModal(existing, prefill = {}) {
             if (acpRefresh.isConnected) {
               manualMode = Boolean(selectedModel) && !catalog.models.some((m) => m.id === selectedModel);
               renderCatalogControls();
-              toast(catalog.models.length ? `已读取 ${catalog.models.length} 个模型` : '此 Agent 未提供模型列表');
+              toast(localIssue(catalog) || (catalog.models.length ? `已读取 ${catalog.models.length} 个模型` : '此 Agent 未提供模型列表'));
             }
           } catch (err) {
             toast('读取模型失败：' + err.message);
@@ -1830,14 +1866,17 @@ export function openAgentModal(existing, prefill = {}) {
         const testProvBtn = catalogBar.querySelector('#ag-test-prov-btn');
         if (testProvBtn) {
           testProvBtn.onclick = async () => {
+            if (provSel.disabled) return;
             const serial = ++catalogSerial;
-            const pid = provSel.value;
             testProvBtn.disabled = true;
             try {
+              const pid = await ensureProvider();
+              if (!agentForm.isConnected || serial !== catalogSerial) return;
               const res = await api.testProvider(pid);
               await Promise.all([refreshSourcesData(), loadAgentModels()]);
-              if (!dialog.isConnected || serial !== catalogSerial) return;
+              if (!agentForm.isConnected || serial !== catalogSerial) return;
               hooks.onCatalogChanged();
+              if (!selectedModel) manualMode = false;
               syncSections();
               toast(`已刷新提供方模型（${Object.keys(res.models || {}).length} 项）`);
             } catch (err) {
@@ -1857,13 +1896,21 @@ export function openAgentModal(existing, prefill = {}) {
         dialog.querySelector('#ag-adapter-wrap').hidden = k !== 'custom_cli';
         const hint = dialog.querySelector('#ag-pi-hint');
         hint.hidden = !isPi();
-        const supported = state.providers.filter(p => p.enabled !== false && p.enabled !== 0 &&
-          ['openai_compatible','anthropic','gemini_api','ollama'].includes(p.protocol));
+        const supported = state.providers.filter(p => p.enabled !== false && p.enabled !== 0 && PI_PROTOCOLS.includes(p.protocol));
         provSel.options[0].textContent = isPi() ? '使用 Pi 本机配置' : '— 选择提供方 —';
         for (const option of provSel.options) {
+          if (option.value === NEW_PI_PROVIDER) {
+            option.hidden = option.disabled = !isPi();
+            continue;
+          }
           option.disabled = Boolean(isPi() && option.value && !supported.some(p => p.id === option.value));
         }
-        hint.textContent = supported.length ? '使用已导入的 API，或沿用 Pi 本机模型。' : '要绑定 API，请先在「API 提供方」中添加接口。';
+        piFields.hidden = piFields.disabled = !addingPiApi();
+        if (addingPiApi() && !readPiProvider) {
+          piFields.innerHTML = providerFields(null, true);
+          readPiProvider = bindProviderFields(piFields, true);
+        }
+        hint.textContent = addingPiApi() ? '保存后由 Pi 使用此 API。' : '可选择已有接口、导入新 API 或使用 Pi 本机配置。';
         borrowWrap.hidden = k !== 'api';
         cmdSec.hidden = !(k === 'custom_cli' || k === 'acp' || k === 'mcp');
         toolNameEl.hidden = k !== 'mcp';
@@ -1893,6 +1940,34 @@ export function openAgentModal(existing, prefill = {}) {
         renderCatalogControls();
       };
 
+      // Keep the new provider selected if model discovery or the Agent save fails.
+      // Retrying the edit must not create a second keyring entry.
+      const ensureProvider = async () => {
+        if (!addingPiApi()) return provSel.value;
+        for (const field of piFields.querySelectorAll('input')) {
+          if (!field.reportValidity()) throw new Error('请完整填写 API 提供方信息');
+        }
+        const payload = readPiProvider();
+        const serial = catalogSerial;
+        const submit = dialog.querySelector('#ag-submit');
+        const busy = submit.disabled;
+        submit.disabled = provSel.disabled = piFields.disabled = true;
+        try {
+          const saved = await api.createProvider(payload);
+          state.providers = [...state.providers.filter(p => p.id !== saved.id), saved];
+          if (!agentForm.isConnected || serial !== catalogSerial) throw new Error('API 已保存，配置已切换，请重新选择');
+          provSel.add(new Option(saved.name + ' (' + saved.protocol + ')', saved.id));
+          provSel.value = saved.id;
+          piFields.replaceChildren();
+          readPiProvider = null;
+          syncSections();
+          return saved.id;
+        } finally {
+          submit.disabled = busy;
+          provSel.disabled = false;
+          piFields.disabled = !addingPiApi();
+        }
+      };
       const resetSelection = () => {
         selectedModel = '';
         selectedEffort = 'auto';
@@ -1918,9 +1993,10 @@ export function openAgentModal(existing, prefill = {}) {
       provSel.onchange = () => {
         resetSelection();
         dialog.querySelector('#ag-api-mode').value = '';
-        renderCatalogControls();
+        syncSections();
       };
       modelSel.onchange = () => {
+        modelInput.required = isPi() && Boolean(provSel.value) && modelSel.value === '__custom__';
         if (modelSel.value === '__custom__') {
           manualMode = true;
           modelInput.hidden = false;
@@ -1942,7 +2018,12 @@ export function openAgentModal(existing, prefill = {}) {
         selectedEffort = effortSel.value || 'auto';
       };
 
-      dialog.querySelector('#ag-form').addEventListener('catalogchange', renderCatalogControls);
+      agentForm.addEventListener('catalogchange', renderCatalogControls);
+      if (prefill.importApi && isPi()) {
+        resetSelection();
+        provSel.value = NEW_PI_PROVIDER;
+        dialog.querySelector('#ag-api-mode').value = '';
+      }
       syncSections();
       if (isEdit && currentCatalog.can_refresh_models && !currentCatalog.catalog_loaded) {
         catalogBar.querySelector('#ag-acp-models')?.click();
@@ -1958,7 +2039,7 @@ export function openAgentModal(existing, prefill = {}) {
           .catch(() => {});
       }
 
-      dialog.querySelector('#ag-form').onsubmit = async (e) => {
+      agentForm.onsubmit = async (e) => {
         e.preventDefault();
         const errBox = dialog.querySelector('#ag-err');
         const btn = dialog.querySelector('#ag-submit');
@@ -2026,6 +2107,7 @@ export function openAgentModal(existing, prefill = {}) {
           if (Object.keys(params).length) payload.params = params;
 
           btn.disabled = true;
+          if (addingPiApi()) payload.provider_id = await ensureProvider();
           const saved = isEdit ? await api.updateAgent(existing.id, payload) : await api.createAgent(payload);
           await Promise.all([refreshSourcesData(), loadAgentModels([saved.id])]);
           closeModal();

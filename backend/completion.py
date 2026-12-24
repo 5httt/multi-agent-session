@@ -17,9 +17,9 @@ CREATE INDEX IF NOT EXISTS room_completions ON completion_reports(room_id,id);
 """
 
 INSTRUCTION = (
-    "核对本次运行目标、用户补充、各阶段交接与实际结果，逐项说明完成依据，引用具体测试、产物或消息编号。"
-    "区分已验证范围、未验证事项和遗留问题，写明影响与下一步。必需目标未完成、验证失败或证据不足时选 changes_requested，"
-    "只在整体目标已满足时选 approved。通过时在同一个结果 JSON 中增加 completion 对象，"
+    "只有所选连线 terminal=true 才是终审。须核对整体目标、用户补充和各阶段结果，"
+    "全部必需项均已验证且无阻塞问题才能结束。逐项引用测试、产物或消息编号，说明遗留问题的影响与下一步。"
+    "仅此时在选线工具参数或结果 JSON 中增加 completion 对象，"
     '格式为 \"completion\":{\"reason\":\"逐项说明为何完成\",\"evidence\":[\"验证范围、方法及真实结果\"],'
     '\"remaining\":[\"非阻塞遗留问题及影响\"],\"unverified\":[\"未验证事项及原因\"]}。'
     "没有遗留或未验证事项用空数组，禁止编造证据。"
@@ -62,11 +62,13 @@ def workflow(db, flow, snap, eid):
         node = snap["nodes"][entry["node_id"]]
         votes = json.loads(entry["votes"])
         manual = entry["route_actor"] == "user"
-        if node["mode"] == "review_panel" and not manual:
+        delegated = entry["review_receipts"] is not None
+        expected = [node["route_agent"]] if delegated else json.loads(entry["members"])
+        if (delegated or node["mode"] == "review_panel") and not manual:
             reviews = [dict(agent=v["agent"], **validate(v["completion"])) for v in votes
                        if v.get("outcome") == entry["outcome"] and v.get("edge_id", entry["edge_id"]) == entry["edge_id"]
                        and "completion" in v]
-        if reviews and len(reviews) == len(json.loads(entry["members"])):
+        if reviews and len(reviews) == len(expected) and {r["agent"] for r in reviews} == set(expected):
             basis = "panel"
             summary = "；".join("@" + r["agent"] + " " + r["reason"] for r in reviews)
         else:

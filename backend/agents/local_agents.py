@@ -11,7 +11,7 @@ import uuid
 from contextlib import ExitStack, contextmanager
 
 from backend.agents import drivers, model_providers as api
-from backend.agents.native_turns import AcpSession, RpcError, RpcProcess
+from backend.agents.native_turns import AcpSession, JsonLines, RpcError, RpcProcess
 from backend.agents import skill_reader
 from backend.room_context import WRITE_ROLES
 
@@ -205,6 +205,53 @@ def cli_event(adapter, event, turn):
                     turn.public(block.get("text"))
 
 
+def _pi_rpc(command, cwd, env, turn, native, prompt, notify, cancel):
+    """Pi accepts a steer on the running process, independently of prompt completion."""
+    with ExitStack() as stack:
+        client = JsonLines(stack, "Pi", command, cwd, env, notify, cancel)
+        client.send(dict(id="request", type="prompt", message=prompt), notify)
+        inbox = disposition = None
+        ready = ended = settled = False
+
+        def steer(text):
+            client.send(dict(id=f"contact-{inbox.inflight}", type="steer", message=text))
+
+        # A prompt acknowledgement is not a result. Pi can start streaming before it arrives.
+        while True:
+            event = client.receive()
+            kind = event.get("type")
+            if kind == "response" and event.get("id") == "request" and not ready:
+                if event.get("success") is not True:
+                    raise ValueError(drivers._diagnostic(event.get("error")) or "Pi 未接受任务")
+                disposition = (event.get("data") or {}).get("disposition")
+                if disposition == "handled":
+                    raise ValueError("Pi 扩展已处理请求，未启动模型任务")
+                notify("session", native)
+                ready = True
+                if not ended and not settled:
+                    inbox = stack.enter_context(client.steering(notify, steer))
+            elif kind == "response" and event.get("command") == "steer":
+                if inbox and inbox.inflight and event.get("id") == f"contact-{inbox.inflight}":
+                    ok = event.get("success")
+                    inbox.settle("accepted" if ok is True else "rejected" if ok is False else "uncertain")
+            elif kind == "extension_ui_request" and event.get("id"):
+                client.send(dict(type="extension_ui_response", id=event["id"], cancelled=True))
+            elif kind == "agent_settled":
+                settled = True
+            elif kind == "agent_end":
+                ended = not event.get("willRetry")
+            elif kind == "auto_retry_start":
+                turn.error = ""
+                ended = False
+            elif kind:
+                cli_event("pi", event, turn)
+            # Older clients send agent_end before the prompt ACK and have no disposition.
+            if ready and (settled or (ended and disposition is None)):
+                if turn.error or not turn.text.strip():
+                    raise ValueError(turn.error or "Pi 缺少完整答复")
+                return turn.text, native
+
+
 def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_env=None):
     command = list(source["command"])
     prompt, native = packet["prompt"], packet["session_id"]
@@ -234,7 +281,8 @@ def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_en
         ]
     elif adapter == "pi":
         native = str(uuid.UUID(native)) if native else str(uuid.uuid4())
-        command += ["--print", "--mode", "json", "--session-id", native]
+        rpc = bool(getattr(callback, "steering", None))
+        command += (["--mode", "rpc"] if rpc else ["--print", "--mode", "json"]) + ["--session-id", native]
         if pi_env is not None:
             command += ["--provider", "workbench"]
         if model := options.get("model"):
@@ -243,6 +291,9 @@ def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_en
             command += ["--model", model]
         if options.get("effort") in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
             command += ["--thinking", options["effort"]]
+        if rpc:
+            env = pi_env if pi_env is not None else {**os.environ, **options.get("process_env", {})}
+            return _pi_rpc(command, cwd, env, turn, native, prompt, callback, cancel)
     elif adapter == "qwen":
         command += [
             "--output-format",

@@ -27,6 +27,10 @@ def walk_project(start, data_root, *, snapshot=False):
                     continue
                 if item.is_dir(follow_symlinks=False):
                     name = item.name if snapshot else item.name.casefold()
+                    # pytest numbers its per-run scratch directories under pytest-of-<user>.
+                    if (snapshot and base.name.startswith("pytest-of-") and name.startswith("pytest-")
+                            and (name[7:].isdigit() or name == "pytest-current")):
+                        continue
                     if (name not in skip and base / item.name != data_root
                             and not (os.name == "nt" and os.path.isjunction(item.path))):
                         dirs.append(item.name)

@@ -112,7 +112,7 @@ class PlanHistoryTests(FrameworkFixture, unittest.TestCase):
     def test_workflow_consensus_is_per_entry_and_uses_the_voted_revision(self):
         graph = {"nodes": [{"id": "start", "kind": "start"}, {"id": "end", "kind": "end"},
                            {"id": "talk", "module": "discussion", "agents": ["gpt"], "task": "默认模块说明"},
-                           {"id": "review", "module": "review", "agents": ["gemini"]}],
+                           {"id": "review", "module": "review", "agents": ["gemini"], "route_agent": "gemini"}],
                  "edges": [{"id": "a", "source": "start", "outcome": "next", "target": "talk"},
                            {"id": "b", "source": "talk", "outcome": "consensus", "target": "review"},
                            {"id": "c", "source": "review", "outcome": "approved", "target": "end"},

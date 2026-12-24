@@ -6,9 +6,15 @@ import re
 import subprocess
 import threading
 import time
+import uuid
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from backend.agents import drivers, skill_reader, workflow_tools
 from backend import media
+
+
+class NativeDisconnect(RuntimeError):
+    """The client closed its response stream before the expected receipt."""
 
 
 class JsonLines:
@@ -113,7 +119,7 @@ class JsonLines:
                 pass  # The enclosing process tree verifies exit before the run can advance.
 
     def disconnected(self):
-        return RuntimeError(f"{self.name} 连接已结束：" + (self.stderr or "缺少完整的原生响应"))
+        return NativeDisconnect(f"{self.name} 连接已结束：" + (self.stderr or "缺少完整的原生响应"))
 
     def send(self, message, sent=None):
         self.check_cancel()
@@ -130,10 +136,24 @@ class JsonLines:
                 raise self.disconnected() from self.write_error
             raise self.write_error
 
+    @contextmanager
+    def steering(self, notify, transmit):
+        with getattr(notify, "steering", nullcontext)() as inbox:
+            def poll():
+                if text := inbox.take():
+                    transmit(text)
+            self.poll_input = poll if inbox else None
+            try:
+                yield inbox
+            finally:
+                self.poll_input = None
+
     def receive(self):
         exit_seen = None
         while True:
             self.check_cancel()
+            if (poll := getattr(self, "poll_input", None)) and self.incoming.empty():
+                poll()
             try:
                 message = self.incoming.get(timeout=0.1)
             except queue.Empty:
@@ -226,10 +246,30 @@ class StreamTurns(JsonLines):
             content = [{"type": "text", "text": prompt}, *media.blocks(images, "anthropic")] if images else prompt
             request = {"type": "user", "message": {"role": "user", "content": content},
                        "parent_tool_use_id": None, "session_id": self.native or self.expected or ""}
+            if getattr(notify, "steering", None):
+                request["uuid"] = str(uuid.uuid4())
         self.send(request, notify)
+        with ExitStack() as stack:
+            return self.read_turn(notify, request.get("uuid"), stack)
+
+    def read_turn(self, notify, request_id, stack):
         turn = drivers.Turn(self.actor, self.role, self.cwd, notify, self.account)
+        inbox = inserted = original = None
+        queued = started = False
+
+        def steer(text):
+            nonlocal inserted, queued, started
+            inserted, queued, started = str(uuid.uuid4()), False, False
+            self.send({"type": "user", "uuid": inserted, "session_id": self.native or self.expected or "",
+                       "parent_tool_use_id": None, "message": {"role": "user", "content": text}})
+
         while True:
-            message = self.receive()
+            try:
+                message = self.receive()
+            except NativeDisconnect:
+                if original:
+                    return original
+                raise
             if self.account:
                 payload = message.get("result") or message.get("step_update") or {}
                 actual = payload.get("conversation_id") or message.get("conversation_id")
@@ -240,6 +280,21 @@ class StreamTurns(JsonLines):
                 if self.native is None:
                     self.native = actual
                     notify("session", self.native)
+            if request_id and message.get("type") == "command_lifecycle":
+                command, state = message.get("command_uuid"), message.get("state")
+                if command == request_id and state == "started" and not inbox:
+                    # Older Claude clients without command IDs stay on the ordinary seat queue.
+                    inbox = stack.enter_context(self.steering(notify, steer))
+                elif inserted and command == inserted and inbox.inflight:
+                    if state == "queued":
+                        queued = True
+                    elif state == "started":
+                        started = True
+                    elif state in ("failed", "cancelled"):
+                        inbox.settle("uncertain")
+                        if original:
+                            return original
+                continue
             if not self.account and message.get("type") == "control_request":
                 request = message.get("request", {})
                 if request.get("subtype") == "can_use_tool":
@@ -256,6 +311,18 @@ class StreamTurns(JsonLines):
                     self.send({"type": "control_response", "response": {"subtype": "error",
                                "request_id": message["request_id"], "error": "Unsupported client request"}})
                 continue
+            if original:
+                # Claude normally queues another message on the same stdin. Its
+                # second result is a conversation reply, never a workflow vote.
+                if message.get("type") == "result":
+                    reply = message.get("result")
+                    if (started and message.get("subtype") == "success" and not message.get("is_error")
+                            and isinstance(reply, str) and reply.strip()):
+                        inbox.settle("accepted", reply)
+                    else:
+                        inbox.settle("uncertain")
+                    return original
+                continue
             if self.workflow and not self.account:
                 for block in (message.get("message") or {}).get("content") or []:
                     if not isinstance(block, dict):
@@ -269,7 +336,13 @@ class StreamTurns(JsonLines):
             if message.get("event" if self.account else "type") == "result":
                 if not turn.completed or not turn.text.strip() or not self.native:
                     raise RuntimeError(f"{self.name} 本轮未完成：" + (turn.error or "缺少公开回复或会话 ID"))
-                return turn.text.strip(), self.native
+                original = turn.text.strip(), self.native
+                if not inbox or not inbox.inflight:
+                    return original
+                self.poll_input = None
+                if started or not queued:
+                    inbox.settle("accepted" if started else "uncertain")
+                    return original
 
 
 _SKILL_TOOL = f"mcp__{skill_reader.SERVER}__{skill_reader.TOOL}"
@@ -293,7 +366,7 @@ def _acp_paths(details):
     return list(dict.fromkeys([*locations, *drivers.input_paths(details.get("rawInput"))]))
 
 
-def acp_config_call(client, method, params):
+def acp_config_call(client, method, params, *, previous_options=()):
     """A session can announce its controls before returning the RPC result."""
     updates = {}
 
@@ -310,10 +383,22 @@ def acp_config_call(client, method, params):
     if not isinstance(result, dict):
         raise ValueError(f"ACP {method} 缺少有效会话配置")
     session = params.get("sessionId") or result.get("sessionId")
+    controls = result.get("configOptions")
+    if method == "session/set_config_option" and isinstance(controls, list):
+        # Only a bare acknowledgement is a delta. A full result can withdraw controls.
+        ack = dict(id=params["configId"], currentValue=params["value"])
+        if controls != [ack]:
+            return result
+        # Prefer this session's latest snapshot, even if it removed earlier options.
+        snapshot = updates.get(session, previous_options)
+        for index, option in enumerate(snapshot):
+            if isinstance(option, dict) and option.get("id") == ack["id"]:
+                merged = list(snapshot)
+                merged[index] = {**ack, **option} if session in updates else {**option, **ack}
+                return dict(result, configOptions=merged)
     if isinstance(session, str) and session in updates:
         # Some clients return only the selected control in the response. Keep
         # other controls announced by this session, with the response taking precedence.
-        controls = result.get("configOptions")
         if not isinstance(controls, list):
             controls = []
         present = {c["id"] for c in controls if isinstance(c, dict) and isinstance(c.get("id"), str)}
@@ -406,9 +491,13 @@ def acp_models(info):
 
 class AcpSession(RpcProcess):
     def __init__(self, stack, command, env, role, native, cwd, notify, cancel, settings, *, gemini=False):
+        from backend.agents import installations
         name = settings.get("agent_name") or "ACP"
         if gemini:
             name = "Antigravity" if settings.get("connection_mode") == "account" else "Gemini"
+        desktop = not gemini and installations.is_workbuddy(command)
+        if desktop:
+            env = installations.workbuddy_env(command, env)
         super().__init__(stack, name, command, cwd, env, notify, cancel, jsonrpc=True)
         self.role, self.cwd, self.settings = role, cwd, settings
         self.gemini = gemini
@@ -417,6 +506,8 @@ class AcpSession(RpcProcess):
         self.last_denial = None
         self.workflow = bool(settings.get("workflow_step"))
         info = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        if desktop:
+            installations.codebuddy_auth_status(self, command)
         agent_info = info.get("agentInfo") or {}
         if not gemini and isinstance(agent_info, dict):
             self.name = drivers._diagnostic(agent_info.get("title") or agent_info.get("name"), limit=100) or name
@@ -439,6 +530,16 @@ class AcpSession(RpcProcess):
         if not gemini:
             info = self.configure_mode(info, (settings.get("native_permissions") or {}).get("mode"), notify)
             model = settings.get("model")
+            if desktop and model:
+                # Old seats may contain the display text. Only send a confirmed native ID.
+                choices = acp_selection(info, "model")[2]
+                if model not in choices:
+                    matches = [k for k in choices if k.casefold() == model.casefold()]
+                    if not matches:
+                        matches = [k for k, label in choices.items() if label.casefold() == model.casefold()]
+                    if len(matches) != 1:
+                        raise ValueError(f"WorkBuddy 无法唯一匹配模型 {model}，请刷新模型并按 ID 选择")
+                    model = matches[0]
             info = self.select(info, "model", model)
             effort = settings.get("effort")
             if effort and effort != "auto":
@@ -467,7 +568,8 @@ class AcpSession(RpcProcess):
             result = acp_config_call(self, "session/set_" + category, {"sessionId": self.native, category + "Id": requested})
             return {**info, **result}
         result = acp_config_call(self, "session/set_config_option",
-                                 dict(sessionId=self.native, configId=option, value=requested))
+                                 dict(sessionId=self.native, configId=option, value=requested),
+                                 previous_options=info["configOptions"])
         if not any(isinstance(o, dict) and o.get("id") == option and o.get("currentValue") == requested
                    for o in result.get("configOptions") or []):
             raise ValueError(f"ACP 客户端未确认所选{label}：{requested}")
@@ -479,9 +581,11 @@ class AcpSession(RpcProcess):
         details = self.tool_calls.setdefault(call_id, {}) if isinstance(call_id, str) and call_id else {}
         if name := _acp_tool_name(item):
             details["name"] = name
-        for key in ("title", "kind", "rawInput", "locations"):
+        for key in ("title", "kind", "locations"):
             if item.get(key) is not None:
                 details[key] = item[key]
+        if isinstance(item.get("rawInput"), dict):
+            details.setdefault("rawInput", {}).update(item["rawInput"])
         return details
 
     def request(self, message):
@@ -508,6 +612,70 @@ class AcpSession(RpcProcess):
             self.observe(call_id, name, "denied", paths, details.get("kind"))
         return {"result": {"outcome": {"outcome": "selected", "optionId": choice["optionId"]}}}
 
+    def prompt(self, blocks, update, notify, turn):
+        params = {"sessionId": self.native, "prompt": blocks}
+        if not (getattr(notify, "steering", None) and self.gemini and self.settings.get("connection_mode") == "account"):
+            return self.call("session/prompt", params, event=update, sent=notify)
+
+        # Only Antigravity documents a second session/prompt as steering. It can
+        # return two results in either order, on the same ACP session.
+        self.sequence += 1
+        primary = self.sequence
+        request = {**self.header, "id": primary, "method": "session/prompt", "params": params}
+        self.send(request, notify)
+        result, extra = None, []
+        transferred = finished = False
+
+        def steer(text):
+            body = dict(params, prompt=[{"type": "text", "text": text}])
+            self.send(dict(request, id=f"contact-{inbox.inflight}", params=body))
+
+        with self.steering(notify, steer) as inbox:
+            while result is None or (inbox and inbox.inflight):
+                try:
+                    event = self.receive()
+                except NativeDisconnect:
+                    if result and not transferred:
+                        return result
+                    raise
+                if event.get("id") == primary:
+                    if "error" in event:
+                        raise RpcError(self.name, "session/prompt", event["error"])
+                    result = event["result"]
+                    self.poll_input = None
+                    # agy can immediately retire the initial request with just
+                    # end_turn, then stream BOTH answers on the new request.
+                    transferred = bool(inbox and inbox.inflight and result == {"stopReason": "end_turn"})
+                    finished = finished or not transferred
+                elif inbox and inbox.inflight and event.get("id") == f"contact-{inbox.inflight}":
+                    if "error" in event:
+                        inbox.settle("rejected")
+                    else:
+                        response = event.get("result") or {}
+                        if transferred:
+                            result = response
+                        if response.get("stopReason") == "end_turn":
+                            inbox.settle("accepted", "".join(extra))
+                        else:
+                            inbox.settle("uncertain")
+                elif event.get("method") == "session/update":
+                    data = event.get("params") or {}
+                    if data.get("sessionId", self.native) != self.native:
+                        continue
+                    item = data.get("update") or {}
+                    if result is None or not finished:
+                        update(event)
+                        if item.get("sessionUpdate") == "usage_update" and turn.text.strip():
+                            # A model call with tools can end in commentary. Do
+                            # not detach a later tool result or the final vote.
+                            finished = self.role == "direct" or bool(re.search(
+                                r"(?:^|\n)\s*\[\[[A-Z_]+(?:[: ][^\n]*)?\]\]\s*$", turn.text))
+                    elif data.get("sessionId") == self.native and item.get("sessionUpdate") == "agent_message_chunk":
+                        content = item.get("content") or {}
+                        if content.get("type", "text") == "text":
+                            extra.append(content["text"])
+        return result
+
     def turn(self, prompt, native, notify, images=()):
         if native and native != self.native:
             raise RuntimeError(f"派发中的 {self.name} 会话 ID 已改变")
@@ -532,22 +700,26 @@ class AcpSession(RpcProcess):
                 paths = _acp_paths(details)
                 raw = item.get("rawOutput")
                 if isinstance(raw, dict):
-                    details["is_error"] = raw.get("isError") is True
-                    details["exit_code"] = raw.get("exitCode", raw.get("exit_code"))
+                    if raw.get("isError") is True or raw.get("is_error") is True:
+                        details["is_error"] = True
+                    code = raw.get("exitCode", raw.get("exit_code"))
+                    if code is not None and drivers.read_succeeded("completed", details.get("exit_code")):
+                        details["exit_code"] = code
                 code = details.get("exit_code")
                 status = item.get("status") or details.get("status", "pending")
                 if details.get("denied"):
                     status = "denied"
-                elif status == "completed" and (details.get("is_error") or type(code) is int and code != 0):
+                elif drivers.read_succeeded(status) and (details.get("is_error") or not drivers.read_succeeded(status, code)):
                     status = "failed"
                 details["status"] = status
-                if status in ("in_progress", "completed", "failed", "denied"):
-                    self.observe(tool_id, name, "started" if status == "in_progress" else status, paths, operation)
+                state = drivers.workflow_tool_status(status)
+                if state and status != "pending":
+                    self.observe(tool_id, name, state, paths, operation)
                 turn.tool(name, status, paths, call_id=tool_id, inputs=details.get("rawInput"),
                           output=raw if raw is not None else item.get("content"), exit_code=code,
                           shell=operation == "execute", title=details.get("title"),
                           local_read=operation == "read" or drivers.file_read_tool(details.get("name")))
-                if status in ("completed", "failed", "denied"):
+                if state in ("completed", "failed", "denied"):
                     details.pop("rawInput", None)
 
         if images and not self.accepts_images:
@@ -558,7 +730,7 @@ class AcpSession(RpcProcess):
             self.tool_calls = {}
             self.last_denial = None
             turn = drivers.Turn("acp", self.role, self.cwd, notify)
-            result = self.call("session/prompt", {"sessionId": self.native, "prompt": blocks}, event=update, sent=notify)
+            result = self.prompt(blocks, update, notify, turn)
             models = (result.get("_meta", {}).get("quota") or {}).get("model_usage", [])
             used = [m["model"] for m in models if m.get("token_count", {}).get("output_tokens", 0) > 0]
             if len(used) == 1:

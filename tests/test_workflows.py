@@ -39,6 +39,28 @@ def graph():
 
 
 class WorkflowTests(FrameworkFixture, unittest.TestCase):
+    def test_same_native_changes_block_without_repeating_unchanged_roles(self):
+        self.use_http()
+        self.api("PATCH", "/api/agents/gpt", {"role_prompt": "stable-global-card"})
+        value = graph()
+        value["nodes"][1]["agent_overrides"] = {"gpt": {"role_card": "only-for-write"}}
+        value["nodes"][2].update(agents=["gpt"], route_agent="gpt", task="verify-only")
+        self.save(value)
+        self.done(self.start())
+        writer, reviewer = [c[2] for c in self.calls]
+        for prompt in (writer, reviewer):
+            self.assertEqual(prompt.count("条件未变可复用本轮已通过的全量测试结果"), 1)
+            self.assertIn("按需查阅代码", prompt)
+            self.assertIn("审查须亲自核对，不能用他人回执代替。指定验收和复测必须执行", prompt)
+        self.assertIn("stable-global-card", writer)
+        self.assertIn("only-for-write", writer)
+        self.assertNotIn("stable-global-card", reviewer)
+        self.assertNotIn("only-for-write", reviewer)
+        self.assertIn("阶段角色卡已结束", reviewer)
+        self.assertIn("verify-only", reviewer)
+        self.assertIn("changes_requested", reviewer)
+        self.assertIn("completion", reviewer)
+
     def test_discussion_continuation_delivers_only_unseen_peer_messages(self):
         self.save(dict(nodes=[dict(id="start", kind="start"),
                               dict(id="talk", module="discussion", agents=["gemini","gpt","claude"], task="initial brief"),
@@ -58,8 +80,50 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(len(self.calls), 6)
         for i, (prompt, expected) in enumerate(zip(self.calls, [[], [1], [1,2], [2,3], [3,4], [4,5]])):
             self.assertEqual([n for n in range(1,7) if f"statement-{n}" in prompt], expected)
-            self.assertEqual("initial brief" in prompt, i < 3)
+            self.assertEqual(prompt.count("initial brief"), int(i < 3))
+            self.assertNotIn("条件未变可复用本轮已通过的全量测试结果", prompt)
+            self.assertLessEqual(prompt.count("[[WORKFLOW_RESULT "), 1)
         self.assertNotIn("revised version", self.calls[4])
+        self.assertIn("revised version", self.calls[2])
+        self.assertIn("revised version", self.calls[3])
+
+    def test_final_revision_reaches_new_writer_without_replaying_to_an_existing_seat(self):
+        value = graph()
+        value["nodes"].append(dict(id="talk", module="discussion", agents=["gemini", "gpt"]))
+        value["edges"][0]["target"] = "talk"
+        value["edges"].append(dict(id="forward", source="talk", outcome="consensus", target="write"))
+        value["nodes"][1]["agents"] = ["claude"]
+        value["nodes"][2].update(agents=["gemini"], route_agent="gemini", inputs=["talk", "write"])
+        self.save(value)
+        def run(actor, role, prompt, native, *args, **kw):
+            if "步骤 talk，" not in prompt:
+                return self.run_turn(actor, role, prompt, native, *args, **kw)
+            number = len(self.calls)
+            self.calls.append((actor, role, prompt))
+            vote = dict(outcome="agree", proposal_version=2)
+            if number < 2:
+                vote.update(outcome="refine", proposal_version=1, proposal="retain feature ABC")
+            return f"comment-{number}\n[[WORKFLOW_RESULT {json.dumps(vote)}]]", native or str(uuid.uuid4())
+        self.service.runner = run
+        state = self.done(self.start())
+        self.assertEqual(state["entries"][0]["proposal"], "retain feature ABC")
+        writer, reviewer = [call[2] for call in self.calls[-2:]]
+        self.assertEqual(writer.count("retain feature ABC"), 1)
+        self.assertNotIn("retain feature ABC", reviewer)
+        self.assertNotIn("comment-2", reviewer)
+        self.assertEqual(reviewer.count("comment-3"), 1)
+
+    def test_old_explicit_input_skips_self_even_after_an_intervening_step(self):
+        value = graph()
+        value["nodes"].extend([dict(id="bridge", module="write_frontend", agents=["claude"]),
+                               dict(id="check", module="write_frontend", agents=["gpt"])])
+        value["edges"][1]["target"] = "bridge"
+        value["edges"].append(dict(id="via", source="bridge", outcome="completed", target="check"))
+        value["edges"].append(dict(id="next", source="check", outcome="completed", target="review"))
+        value["nodes"][2].update(agents=["gpt"], route_agent="gpt", inputs=["write", "check"])
+        self.save(value)
+        self.done(self.start())
+        self.assertNotIn("本轮证据", self.calls[-1][2])
 
     def test_discussion_retries_keep_unconfirmed_messages_and_rebuild_a_new_session(self):
         self.save(dict(nodes=[dict(id="start", kind="start"), dict(id="end", kind="end"),
@@ -89,13 +153,14 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.act(run, "resume")
         self.done(run)
         for prompt in self.calls[3:5]:
-            self.assertIn("peer-note-3", prompt)
+            self.assertEqual(prompt.count("peer-note-3"), 1)
             self.assertNotIn("peer-note-1", prompt)
             self.assertNotIn("original brief", prompt)
+            self.assertNotIn("上次审查执行结果", prompt)
         self.assertIn("additional acceptance criterion", self.calls[4])
         self.assertIn("verify edge cases", self.calls[4])
         for text in ("peer-note-1", "peer-note-3", "original brief", "additional acceptance criterion", "current draft"):
-            self.assertIn(text, self.calls[5])
+            self.assertEqual(self.calls[5].count(text), 1, text)
 
     def test_role_cards_follow_the_next_dispatch_and_the_specific_seat(self):
         self.use_http()
@@ -103,7 +168,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.api("POST", "/participants", {"id": "qa", "agent_id": "gpt"})
         value = graph()
         value["nodes"][1]["agent_overrides"] = {"gpt": {"role_card": "writer-card"}}
-        value["nodes"][2].update(agents=["gpt", "qa"], agent_overrides={
+        value["nodes"][2].update(agents=["gpt", "qa"], route_agent="qa", agent_overrides={
             "gpt": {"role_card": "old-review"}, "qa": {"role_card": "test-review", "task": "verify-cases"}})
         self.save(value)
         entered, release = threading.Event(), threading.Event()
@@ -154,7 +219,8 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
             (cwd / "src").mkdir(exist_ok=True)
             (cwd / "src" / "test.txt").write_text("done", "utf8")
             return self.result("completed"), native or str(uuid.uuid4())
-        return self.result("approved"), native or str(uuid.uuid4())
+        outcome = "completed" if "本次只交回执" in prompt else "approved"
+        return self.result(outcome), native or str(uuid.uuid4())
 
     def save(self, value):
         prior = self.api("GET", "/workflow")
@@ -263,6 +329,64 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
             self.assertEqual((detail["workflow_entry_id"], detail["workflow_node_name"]),
                              (r["workflow_entry_id"], r["workflow_node_name"]))
 
+    def test_busy_codex_is_visible_and_resume_preserves_the_other_vote(self):
+        self.use_http()
+        sid = str(uuid.uuid4())
+        error = f"Codex thread/resume 失败：thread {sid} already has an active writer"
+        def run_turn(actor, role, prompt, native, cwd, notify, cancel, **kw):
+            self.calls.append((actor, native))
+            if len(self.calls) == 1:
+                return self.result("completed"), sid
+            if len(self.calls) == 3:
+                raise RuntimeError(error)
+            return self.result("agree", proposal_version=1), native or str(uuid.uuid4())
+        self.service.runner = run_turn
+        value = graph()
+        value["nodes"][2] = dict(id="talk", module="discussion", name="返工讨论", agents=["gemini", "gpt"])
+        value["edges"][1]["target"] = "talk"
+        value["edges"][2:] = [dict(id="c", source="talk", outcome="consensus", target="end")]
+        self.save(value)
+        run = self.start()
+        held = self.done(run, "waiting_human")
+        entry = held["entries"][-1]
+        self.assertEqual((entry["round_no"], entry["cursor"], len(entry["votes"])), (1, 1, 1))
+        self.assertIn("active writer", held["error"])
+        reason = held["wait_reason"]
+        self.assertEqual((reason["code"], reason["severity"], reason["label"]),
+                         ("codex_busy", "error", "Codex 会话被占用"))
+        self.assertEqual((reason["seat"], reason["node_name"], reason["task_id"]), ("gpt", "返工讨论", entry["task_id"]))
+        self.assertIn("未发送", reason["message"])
+        self.assertIn("继续", reason["action"])
+        self.assertIn(error, reason["detail"])
+        view = self.api("GET", "/view")
+        self.assertEqual(view["stage_actions"]["wait_reason"], reason)
+        self.assertEqual(self.api("GET", "/workflow/runs")["runs"][0]["wait_reason"], reason)
+        chat = self.api("GET", "/api/sidebar")["chats"][0]
+        self.assertEqual(chat["attention"], reason["label"])
+        self.assertNotIn(sid, json.dumps(chat))
+        self.act(run, "resume")
+        self.assertFalse(self.done(run).get("wait_reason"))
+        self.assertFalse(self.api("GET", "/view")["stage_actions"].get("wait_reason"))
+        self.assertFalse(self.api("GET", "/api/sidebar")["chats"][0]["attention"])
+        self.assertEqual(self.calls, [("gpt", None), ("gemini", None), ("gpt", sid), ("gpt", sid)])
+
+    def test_failed_workflow_distinguishes_rejection_from_busy_resume(self):
+        self.save(graph())
+        for raw, code in (("Codex turn/start 失败：thread 123 already has an active writer", "busy"),
+                          ("成员运行超时", "timeout"), ("服务 429", "limited"), ("quota exhausted", "quota"),
+                          ("HTTP 401", "auth"), ("permission denied", "refused"), ("HTTP 503", "network"),
+                          ("fault, api_key=do-not-display", "execution_failed")):
+            with self.subTest(raw=raw):
+                def fail(*args, **kw):
+                    raise RuntimeError(raw)
+                self.service.runner = fail
+                held = self.done(self.start(), "waiting_human")
+                reason = held["wait_reason"]
+                self.assertEqual((reason["code"], reason["severity"]), (code, "error"))
+                self.assertNotIn("未发送", reason["message"])
+                self.assertNotIn("do-not-display", str(reason))
+                self.act(held, "cancel")
+
     def test_room_identity_and_reconnect_resume_the_interrupted_seat(self):
         self.save(graph())
         sid = str(uuid.uuid4())
@@ -321,7 +445,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.save(graph())
         self.done(self.start())
         value = graph()
-        value["nodes"][2]["agents"] = ["gpt-review", "gpt"]
+        value["nodes"][2].update(agents=["gpt-review", "gpt"], route_agent="gpt")
         self.api("PATCH", "/participants/gpt-review", {"overrides": {"account_id": "gpt"}})
         self.save(value)
         self.calls.clear()
@@ -364,6 +488,41 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         other_id = self.service.framework.route("GET", f"/api/chats/{other}/workflow", {})[1]["workflow_id"]
         self.assertNotEqual(first["id"], other_id)
         self.assertEqual({r["workflow_id"] for r in self.api("GET", "/workflow/runs")["runs"]}, {first["id"]})
+
+    def test_queued_contact_resumes_writer_thread_without_becoming_a_workflow_result(self):
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        writer_native = str(uuid.uuid4())
+        def runner(actor, role, prompt, native, *args, **kw):
+            self.calls.append((actor, role, prompt, native))
+            if role == "single":
+                started.set()
+                release.wait(5)
+                return self.result("completed"), writer_native
+            if role == "direct":
+                return "只是进度答复", native or str(uuid.uuid4())
+            return self.result("approved"), native or str(uuid.uuid4())
+        self.service.runner = runner
+        self.save(graph())
+        flow = self.start()
+        self.assertTrue(started.wait(3))
+        self.api("POST", "/coordination", dict(action="liaison", seat="gpt"))
+        self.send("做到哪里了", task="liaison")
+        self.assertEqual(self.state(flow)["status"], "running")
+        release.set()
+        self.done(flow)
+        snap = self.wait(lambda s: any(e["event_type"] == "liaison_reply" for e in s["events"]))
+        self.assertEqual(len({r["chat_id"] for r in snap["runs"] if r["actor"] == "gpt"}), 1)
+        self.assertEqual([c[3] for c in self.calls if c[1] == "direct"], [writer_native])
+        review = next(c[2] for c in self.calls if c[1] == "review")
+        self.assertNotIn("做到哪里了", review)
+        self.assertNotIn("只是进度答复", review)
+        self.send("继续", task="liaison")
+        self.wait(lambda s: sum(e["event_type"] == "liaison_reply" for e in s["events"]) == 2)
+        self.assertEqual(self.state(flow)["status"], "completed")
+        self.assertEqual(self.calls[-1][3], writer_native)
+        self.assertEqual(sum(c[1] == "single" for c in self.calls), 1)
+        self.assertNotIn("做到哪里了", self.calls[-1][2])
 
     def test_public_mention_during_workflow_only_dispatches_the_addressed_seat(self):
         running, release = threading.Event(), threading.Event()
@@ -510,6 +669,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         run = self.start()
         state = self.done(run, "waiting_human")
         self.assertEqual(state["entries"][0]["corrections"], 1)
+        self.assertEqual(state["wait_reason"]["code"], "invalid_result")
         action = dict(request_id="choice-1", entry_id=state["current_entry_id"], action="select", outcome="completed")
         first = self.api("POST", f'/workflow/runs/{run["id"]}/actions', action)
         second = self.api("POST", f'/workflow/runs/{run["id"]}/actions', action)
@@ -534,6 +694,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
                 if limit:
                     held = self.done(run, "waiting_human")
                     self.assertEqual((len(held["entries"]), held["loop_counts"]["d"]), (4, 1))
+                    self.assertEqual(held["wait_reason"]["code"], "loop_limit")
                     self.act(run, "resume")
                 state = self.done(run)
                 self.assertEqual([e["node_id"] for e in state["entries"]], ["write", "review"] * 3)
@@ -624,6 +785,8 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         run = self.start()
         held = self.done(run, "waiting_human")
         self.assertEqual((held["entries"][0]["outcome"], versions), ("round_limit", [1]))
+        self.assertEqual(held["wait_reason"]["code"], "round_limit")
+        self.assertIn("第 1 轮", held["wait_reason"]["message"])
         self.act(run, "resume")
         held = self.done(run, "waiting_human")
         self.assertEqual((held["entries"][0]["round_no"], versions), (2, [1, 2]))
@@ -653,7 +816,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
             self.service.workflows.finish(db, task, self.result("completed"), None)
             self.assertEqual(db.execute("SELECT status FROM runs WHERE id=?", (task["id"],)).fetchone()[0], "succeeded")
         self.assertEqual(self.state(old)["error"], pending["error"])
-        value["nodes"][3]["agents"] = ["gpt"]
+        value["nodes"][3].update(agents=["gpt"], route_agent="gpt")
         self.save(value)
         modules = self.service.framework.route("GET", "/api/workflow-modules", {})[1]["modules"]
         review = next(m for m in modules if m["id"] == "review")
@@ -712,13 +875,14 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(error.exception.code, 409)
         self.act(run, "pause")
         self.assertEqual(self.state(run)["status"], "stopping")
+        self.assertIsNone(self.state(run)["wait_reason"])
         with self.assertRaises(room_app.ApiError) as error:
             self.api("POST", "/workflow/runs", restart)
         self.assertEqual(error.exception.code, 409)
         with self.assertRaises(room_app.ApiError):
             self.act(run, "select", outcome="completed")
         release.set()
-        self.done(run, "waiting_human")
+        self.assertEqual(self.done(run, "waiting_human")["wait_reason"]["code"], "user_pause")
         self.assertEqual(len(self.api("GET", "/workflow/runs")["runs"]), 1)
         self.service.runner = self.run_turn
         self.act(run, "resume")
@@ -728,9 +892,252 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         receipts = [e for e in self.service.snapshot(self.rid)["events"] if e["event_type"] == "supplement_delivered"]
         self.assertTrue(any(supplement in e["refs"] for e in receipts))
 
+    def test_paused_supplement_resumes_the_same_task_only_when_requested(self):
+        self.use_http()
+        started = threading.Event()
+
+        def pause_first(actor, role, prompt, native, cwd, notify, cancel, **kw):
+            started.set()
+            cancel.wait(4)
+            raise InterruptedError("取消")
+
+        self.service.runner = pause_first
+        self.save(graph())
+        flow = self.start()
+        self.assertTrue(started.wait(3))
+        self.act(flow, "pause")
+        entry = self.done(flow, "waiting_human")["entries"][0]
+        state = self.api("GET", "/stage-actions")
+        self.assertEqual(state.get("resume_task_id"), entry["task_id"])
+        body = b"private bytes".ljust(8128, b".")
+        attachment = self.api("POST", "/attachments?name=tasks.md", body, content_type="text/markdown")
+        old = self.api("POST", "/attachments?name=outdated.md", b"old", content_type="text/markdown")
+        seq = self.send("继续查看旧清单", attachment_ids=[old["id"]])["seq"]
+        self.assertEqual(self.state(flow)["status"], "waiting_human")
+        for key, code in [(True, 400), (entry["task_id"] + 1, 409)]:
+            with self.assertRaises(HTTPError) as rejected:
+                self.send("旧的停点", resume_task_id=key)
+            with rejected.exception as response:
+                self.assertEqual(response.code, code)
+        self.assertEqual([m["id"] for m in self.api("GET", "/stage-actions")["pending_supplements"]], [seq])
+        parts, initial = [], []
+
+        def read_then_finish(actor, role, prompt, native, cwd, notify, cancel, **kw):
+            if role == "single":
+                if "本次工具回执\n" not in prompt:
+                    initial.append(prompt)
+                else:
+                    parts.append(json.loads(prompt.rsplit("本次工具回执\n", 1)[1].splitlines()[0]))
+                if not parts or not parts[-1]["eof"]:
+                    offset = parts[-1]["next_offset"] if parts else 0
+                    return f"[[READ_LIBRARY {attachment['id']} {offset} 3072]]", "fixture"
+            return self.run_turn(actor, role, prompt, native, cwd, notify, cancel, **kw)
+
+        self.service.runner = read_then_finish
+        request = dict(text="从这里开始", attachment_ids=[attachment["id"]],
+                       resume_task_id=entry["task_id"], client_request_id="resume-and-send")
+        sent = self.api("POST", "/messages", request)
+        self.assertTrue(sent.get("resumed"))
+        self.done(flow)
+        self.assertEqual(self.api("POST", "/messages", request)["seq"], sent["seq"])
+        self.assertEqual([c[1] for c in self.calls], ["single", "review"])
+        self.assertEqual([p["next_offset"] for p in parts], [3072, 6144, 8128])
+        self.assertEqual("".join(p["data"] for p in parts).encode(), body)
+        prompt, = initial
+        self.assertNotIn("旧的停点", prompt)
+        for call in [prompt, self.calls[-1][2]]:
+            self.assertNotIn("继续查看旧清单", call)
+            self.assertNotIn(old["id"], call)
+        self.assertIn("从这里开始", prompt)
+        self.assertIn(attachment["id"], prompt)
+        self.assertIn(f'"event_id": {sent["seq"]}', prompt)
+        self.assertNotIn("private bytes", prompt)
+        self.assertFalse(self.api("GET", "/stage-actions")["pending_supplements"])
+
+    def test_retry_only_latest_public_supplement_across_seats_and_retries(self):
+        self.use_http()
+        self.save(graph())
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def failed(actor, role, prompt, *args, **kw):
+            entered.set()
+            release.wait(5)
+            raise RuntimeError("模拟中断")
+
+        self.service.runner = failed
+        flow = self.start()
+        self.assertTrue(entered.wait(3))
+        files, notes = [], []
+        for i in range(4):
+            f = self.api("POST", "/attachments?name=list.md", b"list", content_type="text/markdown")
+            files.append(f["id"])
+            notes.append(self.send(f"清单第{i}版", attachment_ids=[f["id"]])["seq"])
+        release.set()
+        self.done(flow, "waiting_human")
+        # A pre-upgrade room may already be paused with a backlog, before
+        # the first resume has a chance to stamp the old records.
+        with self.service.tx() as db:
+            db.execute("UPDATE events SET superseded_by=NULL WHERE room_id=?", (self.rid,))
+        pending = self.api("GET", "/stage-actions")["pending_supplements"]
+        self.assertEqual([s["id"] for s in pending], notes[-1:])
+        self.act(flow, "resume")
+        self.done(flow, "waiting_human")
+        stage = self.api("GET", "/stage-actions")
+        self.assertEqual([s["id"] for s in stage["pending_supplements"]], notes[-1:])
+        self.assertEqual([s["id"] for s in stage["supplement_deliveries"] if s.get("superseded")], notes[:-1])
+        self.service.runner = self.run_turn
+        self.act(flow, "retry")
+        self.done(flow)
+        self.assertEqual([c[1] for c in self.calls], ["single", "review"])
+        for _, _, prompt, _ in self.calls:
+            self.assertIn("清单第3版", prompt)
+            self.assertIn(files[-1], prompt)
+            for i in range(3):
+                self.assertNotIn(f"清单第{i}版", prompt)
+                self.assertNotIn(files[i], prompt)
+        snap = self.service.snapshot(self.rid)
+        self.assertTrue(set(notes) <= {e["id"] for e in snap["events"]})
+        self.assertEqual([r["supplement_ids"] for r in snap["runs"][1:]], [notes[-1:]] * 3)
+        self.assertFalse(self.api("GET", "/stage-actions")["pending_supplements"])
+
+    def test_old_retry_with_repeated_uploads_does_not_repeat_the_batch_on_restart(self):
+        self.use_http()
+        self.save(graph())
+
+        def disconnected(*args, **kw):
+            raise RuntimeError("断开")
+
+        self.service.runner = disconnected
+        flow = self.start()
+        self.done(flow, "waiting_human")
+        notes, files = [], []
+        for data in (b"distinct", b"same", b"same", b"same", b"same"):
+            fid = self.api("POST", "/attachments?name=list.md", data, content_type="text/markdown")["id"]
+            files.append(fid)
+            notes.append(self.send("按这份清单执行", attachment_ids=[fid])["seq"])
+        self.service.runner = self.run_turn
+        self.act(flow, "resume")
+        end = self.done(flow)
+        # Reproduce a pre-upgrade retry. The old runner sent the entire backlog
+        # together and recorded a successful reply for every file ID.
+        with self.service.tx() as db:
+            db.execute("UPDATE events SET superseded_by=NULL WHERE room_id=?", (self.rid,))
+            db.execute("UPDATE runs SET supplement_ids=? WHERE room_id=? AND retry_of IS NOT NULL",
+                       (json.dumps(notes), self.rid))
+        self.calls.clear()
+        restarted = self.api("POST", "/workflow/runs", dict(request_id="restart", restart_from=flow["id"],
+                                                            entry_id=end["current_entry_id"]))
+        self.done(restarted)
+        for _, _, prompt, _ in self.calls:
+            self.assertIn(files[0], prompt)
+            self.assertIn(files[-1], prompt)
+            self.assertEqual(prompt.count("按这份清单执行"), 2)
+            self.assertFalse(any(f in prompt for f in files[1:-1]))
+        previous = self.service.snapshot(self.rid)["runs"][1]
+        self.assertEqual(previous["supplement_ids"], notes)
+
+    def test_legacy_resume_is_an_exact_public_command(self):
+        def disconnected(*args, **kw):
+            raise RuntimeError("连接中断")
+
+        self.service.runner = disconnected
+        self.save(graph())
+        flow = self.start()
+        self.done(flow, "waiting_human")
+        self.service.runner = self.run_turn
+        self.send("过期补充")
+        latest = self.send("继续修改")["seq"]
+        self.assertEqual(self.state(flow)["status"], "waiting_human")
+        self.send("  继续\n")
+        self.done(flow)
+        self.assertIn("继续修改", self.calls[0][2])
+        self.assertNotIn("过期补充", self.calls[0][2])
+        self.assertEqual(self.service.snapshot(self.rid)["runs"][1]["supplement_ids"], [latest])
+        self.assertEqual([c[1] for c in self.calls], ["single", "review"])
+
+    def test_startup_supplement_rechecks_library_access_at_insertion(self):
+        self.use_http()
+        attachment = self.api("POST", "/attachments?name=tasks.md", b"private bytes", content_type="text/markdown")
+        lib = "/api/projects/" + self.service.snapshot(self.rid)["room"]["project_id"] + "/file-library"
+        started, ready = threading.Event(), threading.Event()
+        self.addCleanup(ready.set)
+        inserts = []
+
+        def worker(actor, role, prompt, native, cwd, notify, cancel, **kw):
+            if role == "single":
+                started.set()
+                ready.wait(5)
+                with notify.steering() as window:
+                    inserts.append(window.take())
+                    if inserts[-1]:
+                        window.settle("accepted")
+                    inserts.append(window.take())
+            return self.run_turn(actor, role, prompt, native, cwd, notify, cancel, **kw)
+
+        self.service.runner = worker
+        self.save(graph())
+        flow = self.start()
+        self.assertTrue(started.wait(3))
+        self.send("已追加说明", attachment_ids=[attachment["id"]])
+        self.api("PATCH", lib + "/access", {"mode": "selected", "seats": []})
+        ready.set()
+        self.done(flow)
+        self.assertIn("已追加说明", inserts[0] or "")
+        self.assertIn("无权读取", inserts[0])
+        self.assertNotIn(attachment["id"], inserts[0])
+        self.assertNotIn("tasks.md", inserts[0])
+        self.assertIsNone(inserts[1])
+        self.assertEqual(self.service.snapshot(self.rid)["attachment_deliveries"][0]["status"], "restricted")
+
+    def test_live_workflow_supplement_includes_only_authorized_file_reference(self):
+        self.use_http()
+        attachment = self.api("POST", "/attachments?name=tasks.md", b"private bytes", content_type="text/markdown")
+        opened, take, accepted, release = (threading.Event() for _ in range(4))
+        self.addCleanup(release.set)
+        self.addCleanup(take.set)
+        inserts = []
+
+        def worker(actor, role, prompt, native, cwd, notify, cancel, **kw):
+            if role == "single":
+                with notify.steering() as window:
+                    opened.set()
+                    take.wait(5)
+                    inserts.append(window.take())
+                    if inserts[-1]:
+                        window.settle("accepted")
+                    inserts.append(window.take())
+                    accepted.set()
+                    release.wait(5)
+            return self.run_turn(actor, role, prompt, native, cwd, notify, cancel, **kw)
+
+        self.service.runner = worker
+        self.save(graph())
+        flow = self.start()
+        self.assertTrue(opened.wait(3))
+        request = dict(text="补充任务", attachment_ids=[attachment["id"]], client_request_id="live-insert")
+        seq = self.api("POST", "/messages", request)["seq"]
+        self.assertEqual(self.api("POST", "/messages", request)["seq"], seq)
+        self.assertTrue(self.api("GET", "/stage-actions")["pending_supplements"])
+        take.set()
+        self.assertTrue(accepted.wait(3))
+        self.assertIn(f"[user][#{seq}] 补充任务", inserts[0] or "")
+        self.assertIn(attachment["id"], inserts[0])
+        self.assertNotIn("private bytes", inserts[0])
+        self.assertNotIn("对接人", inserts[0])
+        self.assertIsNone(inserts[1])
+        stage = self.api("GET", "/stage-actions")
+        self.assertEqual(stage["pending_supplements"], [])
+        self.assertEqual(stage["supplement_deliveries"][0]["recipients"][0]["status"], "included")
+        self.assertEqual(self.service.snapshot(self.rid)["attachment_deliveries"][0]["status"], "referenced")
+        release.set()
+        self.done(flow)
+        self.assertEqual([c[1] for c in self.calls], ["single", "review"])
+        self.assertFalse(self.api("GET", "/stage-actions")["pending_supplements"])
+
     def test_write_review_use_native_policy_and_tool_receipts(self):
         value = graph()
-        value["nodes"][2]["agents"] = ["gpt"]
+        value["nodes"][2].update(agents=["gpt"], route_agent="gpt")
         self.save(value)
         def execute(actor, role, prompt, native, cwd, notify, cancel, **kw):
             self.assertTrue(kw["settings"]["workflow_step"])
@@ -749,6 +1156,23 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertTrue(all(e["calls"][0]["status"] == "completed" for e in state["entries"]))
         self.act(run, "resume")
         self.done(run)  # The same contents are now stable throughout the second review.
+
+    def test_review_peers_get_the_verdict_without_a_dump_of_completed_tools(self):
+        value = graph()
+        value["nodes"][2]["agents"] = ["gemini", "claude"]
+        self.save(value)
+        def runner(actor, role, prompt, native, cwd, notify, cancel, **kw):
+            if actor == "gemini":
+                notify("workflow_tool", dict(call_id="peer-read-001", name="read_file", paths=["src/test.txt"],
+                                             operation="read", status="completed"))
+                return "reviewer's finding\n回归通过\n" + self.result("completed"), native or str(uuid.uuid4())
+            return self.run_turn(actor, role, prompt, native, cwd, notify, cancel, **kw)
+        self.service.runner = runner
+        state = self.done(self.start())
+        self.assertEqual(state["entries"][-1]["calls"][0]["call_id"], "peer-read-001")
+        self.assertIn("reviewer's finding", self.calls[-1][2])
+        self.assertIn("回归通过", self.calls[-1][2])
+        self.assertNotIn("peer-read-001", self.calls[-1][2])
 
     def test_missing_tool_receipt_is_checked_by_the_agent_in_its_original_dispatch(self):
         self.save(graph())
@@ -832,7 +1256,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
     def test_restart_recovers_exact_native_receipt_and_final_without_rewriting(self):
         value = graph()
         value["nodes"][1]["agents"] = ["claude"]
-        value["nodes"][2]["agents"] = ["gpt"]
+        value["nodes"][2].update(agents=["gpt"], route_agent="gpt")
         self.save(value)
         sid = str(uuid.uuid4())
         def crash(actor, role, prompt, native, cwd, notify, cancel, **kw):
@@ -1062,6 +1486,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         run = self.start()
         state = self.done(run, "waiting_human")
         self.assertEqual(state["entries"][-1]["members"], [])
+        self.assertEqual(state["wait_reason"]["code"], "no_reviewer")
         with self.assertRaises(HTTPError) as error:
             self.act(run, "retry")
         self.assertEqual(error.exception.code, 409)

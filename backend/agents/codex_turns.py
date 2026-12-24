@@ -6,7 +6,7 @@ from itertools import chain
 
 from backend.agents import drivers, skill_reader, workflow_tools
 from backend import media
-from backend.agents.native_turns import RpcProcess, describe, session_id
+from backend.agents.native_turns import RpcError, RpcProcess, describe, session_id
 
 
 class CodexThread(RpcProcess):
@@ -39,13 +39,28 @@ class CodexThread(RpcProcess):
             params["model"] = settings["model"]
         if native:
             params["threadId"] = native
-        info = self.call("thread/resume" if native else "thread/start", params)
+        info = self.resume(params) if native else self.call("thread/start", params)
         self.native = session_id(self.name, info["thread"]["id"], native)
         notify("session", self.native)
         if info.get("model"):
             notify("model", info["model"])
         self.effort = settings.get("native_effort")
         self.token_total = None
+
+    def resume(self, params):
+        # Only retry an explicit refusal to open this thread, before turn/start.
+        busy = f"thread {self.native} already has an active writer"
+        for delay in (1, 2, 3):
+            try:
+                return self.call("thread/resume", params)
+            except RpcError as exc:
+                if not str(exc).endswith(busy):
+                    raise
+                if delay == 1:
+                    self.notify("progress", "Codex 会话被占用，正在等待释放。本轮请求尚未发送。")
+                self.cancel.wait(delay)
+                self.check_cancel()
+        return self.call("thread/resume", params)
 
     def notification(self, message):
         params = message.get("params") or {}
@@ -110,6 +125,17 @@ class CodexThread(RpcProcess):
         early = []
         turn_id = self.call("turn/start", params, event=early.append, sent=notify)["turn"]["id"]
         self.turn_id = turn_id
+        with self.steering(notify, self.steer) as inbox:
+            return self.read_turn(notify, early, inbox)
+
+    def steer(self, text):
+        self.sequence += 1
+        self.send({"method": "turn/steer", "id": self.sequence,
+                   "params": {"threadId": self.native, "expectedTurnId": self.turn_id,
+                              "input": [{"type": "text", "text": text}]}})
+
+    def read_turn(self, notify, early, inbox):
+        turn_id = self.turn_id
         for message in early:
             self.notification(message)
         turn = drivers.Turn("gpt", self.role, self.cwd, notify)
@@ -117,6 +143,15 @@ class CodexThread(RpcProcess):
         usage = {}
         public_chunks, command_output = {}, {}
         for message in chain(early, iter(self.receive, None)):
+            if inbox and inbox.inflight and message.get("id") == self.sequence and "method" not in message:
+                result = message.get("result")
+                if "error" in message:
+                    inbox.settle("rejected")
+                elif isinstance(result, dict) and result.get("turnId") == turn_id:
+                    inbox.settle("accepted")
+                else:
+                    inbox.settle("uncertain")
+                continue
             method, data = message.get("method"), message.get("params") or {}
             if data.get("threadId") != self.native:
                 continue

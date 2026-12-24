@@ -69,7 +69,7 @@ class TakeoverTests(FrameworkFixture, unittest.TestCase):
     def test_review_exclusion_applies_to_substitutes_too(self):
         self.api("PATCH", "/discussion", dict(auto_takeover=True, fallback_seats={"review":["gpt","gemini"]}))
         graph = canvas.graph()
-        graph["nodes"][2]["exclude_previous_writer"] = True
+        graph["nodes"][2].update(exclude_previous_writer=True, route_policy="auto")
         self.save(graph)
         def runner(actor, role, *args, **options):
             if actor == "claude":

@@ -134,11 +134,41 @@ def quota():
     return "unknown", "unknown", "暂未取得 Antigravity 额度，可重新检查。"
 
 
+def can_dispatch(login, access, installed, pending):
+    """An inconclusive /usage is advisory. The native client still enforces access."""
+    return bool(installed and not pending and (
+        login in ("logged_in", "configured") and access == "ready" or
+        login in ("logged_in", "unknown") and access == "unknown"
+    ))
+
+
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
 def selection(model, effort, models):
     base, _, level = model.rpartition("-")
     if model not in models and level in models.get(base, {}):
         return base, level if effort == "auto" else effort
     return model, effort
+
+
+def turn_selection(model, effort, models, default=None):
+    """A cold directory is not evidence that a saved native model was removed."""
+    if model in (None, "auto"):
+        model = default
+    if model is not None:
+        if not isinstance(model, str) or not re.fullmatch(r"[\w][\w./:-]{0,149}", model, re.ASCII):
+            raise ValueError("Antigravity 模型 ID 无效")
+        model, effort = selection(model, effort, models)
+        if models and model not in models:
+            raise ValueError("请从该 Antigravity 账号的扫描结果选择模型。")
+    if effort == "auto":
+        return model, None
+    if not models and model and effort in EFFORTS:
+        return model, effort
+    if not isinstance(effort, str) or effort not in models.get(model, {}):
+        raise ValueError("该 Antigravity 模型未声明此强度")
+    return model, models[model][effort]
 
 
 def model_catalog():
@@ -155,7 +185,7 @@ def model_catalog():
                     or not re.fullmatch(r"[\w][\w./:-]{0,149}", model, re.ASCII) or model.endswith(":")):
                 continue
             family, _, effort = model.rpartition("-")
-            if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+            if effort in EFFORTS:
                 models.setdefault(family, {})[effort] = effort
             else:
                 models.setdefault(model, {})

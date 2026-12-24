@@ -105,8 +105,25 @@ async function run(ctx) {
     }
   });
   agent.followup(createUserMessage({content: [{type: 'text', text: request.prompt}], source: {kind: 'user'}}));
-  send('sent');
-  await agent.whenIdle();
+  const steering = request.steering === true && typeof agent.steer === 'function';
+  const input = steering ? createInterface({input: process.stdin, crlfDelay: Infinity}) : null;
+  input?.on('line', line => {
+    const message = JSON.parse(line);
+    if (message.type !== 'steer' || message.session_id !== session.id || !Number.isSafeInteger(message.id)) return;
+    const receipt = {id: message.id, session_id: session.id};
+    try {
+      agent.steer(createUserMessage({content: [{type: 'text', text: message.text}], source: {kind: 'user'}}));
+      send('steer', {...receipt, accepted: true});
+    } catch {
+      send('steer', {...receipt, accepted: false});
+    }
+  });
+  send('sent', {steering});
+  try {
+    await agent.whenIdle();
+  } finally {
+    input?.close();
+  }
   await ctx.sessions.flush(session);
   if (reason?.kind !== 'completed') throw Error(reason?.error?.message || reason?.kind || '未收到本轮结束事件');
   send('done', {text: reply});

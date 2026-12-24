@@ -60,7 +60,7 @@ module.exports.verifyCompletion = async (page, cfg) => {
     const {revision} = await api.getWorkflowDraft(id);
     const graph = {
       nodes:[{id:'start',kind:'start'},
-        {id:'review',module:'review',agents:['gemini','gpt'],task:'双席终审验收'},
+        {id:'review',module:'review',agents:['gemini','gpt'],route_policy:'auto',task:'双席终审验收'},
         {id:'end',kind:'end'}],
       edges:[{id:'next',source:'start',target:'review',outcome:'next'},
         {id:'ok',source:'review',target:'end',outcome:'approved'},

@@ -477,17 +477,23 @@ def scan_models(actor, argv=None, *, selected=None):
         return "unavailable", {}
 
 
-def inspect_runner(actor):
-    argv = drivers._launcher(actor)
-    info = dict(
+def local_info(actor, *, account=False):
+    """Resolve the executable without starting a CLI or checking credentials."""
+    argv = antigravity.launcher() if account else drivers._launcher(actor)
+    return argv, dict(
         runner=actor,
         path=argv[-1] if argv else None,
         version=None,
         installed=bool(argv),
         login="unknown" if argv else "missing",
-        model_source="cli",
+        model_source="antigravity" if account else "cli",
         models={},
+        **({"cli_status": "unknown" if argv else "unchecked", "cli_detail": None} if account else {}),
     )
+
+
+def inspect_runner(actor):
+    argv, info = local_info(actor)
     if not argv:
         return info
     try:

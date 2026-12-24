@@ -1,7 +1,7 @@
 'use strict';
 
 import { api } from './api.js';
-import { workerSteps, workerStepsHtml } from './worker_activity.js';
+import { cachedRunActivity, loadRunActivity, workerSteps, workerStepsHtml } from './worker_activity.js';
 import { codeWorkflowOverview, selectOverviewInCanvas, workflowNodes, workflowOverviewHtml, workflowPlaybackHtml } from './workflow_canvas.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import {
@@ -25,6 +25,7 @@ import {
   runLabel,
   state,
   toast,
+  waitReasonHtml,
 } from './state.js';
 
 let hooks = {
@@ -1040,7 +1041,7 @@ function collectSplitSeats(chainModel, flow) {
   return { seatIds: filtered, allSeatCount: seatIds.length, activeSeatSet };
 }
 
-function renderStreamContentHtml(run, runEvents) {
+function renderStreamContentHtml(run, runEvents, reason) {
   const buf = run ? state.streamBuffers.get(run.id) : null;
   const isActive = run && Object.hasOwn(ACTIVE_RUN_STATUSES, run.status);
   const partial = buf?.text || runEvents.filter(e => e.kind === 'delta' && e.event_type !== 'reasoning_delta').map(e => e.text).join('');
@@ -1069,6 +1070,11 @@ function renderStreamContentHtml(run, runEvents) {
     `;
   }
 
+  if (reason) {
+    const previous = cleanStreamText(reply?.text || partial);
+    return (previous ? `<div class="code-pane-stream-body md-body">${renderMarkdown(previous)}</div>` : '')
+      + waitReasonHtml(reason);
+  }
   if (run && ['failed', 'interrupted', 'needs_review'].includes(run.status)) {
     const errEvent = runEvents.findLast((e) => e.kind === 'error');
     const errText = run.error || errEvent?.text || '本轮执行未完成';
@@ -1164,7 +1170,7 @@ function renderChainPanelHtml(chainModel, flow) {
 
   if (flow) {
     const title = flow.graph?.name || '工作流';
-    const status = flow.status ? RUN_STATUS_LABELS[flow.status] || flow.status : '草稿';
+    const status = flow.wait_reason?.label || RUN_STATUS_LABELS[flow.status] || flow.status || '草稿';
     const canvas = '<button type="button" class="btn btn-secondary btn-xs" data-open-flow-canvas>打开画布</button>';
     return `<div class="code-chain-panel uml-frame">
       <div class="code-chain-head"><div class="code-chain-title-group"><strong>${escapeHtml(title)}</strong>
@@ -1270,6 +1276,10 @@ export function renderSplitPanesHtml(seatIds, runs, events, stepNames) {
   for (const e of events) {
     if (e.visibility !== 'private') byRun.get(e.run_id)?.push(e);
   }
+  for (const pane of panes.values()) {
+    const saved = cachedRunActivity(pane.selectedRun?.id);
+    if (saved) pane.scopedEvents = saved;
+  }
   return seatIds.map(id => renderPane(id, panes.get(id), stepNames)).join('');
 }
 
@@ -1280,8 +1290,10 @@ function renderPane(seatId, {seatRuns, activeRun, selectedRun, scopedEvents}, st
 
   const isActive = Boolean(selectedRun && Object.hasOwn(ACTIVE_RUN_STATUSES, selectedRun.status));
   const statusKey = selectedRun ? selectedRun.status : 'idle';
-  const statusLabel = RUN_STATUS_LABELS[statusKey] || statusKey;
-  const isErr = ['failed', 'interrupted', 'needs_review'].includes(statusKey);
+  const wait = state.stageActions?.workflow_status === 'waiting_human' && state.stageActions.wait_reason;
+  const reason = selectedRun && wait?.task_id === selectedRun.id ? wait : null;
+  const statusLabel = reason?.label || RUN_STATUS_LABELS[statusKey] || statusKey;
+  const isErr = reason ? reason.severity === 'error' : ['failed', 'interrupted', 'needs_review'].includes(statusKey);
   const isFocused = state.focusedCodeSeat === seatId;
   const actions = selectedRun && !activeRun ? runActions(selectedRun) : { retry: false, to: null };
 
@@ -1342,7 +1354,7 @@ function renderPane(seatId, {seatRuns, activeRun, selectedRun, scopedEvents}, st
               <span class="pill">${escapeHtml(roleLabel)}</span>
             </div>
             <div class="code-pane-meta-row">
-              <span class="pane-status-chip st-${statusKey}">
+              <span class="pane-status-chip st-${reason ? (isErr ? 'failed' : 'paused') : statusKey}">
                 ${isActive ? '<span class="status-dot ok pulse"></span>' : ''}
                 ${escapeHtml(statusLabel)}
               </span>
@@ -1386,7 +1398,7 @@ function renderPane(seatId, {seatRuns, activeRun, selectedRun, scopedEvents}, st
       ${selectedRun ? runProcessHtml(selectedRun, scopedEvents) : ''}
 
       <div class="code-pane-body" data-pane-scroll="${escapeHtml(seatId)}" ${selectedRun?.id ? `data-run-id="${selectedRun.id}"` : ''}>
-        ${renderStreamContentHtml(selectedRun, scopedEvents)}
+        ${renderStreamContentHtml(selectedRun, scopedEvents, reason)}
       </div>
 
       ${filesHtml ? `<div class="code-pane-activity">${filesHtml}</div>` : ''}
@@ -1470,6 +1482,18 @@ export function renderCodeWorkspace() {
     </div>
   `;
 
+  // Old runs can be outside the current history window. Load only visible panes.
+  if (state.chatData.compact) {
+    const serial = state.readSerial;
+    const selected = Array.from(root.querySelectorAll('[data-pane-scroll][data-run-id]'), el => Number(el.dataset.runId));
+    const missing = selected.filter(id => !cachedRunActivity(id) && runs.some(r => r.id === id &&
+      ['completed','succeeded','failed','interrupted','cancelled','needs_review'].includes(r.status)));
+    if (missing.length) void Promise.allSettled(missing.map(id => loadRunActivity(state.activeChatId, id))).then(results => {
+      if (serial !== state.readSerial || state.workspaceMode !== 'code') return;
+      if (results.every(r => r.status === 'fulfilled')) renderCodeWorkspace();
+      else toast('部分工作过程加载失败，请重新选择派发记录');
+    });
+  }
   // Restore open <details> and scroll positions
   root.querySelectorAll('details[data-pane-tools-key]').forEach((d) => {
     if (openDetails.has(d.dataset.paneToolsKey)) d.open = true;

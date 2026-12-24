@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from backend import framework, plan_history, room_context
+from backend import deliveries, framework, plan_history, room_context
 from tests.test_framework import FrameworkFixture
 
 
@@ -171,6 +171,31 @@ class ReadIndexTests(FrameworkFixture, unittest.TestCase):
             seats, queries, _ = self.measure(lambda: self.service.framework.seat_rows(db, rid))
             self.assertEqual({s["id"]: s["status"] for s in seats}, {"gpt":"succeeded", "gemini":"idle", "claude":"idle"})
             self.assertEqual(queries, 1)
+
+    def test_revisiting_many_blocks_batches_peer_messages_and_keeps_session_boundaries(self):
+        with self.service.tx() as db:
+            wid = db.execute("INSERT INTO workflow_runs(room_id,request_id,revision,snapshot,status) "
+                             "VALUES(?,'revisit',1,'{}','running')", (self.rid,)).lastrowid
+            chat = db.execute("SELECT id FROM chats WHERE room_id=? LIMIT 1", (self.rid,)).fetchone()[0]
+            inputs = []
+            for n in range(30):
+                eid = db.execute("INSERT INTO workflow_entries(workflow_run_id,node_id,status,members,inputs,votes) "
+                                 "VALUES(?,?,'completed','[]','[]','[{}]')", (wid, f"n{n}")).lastrowid
+                inputs.append(dict(entry_id=eid, text="own-argument"))
+                for seat in ("gpt", "gemini"):
+                    params = json.dumps(dict(_discussion_native="native", _discussion_route="route"))
+                    task = db.execute("INSERT INTO runs(room_id,role,actor,participant_id,status,marker,source_id,"
+                                      "workflow_entry_id,chat_id,params,cutoff) VALUES(?,'review',?,?,'succeeded',"
+                                      "'workflow',1,?,?,?,0)", (self.rid, seat, seat, eid, chat, params)).lastrowid
+                    framework.tagged(db, self.rid, "message", seat, "own-argument" if seat == "gpt" else f"peer-{n}",
+                                     run_id=task, event_type="workflow_result")
+            entry = dict(workflow_run_id=wid, inputs=json.dumps(inputs))
+            def dispatch(route):
+                return deliveries.workflow_inputs(db, entry, True, "gpt", "native", chat, (route, route))
+            actual, queries, _ = self.measure(lambda: dispatch("route"))
+            self.assertEqual(dispatch("other-route"), inputs)
+        self.assertEqual([item["text"].splitlines()[-1] for item in actual], [f"peer-{n}" for n in range(30)])
+        self.assertLessEqual(queries, 2)
 
     def test_workflow_detail_batches_calls_and_tasks_without_crossing_runs(self):
         with self.service.tx() as db:

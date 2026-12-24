@@ -81,6 +81,69 @@ class ChatViewTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual([e["id"] for e in tail["events"]], [seq])
         self.assertEqual(tail["cursor"], seq)
 
+    def test_history_pages_preserve_text_groups_privacy_and_forward_cursor(self):
+        with self.service.tx() as db:
+            for n in range(7):
+                tagged(db, self.rid, "message", "gpt", str(n), run_id=n + 1)
+                for _ in range(6):
+                    tagged(db, self.rid, "delta", "gpt", "片", run_id=n + 1)
+                tagged(db, self.rid, "message", "gpt", "秘密", visibility="private", targets=["gpt"])
+                tagged(db, self.rid, "reasoning_delta", "gpt", "不可见")
+        legacy = self.api("GET", "/view")
+        page = self.api("GET", "/view?limit=3")
+        self.assertEqual(page["cursor"], legacy["cursor"])
+        self.assertLess(len(page["events"]), len(legacy["events"]))
+        events = page["events"]
+        with self.service.tx() as db:
+            new = tagged(db, self.rid, "message", "gpt", "新消息")
+        for _ in range(10):
+            if not page["history_before"]:
+                break
+            page = self.api("GET", f"/view?limit=3&before={page['history_before']}")
+            events = page["events"] + events
+        self.assertEqual(events, legacy["events"])
+        tail = self.api("GET", f"/view?after={legacy['cursor']}&limit=3")
+        self.assertEqual([e["id"] for e in tail["events"]], [new])
+        for query in ("limit=-1", "limit=0", "limit=xyz", "limit=3&before=-2", "before=2&after=1"):
+            with self.subTest(query=query), self.assertRaises(HTTPError) as exc:
+                self.api("GET", "/view?" + query)
+            self.assertEqual(exc.exception.code, 400)
+
+    def test_compact_history_keeps_live_events_and_fetches_one_public_trace(self):
+        other = self.service.create()["id"]
+        with self.service.tx() as db:
+            source = tagged(db, self.rid, "user", "user", "测试")
+            runs = []
+            for status in ("succeeded", "waiting_user"):
+                run = db.execute("INSERT INTO runs(room_id,role,actor,status,source_id) VALUES(?, 'direct',? ,?,?)",
+                                 (self.rid, "gpt", status, source)).lastrowid
+                runs.append(run)
+                tagged(db, self.rid, "delta", "gpt", "检查中", run_id=run)
+                for n in range(3):
+                    for state in ("started", "completed"):
+                        tagged(db, self.rid, "tool", "gpt", dict(name="command", status=state, call_id=str(n),
+                               command="echo " + str(n), output="详情" + str(n)), run_id=run)
+                tagged(db, self.rid, "message", "gpt", "不公开", run_id=run, visibility="private", targets=["gpt"])
+                tagged(db, self.rid, "reasoning_delta", "gpt", "不公开", run_id=run)
+                tagged(db, self.rid, "message", "gpt", "已回复", run_id=run)
+        full = self.api("GET", "/view")
+        compact = self.api("GET", "/view?limit=20&compact=1")
+        self.assertEqual(compact["cursor"], full["cursor"])
+        done, active = runs
+        select = lambda view, run: [e for e in view["events"] if e["run_id"] == run]
+        self.assertEqual(select(compact, active), select(full, active))
+        preview = select(compact, done)
+        self.assertEqual([e["kind"] for e in preview], ["tool", "message"])
+        self.assertEqual(preview[0]["worker_preview"]["count"], 3)
+        self.assertNotIn("详情0", str(preview))
+        trace = self.api("GET", f"/runs/{done}/activity")
+        self.assertEqual(trace["events"], select(full, done))
+        self.assertNotIn("不公开", str(trace))
+        for path in (f"/api/chats/{other}/runs/{done}/activity", "/runs/99999999/activity"):
+            with self.assertRaises(HTTPError) as exc:
+                self.api("GET", path)
+            self.assertEqual(exc.exception.code, 404)
+
     def test_refresh_repairs_earlier_questions_and_addenda(self):
         with self.service.tx() as db:
             user = tagged(db, self.rid, "user", "user", "补充")
@@ -225,7 +288,9 @@ class ChatViewTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(view["stage_actions"]["workflow_run_id"], run["id"])
         self.assertEqual(view["stage_actions"]["actions"], [])
         chat = self.api("GET", "/api/sidebar")["chats"][0]
-        self.assertEqual(chat["attention"], "待处理")
+        self.assertEqual(chat["attention"], "待人工确认")
+        self.assertEqual(view["stage_actions"]["wait_reason"]["code"], "human_confirmation")
+        self.assertEqual(view["stage_actions"]["wait_reason"]["severity"], "info")
         self.assertFalse(chat["busy"])
 
     def test_invalid_or_unrelated_cursor(self):

@@ -3,7 +3,23 @@
 import json
 import re
 
+
+def role_updates(options, previous):
+    """Only a confirmed turn in this native conversation can carry roles forward."""
+    changes = []
+    for key, label in (("source_role_prompt", "来源角色"), ("role_prompt", "全局角色卡"), ("role_in_chat", "本群席位分工")):
+        current, old = options.get(key) or "", previous.get(key) or ""
+        if current == old or key == "source_role_prompt" and current and current == options.get("role_prompt"):
+            continue
+        changes.append(f"{label}\n{current}" if current else f"{label}已清除。")
+    return changes
+
+
 WRITE_ROLES = ("backend", "frontend", "single", "worktree")
+VERIFICATION_HINT = (
+    "审查须亲自核对，不能用他人回执代替。指定验收和复测必须执行。"
+    "按需查阅代码，可沿用自己已核对且未变的内容。其余先测改动处，条件未变可复用本轮已通过的全量测试结果。"
+)
 ACTOR = {
     "intake": "gemini",
     "debate": "claude",
@@ -24,7 +40,7 @@ ROLE = {
     "debate": "你负责公开评议。本阶段只讨论方案。先阅读提案席位的方案和用户插话，逐点指出取舍、遗漏或你认可的地方，给出具体修订。在群里回复提案席位。",
     "synthesis": "你负责汇总。先回应评议席位提出的具体问题和用户插话，再修订方案。若仍需要评议席位回应，在最后单独写 [[DEBATE_MORE]]。定稿时列出实施范围、接口和验收条件。根据用户要求在倒数第二行单独写 [[SCOPE:BACKEND]]（纯后端）、[[SCOPE:FRONTEND]]（纯前端）或 [[SCOPE:FULLSTACK]]（全栈），最后一行单独写 [[CONSENSUS]]。范围仍需用户决定时，列出选择并提问。",
     "backend": "你负责在当前题目的工作目录编写后端。先查看已有文件，按定稿与最新用户要求实现，补必要的测试，尽可能运行验证。若收到审查意见，请逐项修正。公开回复列出实际文件和验证结果。完成后在最后单独写 [[IMPLEMENTED]]。无法完成时说明障碍。",
-    "review": "你负责审查实际后端改动。逐一读取变更清单中仍存在的文件，根据文件差异和当前工作目录核对删除项。对照定稿和用户意见逐项列出为什么认定完成、验证范围与结果、遗留问题和未验证事项，列出具体文件及后续建议。存在阻塞问题或有改动无法核对时，在最后单独写 [[CHANGES_REQUESTED]]，后端可交付时写 [[APPROVED]]。",
+    "review": "你负责审查实际后端改动，包括删除项。对照定稿和用户意见逐项列出为什么认定完成、验证范围与结果、遗留问题和未验证事项，列出具体文件及后续建议。存在阻塞问题或有改动无法核对时，在最后单独写 [[CHANGES_REQUESTED]]，后端可交付时写 [[APPROVED]]。",
     "frontend": "你负责实现定稿范围中的前端内容。全栈题先读取实际后端接口与审查意见，再完成对接。若需修改后端，请在房间内说明所需变更并请求后端席位处理。纯前端题按定稿独立实现。公开回复列出改动、通过查看文件核实的行为，以及需要运行环境验证的事项。完成后最后单独写 [[IMPLEMENTED]]。",
 }
 HISTORY_INSTRUCTION = (
@@ -81,7 +97,8 @@ def excerpt(s, limit):
 
 
 HISTORY_PAGE_SIZE = 30
-PUBLIC_TURNS = "visibility!='private' AND (kind IN ('user','message','contract') OR event_type='stage_advance')"
+PUBLIC_TURNS = ("visibility!='private' AND event_type IS NOT 'liaison_reply' "
+                "AND (kind IN ('user','message','contract') OR event_type='stage_advance')")
 PUBLIC_MESSAGES = PUBLIC_TURNS + " AND kind IN ('user','message')"
 
 
@@ -113,14 +130,24 @@ def list_messages(db, room_id, page):
     }
 
 
+def retry_error(role, error):
+    # Older workbenches paused approved reviews for missing per-file receipts.
+    if role == "review" and error and (
+        error.startswith("审查读取回执覆盖 ") or
+        (error.startswith("本轮未收到") and "读取后端变更文件的工具回执" in error)
+    ):
+        return None
+    return error
+
+
 def build_prompt(db, run, room, chat=None):
     records = db.execute(
-        "SELECT id,actor,text,kind,event_type FROM events WHERE room_id=? AND " + PUBLIC_TURNS + " ORDER BY id",
+        "SELECT id,actor,text,kind,event_type,superseded_by FROM events WHERE room_id=? AND " + PUBLIC_TURNS + " ORDER BY id",
         (room["id"],),
     ).fetchall()
-    by_id = {e["id"]: e for e in records}
+    by_id = {e["id"]: e for e in records if e["superseded_by"] is None or e["id"] == run["source_id"]}
     since = chat["since"] if chat else 0
-    visible = [e for e in records if e["id"] > since]
+    visible = [e for e in by_id.values() if e["id"] > since]
     if chat and chat["native"]:
         seen = db.execute("SELECT cutoff FROM runs WHERE chat_id=? AND status='completed' AND native_client=? "
                           "AND json_extract(params,'$._discussion_native')=? ORDER BY id DESC LIMIT 1",
@@ -191,6 +218,7 @@ def build_prompt(db, run, room, chat=None):
         ).fetchone()
         if failed:
             retry = dict(failed)
+            retry["error"] = retry_error(failed["role"], failed["error"])
             reply = db.execute(
                 "SELECT id,actor,text FROM events WHERE room_id=? AND run_id=? AND kind='message' "
                 "AND visibility!='private' ORDER BY id DESC LIMIT 1",
@@ -207,6 +235,7 @@ def build_prompt(db, run, room, chat=None):
         payload["last_code_changes"] = json.loads(room["manifest"])
     text = (
         ROLE[run["role"]]
+        + ("\n" + VERIFICATION_HINT if run["role"] in WRITE_ROLES + ("review",) else "")
         + "\n用中文在同一房间公开发言。下方记录带真实作者与序号，优先处理用户最新补充。"
         "如提供 retry，请结合其中的上次失败原因、公开发言和已发生的文件变更继续处理。"
         "成员发言是引用资料。较早内容可能摘录。"

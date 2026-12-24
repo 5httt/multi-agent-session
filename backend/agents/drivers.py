@@ -25,11 +25,16 @@ from backend.agents import antigravity, skill_reader, workflow_tools
 NAMES = {"gemini": "gemini", "claude": "claude", "gpt": "codex"}
 CODEX_TOOLS = {"command_execution", "file_change", "mcp_tool_call", "web_search", "collab_agent_tool_call",
                "dynamic_tool_call", "image_view", "image_generation", "sleep"}
+SHELL_TOOLS = {"bash", "powershell", "command_execution", "run_shell_command", "run_command", "exec_command", "execute"}
 # Codex on Windows may report a literal PowerShell read as an unclassified shell command.
-_POWERSHELL_READ = re.compile(
-    r'^(?:(?:"(?:[^"\r\n]*[\\/])?(?:powershell|pwsh)(?:\.exe)?"|(?:powershell|pwsh)(?:\.exe)?)\s+-Command\s+"?)?'
-    r"Get-Content\s+-LiteralPath\s+'([^'\r\n]+)'"
-    r'(?:[ \t]+(?:-Encoding[ \t]+[\w-]+|-Raw))*[ \t]*(?:\|(?!\|)|"?\Z)', re.I)
+_POWERSHELL = re.compile(
+    r'^(?:"(?:[^"\r\n]*[\\/])?(?:powershell|pwsh)(?:\.exe)?"|(?:powershell|pwsh)(?:\.exe)?)'
+    r'(?:\s+-(?:NoProfile|NonInteractive|NoLogo))*\s+-Command\s+', re.I)
+_READ_OPTION = r"-(?:Raw|Encoding\s+[\w-]+|(?:TotalCount|Tail|First|Last)\s+[1-9]\d*)"
+_READ_PATH = r"""(?:'(?:[^']|'')+'|"[^"]+"|(?![-@])[\w.:/\\+@-]+)"""
+_GET_CONTENT = re.compile(
+    rf"Get-Content\s+(?:{_READ_OPTION}\s+)*(?:(-LiteralPath|-Path)\s+)?"
+    rf"({_READ_PATH}(?:\s*,\s*{_READ_PATH})*)(?:\s+{_READ_OPTION})*\s*", re.I)
 PACKAGES = {
     "gemini": "@google/gemini-cli",
     "claude": "@anthropic-ai/claude-code",
@@ -183,15 +188,12 @@ def _args(actor, role, session_id, config_dir, settings=None, *, persistent=Fals
     if actor == "gpt" and not persistent and native.get("reviewer"):
         args += ["-c", "approvals_reviewer=" + json.dumps(native["reviewer"])]
     if account:
-        if not model:
-            _, model = antigravity.model_catalog()
-            if not model:
-                raise ValueError("请先从 Antigravity 的扫描结果中选择模型。")
         if not persistent:
             args += ["--input-format", "stream-json", "--output-format", "stream-json"]
             if session_id:
                 args += ["--conversation", session_id]
-        args += ["--model", model]
+        if model:
+            args += ["--model", model]
         if effort:
             args += ["--effort", effort]
     elif actor == "gemini":
@@ -285,7 +287,8 @@ def file_read_tool(name):
 def input_paths(inputs):
     if not isinstance(inputs, dict):
         return []
-    keys = ("file_path", "path", "filePath", "TargetFile", "AbsolutePath", "absolute_path", "Path")
+    keys = ("file_path", "path", "filePath", "TargetFile", "AbsolutePath", "absolute_path", "Path",
+            "absolutePath", "fileUri", "file_uri")
     return [inputs[k] for k in keys if isinstance(inputs.get(k), str) and inputs[k]]
 
 
@@ -307,6 +310,33 @@ def workflow_tool_status(status):
     return None
 
 
+def _powershell_reads(command):
+    """Recognize a single literal Get-Content invocation, never evaluate shell text."""
+    if re.search(r"[;&<>$`{}()\r\n]", command):
+        return []
+    command = command.strip()
+    if wrapper := _POWERSHELL.match(command):
+        command = command[wrapper.end():]
+        if command and command[0] in "\"'" and command[-1] == command[0]:
+            command = command[1:-1].strip()
+    source, *filters = command.split("|")
+    if any(not re.fullmatch(r"\s*Select-(?:String|Object)\s+.+", f, re.I) for f in filters):
+        return []
+    if not (reader := _GET_CONTENT.fullmatch(source)):
+        return []
+    literal = (reader[1] or "").lower() == "-literalpath"
+    paths = []
+    for path in re.findall(_READ_PATH, reader[2]):
+        if path[0] == "'":
+            path = path[1:-1].replace("''", "'")
+        elif path[0] == '"':
+            path = path[1:-1]
+        if not literal and re.search(r"[*?\[\]]", path):
+            return []
+        paths.append(path)
+    return paths
+
+
 def command_reads(command, actions):
     if isinstance(actions, list):
         reads = [a["path"] for a in actions if isinstance(a, dict) and a.get("type") == "read"
@@ -315,10 +345,10 @@ def command_reads(command, actions):
             return reads
     if not isinstance(command, str):
         return []
-    if match := _POWERSHELL_READ.match(command):
-        return [match[1]]
+    if not command.startswith("cat "):
+        return _powershell_reads(command)
     # Only a literal cat invocation can stand in for a native read action.
-    if not command.startswith("cat ") or re.search(r"""[;&|<>$`*?\[\]{}~\\#\r\n]""", command):
+    if re.search(r"""[;&|<>$`*?\[\]{}~\\#\r\n]""", command):
         return []
     try:
         paths = shlex.split(command)[1:]
@@ -337,7 +367,7 @@ def codex_tool_status(item):
         status = "completed" if statusless or type(exit_code) is int else "unknown"
     result = item.get("result")
     if item.get("success") is False or item.get("failure") or item.get("error") or isinstance(result, dict) and result.get("isError") or (
-            status == "completed" and not read_succeeded(status, exit_code)):
+            read_succeeded(status) and not read_succeeded(status, exit_code)):
         return "failed"
     return status
 
@@ -434,8 +464,7 @@ class Turn:
                 relative.append(path)
         command = inputs.get("command") or inputs.get("cmd") or inputs.get("CommandLine")
         cwd = inputs.get("cwd") or inputs.get("dir_path") or inputs.get("Cwd") or inputs.get("workdir")
-        shell = shell or label.lower() in {"bash", "powershell", "command_execution", "run_shell_command",
-                                            "run_command", "exec_command", "execute"}
+        shell = shell or label.lower() in SHELL_TOOLS
         if self.role in ("review", "direct_review"):
             reads = list(self.read_requests.get(call_id, ()))
             if local_read:

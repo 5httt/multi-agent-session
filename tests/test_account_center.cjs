@@ -30,6 +30,7 @@ test('account and registered views share client names and provider-backed Pi nev
   });
   assert.match(html,/data-local-edit="gpt"/);
   assert.match(html,/选择 API/);
+  assert.match(html,/data-import-api="pi"/);
   assert.match(html,/Team/);
   assert.doesNotMatch(html,/data-local-auth="pi"/);
   state.hubTab='agents';
@@ -37,6 +38,7 @@ test('account and registered views share client names and provider-backed Pi nev
   const agents = document.getElementById('hub-body').innerHTML;
   assert.match(agents,/Codex · GPT/);
   assert.match(agents,/选择 API/);
+  assert.match(agents,/data-import-api="pi"/);
   assert.doesNotMatch(agents,/data-local-auth="pi"/);
 });
 
@@ -68,10 +70,13 @@ test('opening accounts checks an imported ACP client once and does not launch ma
   const {switchHubTab} = require('../web/js/hub.js');
   const tracked = {id:'wb-import',name:'WorkBuddy',source_kind:'acp',
     source_config:{command:['node','wb.mjs'],discovered_from:'wb.mjs'}};
-  const agents = [tracked, {...tracked,id:'custom',source_config:{command:['manual']}},
+  const agents = [tracked, {...tracked,id:'stale-wb'}, {...tracked,id:'busy-wb'},
+    {...tracked,id:'custom',source_config:{command:['manual']}},
     {id:'p-local',source_kind:'custom_cli',source_config:{adapter:'pi',command:['pi'],discovered_from:'pi'}}];
   const clients = agents.map(a => ({agent_id:a.id, client_name:a.name || 'Pi', source:a.source_kind,
     login_status:'unknown'}));
+  Object.assign(clients[1],{catalog_stale:true,login_status:'needs_login'});
+  Object.assign(clients[2],{catalog_stale:true,login_status:'logging_in'});
   showAccounts(t,{clients,agents});
   document.querySelectorAll = () => [];
   const checks = [];
@@ -90,7 +95,7 @@ test('opening accounts checks an imported ACP client once and does not launch ma
   await new Promise(resolve => setImmediate(resolve));
   switchHubTab('accounts');
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(checks,['wb-import']);
+  assert.deepEqual(checks,['wb-import','stale-wb']);
   const html = document.getElementById('hub-body').innerHTML;
   assert.match(html,/重新登录/);
   assert.match(html,/检查状态 \/ 刷新模型/);

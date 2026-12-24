@@ -12,8 +12,8 @@ def unique(pairs):
 
 def validate_policy(node):
     mode = node["mode"]
-    policy = node.get("route_policy", "manual" if mode == "human" else "auto")
-    allowed = {"manual"} if mode == "human" else {"auto", "manual"}
+    policy = node.get("route_policy", "manual" if mode == "human" else "reviewer")
+    allowed = {"manual"} if mode == "human" else {"reviewer", "auto", "manual"}
     if mode in ("round_robin", "review_panel", "worktree"):
         allowed.update(("designated", "consensus", "majority"))
     if not isinstance(policy, str) or policy not in allowed:
@@ -22,8 +22,11 @@ def validate_policy(node):
     if policy == "designated":
         if not isinstance(owner, str) or owner not in node["agents"]:
             raise ValueError("指定选路席位必须属于当前步骤")
+    elif policy == "reviewer":
+        if owner is not None and (not isinstance(owner, str) or not owner.strip() or len(owner) > 80):
+            raise ValueError("请指定有效的审查席位，或省略 route_agent 沿用本群配置")
     elif owner not in ("", None):
-        raise ValueError("仅指定席位策略可以设置 route_agent")
+        raise ValueError("仅审查选线或指定席位策略可以设置 route_agent")
     conditions = node.get("output_conditions", {})
     if (not isinstance(conditions, dict) or set(conditions) - set(node["outputs"])
             or any(not isinstance(v, str) or not v.strip() or len(v) > 500 for v in conditions.values())):
@@ -50,6 +53,11 @@ def routes(snapshot, node, outgoing=None):
                                 condition="；".join(filter(None, (common, edge.get("condition")))),
                                 terminal=dest.get("mode") == "end"))
     return choices
+
+
+def business_routes(node, choices):
+    # A discussion limit is a scheduler decision, never an option for a reviewer.
+    return [r for r in choices if node["mode"] != "round_robin" or r["outcome"] != "round_limit"]
 
 
 def resolve(choices, outcome, edge_id):
@@ -89,13 +97,17 @@ def joint_choice(votes):
     return selected
 
 
-def normalize_vote(node, value):
-    if any(k in value for k in ("edge_ids", "outcomes", "target", "target_id", "target_node_id", "routes")):
-        raise ValueError("只能选择一个合法出口及单个 edge_id，不能直接指定目标")
+def validate_notes(value):
     for key, limit in (("reason", 1000), ("handoff", 4000)):
         field = value.get(key, "")
         if not isinstance(field, str) or len(field) > limit:
             raise ValueError(f"{key} 必须为不超过 {limit} 字的文本")
+
+
+def normalize_vote(node, value):
+    if any(k in value for k in ("edge_ids", "outcomes", "target", "target_id", "target_node_id", "routes")):
+        raise ValueError("只能选择一个合法出口及单个 edge_id，不能直接指定目标")
+    validate_notes(value)
     if "outcome" in value and not isinstance(value["outcome"], str):
         raise ValueError("结果不属于本节点出口")
     if node["mode"] == "round_robin" and value.get("outcome") == "refine":
@@ -120,6 +132,8 @@ def decide(node, members, votes):
     policy = node.get("route_policy", "auto")
     if policy == "manual":
         return None, "本步骤已执行，等待人工选择去向"
+    if policy == "reviewer" and node.get("route_agent") and members != [node["route_agent"]]:
+        return None, "本步骤只能由指定的审查人选线"
     if len(votes) != len(members) or {v["agent"] for v in votes} != set(members):
         return None, "席位投票不完整，请核对后选择去向"
     # Pre-upgrade votes may carry only an outcome. Old snapshots have a unique wire.

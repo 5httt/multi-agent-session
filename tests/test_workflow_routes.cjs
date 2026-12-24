@@ -19,6 +19,21 @@ function setup() {
   return { graph, raw, modules };
 }
 
+test('多去向默认审查人选线，外部审查席位可独立保存，人工门仍由用户处理', () => {
+  const {modules} = setup();
+  const raw = {id:'r', module:'review', agents:['a']};
+  assert.equal(resolveDisplayNode(raw, modules).route_policy, 'reviewer');
+  raw.route_agent = 'outside';
+  const saved = buildModulePayloadFromNode(raw, modules, '复核', {includeSeats:true});
+  assert.equal(saved.route_policy, 'reviewer');
+  assert.equal(saved.route_agent, 'outside');
+  assert.deepEqual(saved.agents, ['a']);
+  assert.equal(buildModulePayloadFromNode(raw, modules, '复核').route_agent, undefined);
+  const gate = resolveDisplayNode({...raw, mode:'human'}, modules);
+  assert.equal(gate.route_policy, 'manual');
+  assert.equal(gate.route_agent, undefined);
+});
+
 test('审查出口支持中文名与条件，可复用、可显式清除继承条件，保留内置出口', () => {
   const { graph, raw, modules } = setup();
   const out = addWorkflowOutput(raw, modules, '前端返工', '  样式问题  ');
@@ -67,7 +82,7 @@ test('切换模式保留额外出口和同出口多条线，旧单线没有 outc
     assert.deepEqual(graph.edges.map(e => e.target), ['front','back']);
     assert.equal(buildModulePayloadFromNode(raw, modules, '任务').output_conditions.branch, '不确定');
   }
-  assert.equal(raw.route_policy, 'auto');
+  assert.equal(raw.route_policy, 'reviewer');
   delete graph.edges[0].outcome;
   assert.throws(() => connectWorkflowEdge(graph, {sourceId:'r', outcome:'completed', targetId:'front'}, modules));
 });
@@ -79,6 +94,30 @@ test('同向回环有不同曲线与标签位置', () => {
   const [a,b] = edges.map(edge => computeEdgeGeometry(src,dst,edge,edges));
   assert.notEqual(a.d,b.d);
   assert.ok(Math.hypot(a.mx-b.mx,a.my-b.my)>22);
+});
+
+test('阶段通过按连线区分实现和讨论，保留人工暂停且不标成返工', () => {
+  const { graph, raw, modules } = setup();
+  raw.outputs = ['approved','stage_passed','changes_requested','design_conflict','needs_human'];
+  graph.edges.push(
+    {id:'next_stage',source:'r',outcome:'stage_passed',target:'front',loop:true},
+    {id:'next_implement',source:'r',outcome:'stage_passed',target:'back',loop:true,max_loops:2},
+    {id:'clarify',source:'r',outcome:'design_conflict',target:'front',loop:true},
+    {id:'pass',source:'r',outcome:'approved',target:'end'},
+    {id:'ask',source:'r',outcome:'needs_human',target:null,source_handle:'top'},
+  );
+  const entry = {id:4,node_id:'r',route_state:'limited',outcome:'stage_passed',edge_id:'next_implement'};
+  const run = {id:1,current_entry_id:4,status:'waiting_human',entries:[entry],graph:sanitizeGraphForApi(graph),
+    nodes:{r:resolveDisplayNode(raw,modules),front:{name:'讨论'},back:{name:'实现'}}};
+  const choices = workflowRouteChoices(run,entry);
+  assert.deepEqual(choices.filter(c=>c.outcome==='stage_passed').map(c=>[c.edge_id,c.label,c.target_name]),
+    [['next_stage','阶段通过','讨论'],['next_implement','阶段通过','实现']]);
+  assert.equal(choices.find(c=>c.edge_id==='ask').target, null);
+  const html = workflowOverviewHtml(run);
+  assert.match(html,/等待人工 · 暂停/);
+  assert.match(html,/class="wf-edge is-loop" data-wf-edge="clarify"/);
+  assert.doesNotMatch(html,/is-loop" data-wf-edge="next_/);
+  assert.match(workflowPlaybackHtml(run),/继续下一阶段/);
 });
 
 test('切换模块时同一个自动编号的不同自定义出口保留各自名称、条件和去向', () => {

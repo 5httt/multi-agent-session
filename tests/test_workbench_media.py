@@ -222,6 +222,63 @@ class WorkbenchMediaTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual([r["ok"] for r in seen], [False, False])
         self.assertNotIn("notes.txt", str(seen))
 
+    def test_late_directed_file_needs_both_delivery_receipts_for_this_run(self):
+        from backend import framework, media
+        from backend.projects import file_library
+        from backend.workbench import ApiError
+        from tests.test_workflows import graph
+
+        def upload(name):
+            return file_library.store(self.service, None, self.rid, name, "text/plain", io.BytesIO(b"data"), 4)["id"]
+
+        late, unsent, other, private, public = map(upload, ("late", "unsent", "other", "private", "public"))
+        self.api("PUT", "/workflow", dict(graph=graph(), revision=self.api("GET", "/workflow")["revision"]))
+        # Hold the worker lock to observe exactly what is visible before and after request_sent.
+        with self.service.tx() as db:
+            self.api("POST", "/workflow/runs", dict(request_id="late-file"))
+            room = self.service.find(db, self.rid)
+            task = db.execute("SELECT * FROM runs WHERE room_id=?", (self.rid,)).fetchone()
+            run, prompt, _ = self.service.framework.claim(db, task)
+            # Another request for this seat must stay outside the cutoff, even if it precedes the supplement.
+            self.send("单独排队", targets=["gpt"], attachment_ids=[unsent])
+            self.send("别的席位", targets=["claude"], task="write", attachment_ids=[other])
+            note = self.send("本轮补充", targets=["gpt"], task="write", attachment_ids=[late])["seq"]
+            framework.outbound_prompt(db, room, run, prompt)
+            self.assertIn(late, media.reference_note(db, room, run))
+            self.assertGreater(note, run["cutoff"])
+
+            def read(fid):
+                return file_library.tool_receipt(self.service, db, room, run, f"[[READ_LIBRARY {fid} 0 4]]")
+
+            self.assertEqual(read(late)["code"], 404)
+            self.service.record_delivery(run)
+            receipt = read(late)
+            self.assertTrue(receipt["ok"], receipt)
+            self.assertEqual(receipt["data"], "data")
+            auth = file_library.authorization(self.service, run, late)
+            self.assertEqual(file_library.run_download(self.service, run["id"], late, auth, {}, "bytes=0-1")[1], b"da")
+            secret = framework.tagged(db, self.rid, "whisper", "user", "私聊", visibility="private", targets=["gpt"])
+            media.bind(db, self.rid, secret, [private])
+            self.send("共享", attachment_ids=[public])
+            catalog = file_library.tool_receipt(self.service, db, room, run, "[[LIST_LIBRARY 1]]")
+            self.assertEqual({f["id"] for f in catalog["files"]}, {late, public})
+            for fid in (unsent, other, private):
+                self.assertEqual(read(fid)["code"], 404)
+
+            # Neither half of a delivery is sufficient, even when the in-memory turn still lists this ID.
+            db.execute("UPDATE runs SET supplement_ids='[]' WHERE id=?", (run["id"],))
+            self.assertEqual(read(late)["code"], 404)
+            db.execute("UPDATE runs SET supplement_ids=? WHERE id=?", (run["supplement_ids"], run["id"]))
+            db.execute("UPDATE attachment_deliveries SET status='pending' WHERE run_id=?", (run["id"],))
+            self.assertEqual(read(late)["code"], 404)
+            db.execute("UPDATE attachment_deliveries SET status='referenced' WHERE run_id=?", (run["id"],))
+            file_library.access(db, room["project_id"], {"mode": "selected", "seats": []})
+            for fid in (late, public):
+                self.assertEqual(read(fid)["code"], 403)
+            with self.assertRaises(ApiError) as revoked:
+                file_library.run_download(self.service, run["id"], late, auth, {}, "bytes=2-3")
+            self.assertEqual(revoked.exception.code, 403)
+
     def test_requested_download_rechecks_grant_each_range_and_expires_with_run(self):
         self.use_http()
         lib = self.library_url()

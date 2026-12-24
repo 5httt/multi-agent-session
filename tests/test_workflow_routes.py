@@ -97,6 +97,7 @@ class RoutingTests(FrameworkFixture, unittest.TestCase):
         self.launch(value, done, dict(edge_id="d", handoff="只改前端页面"), done, dict(edge_id="c", completion=review_details()))
         waiting = self.state("waiting_human")
         self.assertEqual(waiting["entries"][-1]["route_state"], "awaiting_choice")
+        self.assertEqual(waiting["wait_reason"]["code"], "route_choice")
         for retry in ("resume", "retry"):
             with self.assertRaises(room_app.ApiError):
                 self.action(waiting, retry)
@@ -162,6 +163,7 @@ class RoutingTests(FrameworkFixture, unittest.TestCase):
         ack = self.action(held, "resume")
         self.assertEqual(ack["status"], "waiting_human")
         stale = self.state("waiting_human")
+        self.assertEqual(stale["wait_reason"]["code"], "stale_review")
         self.assertEqual(stale["entries"][-1]["votes"], [])
         self.assertIsNone(stale["entries"][-1]["edge_id"])
         self.assertEqual(stale["loop_counts"], {"c": 1})
@@ -182,6 +184,82 @@ class RoutingTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual([e["edge_id"] for e in run["entries"]], ["b", "preview", "again", "publish"])
         self.assertEqual([e["corrections"] for e in run["entries"]], [0, 0, 0, 1])
         self.assertEqual(run["completion"]["basis"], "panel")
+
+    def test_auto_rework_waits_for_both_reviews_and_hands_off_both_findings(self):
+        value = graph()
+        value["nodes"][2].update(agents=["gemini", "gpt"], route_policy="auto")
+        done = dict(outcome="completed")
+        approve = dict(edge_id="c", completion=review_details())
+        self.launch(value, done, dict(edge_id="d", handoff="补充失败用例"),
+                    dict(edge_id="d", handoff="核对退出码"), done, approve, approve)
+        self.wait(lambda s: s["room"]["phase"] in ("paused", "done"))
+        run = self.api("GET", self.path)
+        self.assertEqual(run["entries"][1]["route_voters"], ["gemini", "gpt"])
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["loop_counts"], {"d": 1})
+        for note in ("补充失败用例", "核对退出码"):
+            self.assertIn(note, self.calls[3][2])
+        self.assertEqual(len(run["completion"]["reviews"]), 2)
+
+    def test_auto_review_disagreement_does_not_spend_a_loop_or_finish(self):
+        value = graph()
+        value["nodes"][2].update(agents=["gemini", "gpt"], route_policy="auto")
+        self.launch(value, dict(outcome="completed"), dict(edge_id="d"),
+                    dict(edge_id="c", completion=review_details()))
+        run = self.state("waiting_human")
+        self.assertEqual(run["entries"][-1]["route_state"], "awaiting_choice")
+        self.assertEqual(len(run["entries"][-1]["votes"]), 2)
+        self.assertEqual(run["loop_counts"], {})
+        self.assertNotIn("completion", run)
+
+    def test_review_uses_selected_destination_even_for_same_approved_outcome(self):
+        value = graph()
+        value["edges"].append(dict(id="next-stage", source="review", outcome="approved",
+                                   target="write", condition="本阶段通过且下一阶段明确"))
+        self.launch(value, dict(outcome="completed"), dict(edge_id="next-stage", handoff="实现第二阶段"),
+                    dict(outcome="completed"), dict(edge_id="c", completion=review_details()))
+        run = self.state("completed")
+        self.assertEqual([e["edge_id"] for e in run["entries"]], ["b", "next-stage", "b", "c"])
+        self.assertIn("实现第二阶段", self.calls[2][2])
+        prompt = self.calls[1][2]
+        self.assertNotIn("只在整体目标已满足时选 approved", prompt)
+        self.assertNotIn("证据不足时选 changes_requested", prompt)
+        self.assertIn("本阶段通过且下一阶段明确", prompt)
+        self.assertIn("terminal=true", prompt)
+        self.assertNotIn("completion", run["entries"][1]["votes"][0])
+        self.assertEqual(run["completion"]["entry_id"], run["entries"][-1]["id"])
+
+    def test_nonterminal_review_rejects_a_completion_report_in_text_result(self):
+        node = dict(mode="review_panel", _routes=[
+            dict(edge_id="next", outcome="stage_passed", terminal=False)])
+        value = dict(edge_id="next", completion=review_details())
+        with self.assertRaisesRegex(ValueError, "completion"):
+            workflows.result("[[WORKFLOW_RESULT " + json.dumps(value) + "]]", node, {})
+
+    def test_stage_limit_is_not_rework_and_can_only_resume_the_selected_wire(self):
+        value = graph()
+        value["nodes"][2]["outputs"] = ["approved", "changes_requested", "stage_passed"]
+        value["edges"].append(dict(id="next", source="review", outcome="stage_passed",
+                                   target="write", loop=True, max_loops=1))
+        done, advance = dict(outcome="completed"), dict(edge_id="next")
+        self.launch(value, done, advance, done, advance, done, dict(edge_id="c", completion=review_details()))
+        held = self.state("waiting_human")
+        self.assertEqual(held["wait_reason"]["label"], "已达阶段推进上限")
+        self.assertNotIn("返工", held["error"])
+        self.assertNotIn("completion", held)
+        self.assertEqual(held["loop_counts"], {"next": 1})
+        self.action(held, "resume")
+        self.assertEqual(self.state("completed")["loop_counts"], {"next": 2})
+
+    def test_stage_pass_cannot_point_to_end(self):
+        value = graph()
+        value["nodes"][2]["outputs"] = ["approved", "changes_requested", "stage_passed"]
+        edge = dict(id="next", source="review", outcome="stage_passed", target="end")
+        value["edges"].append(edge)
+        errors = self.api("POST", "/workflow/validate", dict(graph=value))["errors"]
+        self.assertTrue(any(e.get("edge_id") == "next" and "阶段通过" in e["message"] for e in errors))
+        edge["target"] = "write"
+        self.assertTrue(self.api("POST", "/workflow/validate", dict(graph=value))["valid"])
 
     def test_same_outcome_different_wires_no_consensus_and_majority_cannot_end_on_dissent(self):
         value = branches()
@@ -230,7 +308,7 @@ class RoutingTests(FrameworkFixture, unittest.TestCase):
     def test_discussion_custom_vote_and_pause_cannot_masquerade_as_consensus(self):
         value = branches()
         value["nodes"][1] = dict(id="write", module="discussion", agents=["gpt","gemini"],
-                                 outputs=["consensus","clarify"], pause_outputs=["clarify"])
+                                 outputs=["consensus","clarify"], pause_outputs=["clarify"], route_policy="auto")
         value["edges"][1]["outcome"] = "consensus"
         ask = dict(outcome="clarify", proposal_version=1)
         ok = dict(outcome="agree", proposal_version=1)

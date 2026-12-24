@@ -13,10 +13,11 @@ module.exports = async function verifyDecisions(page, cfg, hold) {
   };
   let version = 1;
   await page.route(view, async route => {
+    if (new URL(route.request().url()).searchParams.has('before')) return route.continue();
     const response = await route.fetch(), json = await response.json();
     json.chat.phase = 'awaiting_approval';
     json.proposals = [{version, status:'pending', summary_text:'方案 ' + version}];
-    const question = json.events.find(e => e.kind === 'message');
+    const question = json.events.findLast(e => e.kind === 'message');
     if (question) {
       question.event_type = 'agent_question';
       json.runs.find(run => run.id === question.run_id).status = 'waiting_user';

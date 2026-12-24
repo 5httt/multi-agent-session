@@ -149,12 +149,19 @@ def permitted(db, run):
 def visible_files(db, room, run):
     if not permitted(db, run):
         raise ApiError(403, "本席位无资料库读取权限")
+    seat = run["participant_id"] or run["actor"]
+    # A turn can already be preparing the next prompt. Only persisted receipts extend its cutoff.
     where = ("project_id=? AND (published=1 OR EXISTS (SELECT 1 FROM attachment_events f JOIN events e ON e.id=f.event_id "
-             "WHERE f.file_id=attachments.id AND e.room_id=? AND e.id BETWEEN ? AND ? "
+             "WHERE f.file_id=attachments.id AND e.room_id=? AND e.id>=? "
+             "AND (e.id<=? OR (e.visibility='directed' AND EXISTS ("
+             "SELECT 1 FROM attachment_deliveries d JOIN runs r ON r.id=d.run_id "
+             "WHERE r.id=? AND r.room_id=e.room_id AND coalesce(r.participant_id,r.actor)=? AND r.status='running' "
+             "AND d.attachment_id=f.file_id AND d.event_id=e.id AND d.status='referenced' "
+             "AND e.id IN (SELECT value FROM json_each(r.supplement_ids))))) "
              "AND (e.visibility='directed' OR (e.visibility='private' AND ?)) "
              "AND EXISTS(SELECT 1 FROM json_each(e.targets) WHERE value=?)))")
     return where, (room["project_id"], room["id"], room["history_floor"] or 0, run["cutoff"],
-                   run["visibility"] == "private", run["participant_id"] or run["actor"])
+                   run["id"], seat, run["visibility"] == "private", seat)
 
 
 def visible_file(db, where, args, fid):

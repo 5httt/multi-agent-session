@@ -30,6 +30,30 @@ def rework(target, **options):
     return dict(id="revise-" + target, source="review", outcome="changes_requested", target=target, loop=True, **options)
 
 
+def staged_review():
+    """A stage can advance without reopening a defect or ending the entire run."""
+    labels = dict(stage_passed="阶段通过", approved="全部通过", changes_requested="直接返修",
+                  design_conflict="方案分歧", needs_human="等待人工")
+    settings = dict(outputs=list(labels), output_labels=labels, pause_outputs=[], output_conditions=dict(
+        stage_passed="本阶段验收通过，仍有后续阶段。交接已验收范围、下一阶段目标和验收条件。",
+        approved="整份方案的必需项全部验收通过，说明证据、遗留问题和未验证范围。",
+        changes_requested="当前阶段有明确缺陷或缺少必要验证，交接复现步骤、预期和回归要求。",
+        design_conflict="方案或验收标准存在分歧，交接需要讨论的具体问题和备选方案。",
+        needs_human="需要用户决策或补充外部条件，说明阻塞原因和具体问题。"))
+    edges = [
+        dict(id="pass", source="review", outcome="approved", target="end"),
+        dict(id="rework", source="review", outcome="changes_requested", target="implement",
+             loop=True, source_handle="bottom", target_handle="bottom"),
+        dict(id="clarify", source="review", outcome="design_conflict", target="discussion_2",
+             loop=True, source_handle="bottom", target_handle="bottom"),
+        dict(id="next_implement", source="review", outcome="stage_passed", target="implement",
+             label="阶段通过·实现", condition="下一阶段方案已明确，直接实现。", loop=True, source_handle="top", target_handle="top"),
+        dict(id="next_stage", source="review", outcome="stage_passed", target="discussion_2",
+             label="阶段通过·讨论", condition="下一阶段仍需讨论细节。", loop=True, source_handle="right", target_handle="left"),
+        dict(id="needs_human", source="review", outcome="needs_human", target=None, source_handle="top")]
+    return settings, edges
+
+
 def builtin_templates():
     base = dict(nodes=[dict(id="start", kind="start", name="开始"),
                       dict(id="implement", module="implement", agents=[], name="代码实现"),
@@ -39,22 +63,28 @@ def builtin_templates():
                        dict(id="build-review", source="implement", outcome="completed", target="review"),
                        dict(id="pass", source="review", outcome="approved", target="end"),
                        dict(id="rework", source="review", outcome="changes_requested", target="implement", loop=True)])
-    discussion = copy.deepcopy(base)
-    discussion["nodes"].insert(1, dict(id="discussion", module="discussion", agents=[], name="讨论方案"))
-    discussion["edges"][0]["target"] = "discussion"
-    discussion["edges"].append(dict(id="consensus", source="discussion", outcome="consensus", target="implement"))
+    settings, routes = staged_review()
+    discussion = dict(nodes=[
+        dict(id="start", kind="start", name="开始", position=dict(x=30, y=170)),
+        step("discussion", "discussion", "讨论方案", "明确目标、范围和各阶段验收条件。只补充新证据或实质分歧，方向一致就确认。",
+             position=dict(x=150, y=150)),
+        step("implement", "implement", "代码实现", "按方案和最新交接实现当前阶段。返修时逐项复现、修复、回归并交接验证结果。",
+             position=dict(x=500, y=150)),
+        dict(id="review", module="review", agents=[], name="代码审查", inputs=["discussion", "implement"],
+             position=dict(x=850, y=150), **settings),
+        dict(id="end", kind="end", name="结束", position=dict(x=1280, y=85)),
+        step("discussion_2", "discussion", "阶段讨论", "阶段通过后只讨论下一阶段的方案和验收条件。遇到分歧时只解决审查提出的取舍。交接具体实现要求。",
+             position=dict(x=1200, y=355))],
+        edges=[dict(id="start-build", source="start", outcome="next", target="discussion"),
+               dict(id="consensus", source="discussion", outcome="consensus", target="implement"),
+               dict(id="build-review", source="implement", outcome="completed", target="review"),
+               *routes, dict(id="decided", source="discussion_2", outcome="consensus", target="implement",
+                             source_handle="left", target_handle="bottom")])
     quick = copy.deepcopy(discussion)
     steps = {node["id"]: node for node in quick["nodes"]}
-    steps["discussion"]["task"] = "明确目标、范围和验收条件。只补充新证据或实质分歧，方向一致就确认。"
-    steps["implement"]["task"] = "按确定的方案和最新交接实现。返修时逐项复现、修复、回归并交接验证结果。"
     steps["review"].update(module="quick_review", name="快速审查")
-    quick["nodes"].append(dict(
-        id="discussion_2", module="discussion", name="返工决策", agents=[], max_rounds=1,
-        outputs=["consensus", "round_limit"], pause_outputs=["round_limit"],
-        task="只处理审查提出的取舍。能决定就用 agree 交接选择、依据和验收条件。需要用户决定时用 refine 列明问题。"))
-    quick["edges"].extend([
-        dict(id="clarify", source="review", outcome="design_conflict", target="discussion_2"),
-        dict(id="decided", source="discussion_2", outcome="consensus", target="implement", loop=True)])
+    steps["discussion_2"].update(name="快速决策", max_rounds=1, outputs=["consensus", "round_limit"],
+                                 pause_outputs=["round_limit"])
 
     plan = step("discussion", "discussion", "明确需求", "对照原始需求给出可选方案、取舍、边界和逐项验收条件。只讨论，不改文件。")
     gate = step("approval", "approval", "人工拍板", "确认范围和验收条件，或写明缺口退回讨论。")
@@ -109,11 +139,12 @@ def builtin_templates():
              inputs=["inventory"], pause_outputs=["changes_requested"]))
 
     return {key: dict(id=key, name=name, description=description, category=category, scope="global", project_id=None,
-                      builtin=True, revision=1, graph=graph, created_at=None, updated_at=None)
+                      builtin=True, revision=2 if key in ("discussion_implement", "quick_rework") else 1,
+                      graph=graph, created_at=None, updated_at=None)
             for key, name, category, description, graph in (
                 ("implement_review", "实现与审查", "开发", "指定执行和审查席位后开始实现，审查打回可修订。", base),
-                ("discussion_implement", "讨论、实现与审查", "开发", "达成共识后实现，审查打回时继续修订。", discussion),
-                ("quick_rework", "快速返修", "修复", "讨论后由主实现席位开发并自审。明确缺陷直接修，方案分歧只讨论一轮。", quick),
+                ("discussion_implement", "讨论、实现与审查", "开发", "阶段通过后直接实现或讨论下一阶段，全部验收后结束。", discussion),
+                ("quick_rework", "快速返修", "修复", "本群审查人决定去向。阶段通过可直接推进，缺陷直接修，分歧只讨论一轮。", quick),
                 ("plan_decision", "方案评议与拍板", "决策", "只讨论方案。人工确认后结束，退回时带着附言继续讨论。", decision),
                 ("approved_delivery", "拍板后开发", "决策", "人工确认方案后才实现。审查按已确认范围核对，缺项退回实现。", approved),
                 ("bug_regression", "缺陷复现与回归", "修复", "先复现再修复。复测失败退回修复，用例不符则重新取证。", bugfix),
@@ -139,15 +170,14 @@ def bind_seats(graph, valid, cfg):
         steps["parallel"].update(module="implement", name="单席实现与补测",
                                  task="按约定先实现功能，再补齐回归测试，分别交接验证记录。")
         steps["review"].update(name="回归验收", task="对照约定独立复跑测试，核对功能和异常路径。")
+    quick = any(n.get("module") == "quick_review" for n in graph["nodes"])
     previous = []
     for node in graph["nodes"]:
         module = node.get("module")
         if module == "discussion":
-            node["agents"] = [writer] if node["id"] == "discussion_2" else speakers
-        elif module == "review":
+            node["agents"] = [writer] if quick and node["id"] == "discussion_2" else speakers
+        elif module in ("review", "quick_review"):
             node.update(agents=[reviewer], exclude_previous_writer=reviewer not in previous)
-        elif module == "quick_review":
-            node["agents"] = [writer]
         elif module == "parallel_implement":
             candidates = [*cfg["writers"], writer, frontend, *valid]
             previous = node["agents"] = list(dict.fromkeys(s for s in candidates if s in available))[:2]

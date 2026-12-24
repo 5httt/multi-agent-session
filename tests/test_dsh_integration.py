@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -27,7 +27,7 @@ def text_blocks(messages):
 
 
 @contextmanager
-def mock_dsh(calls):
+def mock_dsh(calls, hold=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -35,6 +35,8 @@ def mock_dsh(calls):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, self.headers, body))
+            if hold and len(calls) == 1:
+                hold.wait(3)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -94,7 +96,9 @@ class InstalledDshTest(unittest.TestCase):
         self.project = root / "project"
         self.project.mkdir()
         self.calls = []
-        target = self.enterContext(mock_dsh(self.calls))
+        self.release = threading.Event()
+        self.release.set()
+        target = self.enterContext(mock_dsh(self.calls, self.release))
 
         # Guard the Node socket boundary independently of the client's provider configuration.
         guard = root / "loopback.cjs"
@@ -164,6 +168,38 @@ Socket.prototype.connect = function(...args) {
         history = [(role, text) for role, text in text_blocks(self.calls[-1][2]["messages"])
                    if role == "assistant" or text in ("first-turn", "second-turn")]
         self.assertEqual(history, [("user", "first-turn"), ("assistant", "reply-1"), ("user", "second-turn")])
+
+    def test_live_steer_is_sent_once_on_same_session(self):
+        self.release.clear()
+        self.addCleanup(self.release.set)
+        release, calls = self.release, self.calls
+        outcomes, events = [], []
+        (self.project / "fixture.txt").write_text("fixture-content-839", "utf8")
+
+        class Inbox:
+            inflight = None
+
+            def take(self):
+                if calls and not self.inflight and not outcomes:
+                    self.inflight = 27
+                    return "inserted-progress"
+
+            def settle(self, outcome):
+                outcomes.append(outcome)
+                self.inflight = None
+                release.set()
+
+        def notify(*args):
+            events.append(args)
+
+        notify.steering = lambda: nullcontext(Inbox())
+        answer, sid = local_agents.call(self.source, "read-fixture", None, self.project, {"model":self.model},
+                                        notify, self.cancel)
+        self.assertEqual(outcomes, ["accepted"])
+        self.assertEqual([e[1] for e in events if e[0] == "session"], [sid])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(answer.strip(), "reply-2")
+        self.assertEqual(json.dumps(calls[1][2]["messages"]).count("inserted-progress"), 1)
 
     def test_native_read_reaches_workflow_and_review(self):
         (self.project / "fixture.txt").write_text("fixture-content-839", "utf8")

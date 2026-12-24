@@ -61,6 +61,13 @@ def bind(db, rid, seq, ids, forwarded=()):
     db.execute("UPDATE events SET attachments=? WHERE id=?", (json.dumps(entries, ensure_ascii=False), seq))
 
 
+def track_reference(db, run_id, aid, seq, allowed):
+    db.execute("INSERT INTO attachment_deliveries(run_id,attachment_id,event_id,status) VALUES(?,?,?,?) "
+               "ON CONFLICT(run_id,attachment_id) DO UPDATE SET status=excluded.status "
+               "WHERE status IN ('pending','restricted') AND status!=excluded.status",
+               (run_id, aid, seq, "pending" if allowed else "restricted"))
+
+
 def plan(db, room, run, *, queued=False):
     """Follow this task's sources and explicit references with recipient visibility at each hop."""
     rid, pid = room["id"], run["participant_id"] or run["actor"]
@@ -78,25 +85,30 @@ def plan(db, room, run, *, queued=False):
                 "AND kind IN ('user','note') ORDER BY id", (rid, board[0], run["cutoff"])))
             pending.append(board[0])
     seen, references = set(), {}
+    explicit = {run["source_id"]}
     while pending:
         seq = pending.popleft()
         if not seq or seq in seen or seq < (room["history_floor"] or 0):
             continue
-        seen.add(seq)
         e = db.execute("SELECT e.*,r.source_id AS parent,r.supplement_ids AS supplements FROM events e "
                        "LEFT JOIN runs r ON r.id=e.run_id WHERE e.room_id=? AND e.id=?", (rid, seq)).fetchone()
+        # Implicit history and cached retry IDs never revive a discarded file.
+        # A user can still explicitly quote or forward the old message.
+        if e and e["superseded_by"] is not None and seq not in explicit:
+            continue
+        seen.add(seq)
         if not e or e["visibility"] != "public" and (pid not in json.loads(e["targets"]) or
                 e["visibility"] == "private" and run["visibility"] != "private"):
             continue
         for entry in json.loads(e["attachments"] or "[]"):
             aid = entry["id"]
             if aid not in references:
-                references[aid] = entry
-                db.execute("INSERT INTO attachment_deliveries(run_id,attachment_id,event_id,status) VALUES(?,?,?,?) "
-                           "ON CONFLICT(run_id,attachment_id) DO UPDATE SET status=excluded.status "
-                           "WHERE status IN ('pending','restricted') AND status!=excluded.status",
-                           (run["id"], aid, seq, "pending" if allowed else "restricted"))
-        pending.extend(json.loads(e["refs"] or "[]"))
+                references[aid] = dict(entry, event_id=seq)
+                track_reference(db, run["id"], aid, seq, allowed)
+        refs = json.loads(e["refs"] or "[]")
+        if seq == run["source_id"] or e["actor"] == "user":
+            explicit.update(refs)
+        pending.extend(refs)
         pending.extend(json.loads(e["supplements"] or "[]"))
         pending.append(e["parent"])
     return list(references.values()) if allowed else []
@@ -108,14 +120,19 @@ def plan_queued(db, rid, run_id):
              db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone(), queued=True)
 
 
+def reference_text(entries):
+    if not entries:
+        return ""
+    return ("\n本次引用的资料（event_id 对应消息号，编号不代表已读）。需要查看时单独回复 "
+            "[[READ_LIBRARY 资料ID 0 3072]]，按 next_offset 续读至 eof。\n" + json.dumps(entries, ensure_ascii=False))
+
+
 def reference_note(db, room, run):
     if not db.execute("SELECT 1 FROM events WHERE room_id=? AND attachments!='[]' LIMIT 1", (room["id"],)).fetchone():
         return ""
     entries = plan(db, room, run)
     run["_references"] = [e["id"] for e in entries]
-    if not entries:
-        return ""
-    return "\n本次引用的资料（元数据，按需分段读取）：" + json.dumps(entries, ensure_ascii=False)
+    return reference_text(entries)
 
 
 def receipts(db, rid, participant=None):
