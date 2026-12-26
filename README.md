@@ -1,12 +1,12 @@
 # Agent Workbench
 
-在本机浏览器里，让 Codex、Claude Code 和 Gemini 在同一个项目群里讨论方案、并行开发、交叉审查。完成报告会列出改动、验证结果和遗留问题。
+把 Codex、Claude Code、Gemini、Pi 等助手放进同一个项目群。在本机浏览器里拖动步骤、指定成员、连接分支，自己决定谁来写代码、谁来改稿、没通过时退回哪一步。
 
 [下载 Windows x64 便携版](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-Windows-x64.zip) · [使用指南](GUIDE.md) · [18 套工作流](GUIDE.md#预制工作流) · [MIT 许可](LICENSE)
 
-![微光清单实录，从群聊派发到代码验收和网页实测](assets/workbench-demo.gif)
+![订单中心工作流全景，Codex 修复导出，Pi 改写公告，Codex 复核代码与文稿](assets/order-workflow.jpg)
 
-*实录节选 · 同一个 Codex 分任开发和只读验收两个席位，等待过程已加速。*
+示例项目中，页面筛选出 2 笔已付款订单，CSV 却导出了 5 笔。Codex 修复筛选逻辑，Pi（DeepSeek）根据测试结果改写更新公告，Codex 再核对代码和文稿。绿色连线是本次执行路径，橙色虚线是备用返工路线。
 
 ## 快速开始
 
