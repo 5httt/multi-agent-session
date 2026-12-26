@@ -121,8 +121,11 @@ def connect(source, cwd, options):
     name, prefix, suffix = PROTOCOLS[provider["protocol"]]
     if options.get("api") == "responses":
         name, suffix = "openai-responses", "/responses"
-    scope = f"{provider['id']}|{Path(cwd).resolve()}"
-    sessions = Path(source["pi_data_root"]) / hashlib.sha256(scope.encode()).hexdigest()
+    if options.get("session_dir"):
+        sessions = Path(options["session_dir"])
+    else:
+        scope = f"{provider['id']}|{Path(cwd).resolve()}"
+        sessions = Path(source["pi_data_root"]) / hashlib.sha256(scope.encode()).hexdigest()
     sessions.mkdir(exist_ok=True, parents=True)
     stopped = threading.Event()
     key = secrets.token_hex(32)

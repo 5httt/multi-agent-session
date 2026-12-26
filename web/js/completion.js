@@ -1,10 +1,35 @@
 import { api } from './api.js';
+import { completionBurst } from './activity_motion.js';
 import { escapeHtml as esc } from './markdown.js';
 import { $, closeModal, openModal, state } from './state.js';
 
 const queue = [];
 const last = new Map();
 let displaying = false;
+let clockTimer;
+
+function elapsedText(start, end = Date.now()) {
+  const seconds = Math.max(0, Math.floor((end - start) / 1000));
+  const fields = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return '用时 ' + fields.map(n => String(n).padStart(2, '0')).join(':');
+}
+
+// All open views share a clock. Recompute from the timestamp after tab sleep.
+function updateClocks() {
+  const clocks = document.querySelectorAll('[data-clock-start]');
+  for (const clock of clocks) clock.textContent = elapsedText(Number(clock.dataset.clockStart));
+  clockTimer = clocks.length ? setTimeout(updateClocks, 1000) : null;
+}
+
+export function workflowTimeHtml(timing) {
+  if (!Number.isFinite(timing?.started_ms)) return '';
+  const {started_ms:start, finished_ms:end} = timing;
+  const live = !Number.isFinite(end);
+  if (live && !clockTimer && typeof document !== 'undefined') clockTimer = setTimeout(updateClocks, 1000);
+  const localTime = ms => new Date(ms).toLocaleString('zh-CN', {hour12:false});
+  const title = '开始 ' + localTime(start) + (live ? ' · 含等待和暂停' : ' · 完成 ' + localTime(end));
+  return `<span class="workflow-elapsed" title="${esc(title)}"${live ? ` data-clock-start="${start}"` : ''}>${elapsedText(start, live ? Date.now() : end)}</span>`;
+}
 
 // SSE covers the open conversation. Sidebar cursors also cover background rooms
 // and catch up after reconnect without announcing old deliveries on every load.
@@ -26,7 +51,9 @@ export function checkCompletions(chats) {
 export function notifyCompletion(cid, event, title = state.chatData?.chat?.title) {
   if (!cid || !event.id || event.id <= (last.get(cid) || 0)) return;
   last.set(cid, event.id);
-  queue.push({cid, id:event.id, title:[title, event.text || event.title].filter(Boolean).join(' · ')});
+  const duration = Number.isFinite(event.timing?.finished_ms)
+    ? elapsedText(event.timing.started_ms, event.timing.finished_ms) : '';
+  queue.push({cid, id:event.id, title:[title, event.text || event.title, duration].filter(Boolean).join(' · ')});
   if (!displaying) showNext();
 }
 
@@ -37,6 +64,7 @@ function showNext() {
   box.hidden = !item;
   if (!item) return;
   box.querySelector('strong').textContent = item.title;
+  completionBurst(box);
   let timer;
   const finish = () => { clearTimeout(timer); showNext(); };
   box.querySelector('[data-report-close]').onclick = finish;
@@ -52,8 +80,9 @@ export function completionCard(event) {
   el.className = 'completion-card';
   el.id = 'message-' + event.id;
   el.dataset.completionId = event.id;
-  el.innerHTML = '<strong></strong><button class="btn btn-secondary btn-sm" type="button">查看完成报告</button>';
-  el.firstElementChild.textContent = event.text;
+  el.innerHTML = `<div class="completion-summary"><strong></strong>${workflowTimeHtml(event.timing)}</div>
+    <button class="btn btn-secondary btn-sm" type="button">查看完成报告</button>`;
+  el.querySelector('strong').textContent = event.text;
   el.lastElementChild.onclick = () => void openReports(event.id);
   return el;
 }
@@ -64,7 +93,8 @@ function section(label, lines) {
 
 export function reportHtml(r) {
   const labels = {panel:'终审通过', execution:'按流程出口结束，末步没有独立终审', manual:'人工选择出口', classic:'基础流程交付记录'};
-  const blocks = ['<strong>' + esc(labels[r.basis] || r.title) + '</strong>'];
+  const blocks = ['<div class="completion-summary"><strong>' + esc(labels[r.basis] || r.title)
+    + '</strong>' + workflowTimeHtml(r.timing) + '</div>'];
   if (r.goal?.text) blocks.push(section('本次要求', [r.goal.text]));
   if (r.pending?.length) blocks.push(section('未送达的补充', r.pending.map(m => '#' + m.id + ' ' + m.text)));
   for (const v of r.reviews) {
@@ -104,8 +134,11 @@ export async function openReports(id, cid = state.activeChatId) {
     const {reports} = await api.completionReports(cid);
     if (!body.isConnected) return;
     if (!reports.length) { body.textContent = '本群暂无完成报告。'; return; }
-    for (const r of reports) picker.add(new Option('#' + r.id + ' · ' + r.title + ' · ' +
-      new Date(r.created_at).toLocaleString('zh-CN', {hour12:false}), r.id));
+    for (const r of reports) {
+      const duration = r.timing ? ' · ' + elapsedText(r.timing.started_ms, r.timing.finished_ms) : '';
+      picker.add(new Option('#' + r.id + ' · ' + r.title + duration + ' · ' +
+        new Date(r.created_at).toLocaleString('zh-CN', {hour12:false}), r.id));
+    }
     picker.hidden = false;
     picker.value = id || reports[0].id;
     if (picker.value) await picker.onchange();

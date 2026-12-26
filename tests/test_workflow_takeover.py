@@ -66,7 +66,7 @@ class TakeoverTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(self.calls, ["gemini","gpt","claude"])
         self.assertEqual([v["agent"] for v in state["entries"][0]["votes"]], ["gemini","claude"])
 
-    def test_review_exclusion_applies_to_substitutes_too(self):
+    def test_legacy_exclusion_allows_a_writer_to_take_over_a_review(self):
         self.api("PATCH", "/discussion", dict(auto_takeover=True, fallback_seats={"review":["gpt","gemini"]}))
         graph = canvas.graph()
         graph["nodes"][2].update(exclude_previous_writer=True, route_policy="auto")
@@ -76,7 +76,7 @@ class TakeoverTests(FrameworkFixture, unittest.TestCase):
                 raise RuntimeError("HTTP 503")
             return self.run_turn(actor, role, *args, **options)
         self.service.runner = runner
-        self.assertEqual(self.done(self.start())["entries"][-1]["members"], ["gemini"])
+        self.assertEqual(self.done(self.start())["entries"][-1]["members"], ["gpt"])
 
     def test_trigger_can_only_select_a_current_failure_and_an_authorized_substitute(self):
         self.save(canvas.graph())

@@ -124,7 +124,16 @@ def discovered(work=None, directory=None):
                    [str(Path(directory) / sub) for sub in (".", "bin", "agent/bin")])
     search_path = os.pathsep.join(search_dirs)
     for name in ("opencode", "aider", "qwen", "pi"):
-        if path := shutil.which(name, path=search_path):
+        client_path = search_path
+        if name == "opencode":
+            root = Path(directory) if directory is not None else Path.home()
+            extra = [root / ".opencode/bin"]
+            if directory is None:
+                extra.append(root / ".bun/bin")
+                if os.name == "nt" and os.environ.get("APPDATA"):
+                    extra.append(Path(os.environ["APPDATA"]) / "npm")
+            client_path = os.pathsep.join([*search_dirs, *map(str, extra)])
+        if path := shutil.which(name, path=client_path):
             found.append({"kind": "cli", "name": name, "runner": "custom_cli", "path": path})
     if path := shutil.which("kimi", path=search_path):
         found.append(dict(kind="acp", runner="acp", name="Kimi Code", path=str(Path(path).resolve()),

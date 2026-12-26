@@ -11,6 +11,97 @@ function hold() {
   return {promise,resolve};
 }
 
+async function verifyFilePreviewResize(page) {
+  const longLine = 'abcdef'.repeat(200);
+  const text = Array(110).fill(longLine).join('\n');
+  const file = {kind:'text', path:'sample.md', name:'sample.md', size:text.length, text, line:1, end_line:2, next_line:111};
+  const urls = /\/api\/chats\/[^/]+\/files?\?/;
+  const serve = route => {
+    const url = new URL(route.request().url());
+    return route.fulfill({json:url.pathname.endsWith('/files') ? {entries:[file]} :
+      url.searchParams.has('start_line') ? {...file, start_line:111, next_line:null} : file});
+  };
+  await page.route(urls, serve);
+  const panel = page.locator('#file-preview-pane');
+  const width = async () => (await panel.boundingBox()).width;
+  const handle = panel.getByRole('separator');
+  const viewport = page.viewportSize();
+  await page.click('#btn-toggle-files');
+  await page.click('[data-fp-open="sample.md"]');
+  await page.waitForSelector('.fp-code');
+  const code = panel.locator('.fp-code-wrap');
+  for (const fraction of [0, 0.5, 1]) {
+    const position = await code.evaluate((el, fraction) => {
+      el.scrollTop = fraction * (el.scrollHeight - el.clientHeight);
+      el.scrollLeft = 0;
+      return {
+        bottom:el.getBoundingClientRect().bottom, viewport:innerHeight,
+        tall:el.scrollHeight > el.clientHeight, bar:el.offsetHeight - el.clientHeight - 2,
+      };
+    }, fraction);
+    assert.ok(position.tall && position.bottom <= position.viewport, 'the bottom scrollbar must stay in the viewport');
+    if (position.bar >= 10) {
+      const {x, y, height} = await code.boundingBox();
+      const barY = y + height - 1 - position.bar / 2;
+      await page.mouse.move(x + 10, barY);
+      await page.mouse.down();
+      await page.mouse.move(x + 90, barY, {steps:5});
+      await page.mouse.up();
+      await page.waitForFunction(() => document.querySelector('.fp-code-wrap').scrollLeft > 0);
+    } else {
+      await code.evaluate(el => { el.scrollLeft = 200; }); // Hidden native scrollbars in some headless builds.
+    }
+    assert.ok(await code.evaluate(el => Math.abs(el.querySelector('.fp-ln').getBoundingClientRect().left -
+      el.getBoundingClientRect().left) < 3), 'line numbers should remain visible');
+  }
+  await code.evaluate(el => el.scrollTo(600, el.scrollHeight));
+  const scroll = () => code.evaluate(el => [el.scrollLeft, el.scrollTop]);
+  const before = await scroll();
+  await page.click('#fp-load-more');
+  await code.locator('.fp-line').nth(110).waitFor({state:'attached'});
+  assert.deepEqual(await scroll(), before, 'loading another page must preserve both axes');
+  await code.evaluate(el => { el.scrollTop = el.scrollHeight / 2; });
+  const firstLine = () => code.evaluate(el => {
+    const {left, top} = el.getBoundingClientRect();
+    return document.elementFromPoint(left + 15, top + 2).closest('.fp-line')?.querySelector('.fp-ln').textContent;
+  });
+  const anchor = await firstLine();
+  assert.ok(anchor);
+  await page.click('#fp-wrap');
+  assert.equal(await firstLine(), anchor);
+  assert.ok(await code.evaluate(el => el.scrollWidth <= el.clientWidth));
+  assert.equal(await code.locator('.fp-code').first().textContent(), longLine);
+  assert.equal(await code.locator('.fp-line.hl').count(), 2);
+  await page.click('#fp-wrap');
+  assert.equal(await firstLine(), anchor);
+  assert.ok(await code.evaluate(el => el.scrollWidth > el.clientWidth));
+  const initial = await width();
+  const {x, y, width:w} = await handle.boundingBox();
+  await page.mouse.move(x + w/2, y + 100);
+  await page.mouse.down();
+  await page.mouse.move(x + w/2 - 170, y + 100, {steps:5});
+  await page.mouse.up();
+  const wider = await width();
+  assert.ok(wider > initial + 120 && wider > 560, 'drag should enlarge the file preview');
+  await page.click('#fp-back-tree');
+  assert.equal(await width(), wider);
+  await handle.press('ArrowRight');
+  assert.ok(await width() < wider);
+  await handle.press('ArrowLeft');
+  assert.equal(await width(), wider);
+  await page.click('#fp-close');
+  await page.click('#btn-toggle-files');
+  assert.equal(await width(), wider);
+  await page.setViewportSize({width:390, height:844});
+  assert.ok(await width() <= 390, 'saved preview width must fit the screen');
+  assert.ok(await page.isVisible('#fp-close'));
+  await page.setViewportSize(viewport);
+  await handle.dblclick();
+  assert.equal(await width(), initial);
+  await page.click('#fp-close');
+  await page.unroute(urls, serve);
+}
+
 async function verifyDownloads(page) {
   // Use the real local catalog, but never query a publisher or start a client here.
   const checks = [];
@@ -92,8 +183,9 @@ async function verifyDownloads(page) {
     }
     if (cfg.presets) {
       await require('./verify_presets.cjs')(page, cfg.room, shot);
+      await require('./verify_motion.cjs')(page);
       assert.deepEqual(errors, []);
-      console.log('PASS: preset library, graphs, human decision and completion');
+      console.log('PASS: preset library, graphs, human decision, completion and activity motion');
       return;
     }
     try {
@@ -153,6 +245,7 @@ async function verifyDownloads(page) {
     }));
     assert.ok(await fits(), 'mobile controls overflow');
     await page.setViewportSize({width:1366, height:850});
+    await verifyFilePreviewResize(page);
     const traceLoads = () => requests.filter(path => path.endsWith('/activity')).length;
     assert.equal(traceLoads(), 0, 'first paint should not fetch historical tool details');
     assert.equal(await page.locator('[data-worker-call]').count(), 0, 'closed traces should be lazy');
@@ -325,6 +418,7 @@ async function verifyDownloads(page) {
       document.querySelectorAll('[data-comp-target]').length === 2);
     await shot('empty');
     assert.equal(await page.inputValue('#draft'), '');
+    await require('./verify_project_rules.cjs')(page, cfg, hold);
     await page.click('[data-open-tab="flow"]');
     await page.waitForSelector('#inspector-body #fl-manual');
     await page.click('#btn-close-inspector');
@@ -421,8 +515,26 @@ async function verifyDownloads(page) {
     assert.equal(await page.locator('[data-ctrl]').count(),0);
     assert.equal(await page.inputValue('#draft'), '下一条旁白');
     await shot('waiting');
+    // A manual gate contributes to elapsed wall time, including after a reload.
+    await page.click('#tab-mode-workflow');
+    const dockTimer = '.wf-run-dock-head .workflow-elapsed';
+    const initialTime = await page.innerText(dockTimer);
+    assert.match(initialTime, /\d{2,}:\d{2}:\d{2}/);
+    await page.waitForFunction(([selector, initial]) => {
+      const clock = document.querySelector(selector);
+      return clock?.innerText && clock.innerText !== initial;
+    }, [dockTimer, initialTime], {timeout:3500});
+    await page.click('#tab-mode-chat');
     await page.click('[data-nav-filter="attention"]');
     assert.ok(await page.isVisible('[data-open-chat="' + cid + '"]'));
+    const reminders = () => page.locator('#nav-attention').evaluate(el => Number(el.textContent));
+    const beforeIgnore = await reminders();
+    await page.locator('#contextual-controls [data-toggle-attention]').filter({hasText:'忽略提醒'}).click();
+    await page.locator('[data-open-chat="' + cid + '"]').waitFor({state:'detached'});
+    assert.equal(await reminders(), beforeIgnore - 1);
+    assert.equal(await page.innerText('#workflow-mode-badge'), '待人工确认');
+    assert.equal(await page.locator('#running-bar .wait-reason').count(), 0);
+    assert.ok(await page.isVisible('[data-open-workflow-view]'));
     const runs = await page.evaluate(async id => (await import('/js/api.js')).api.listWorkflowRuns(id), cid);
     assert.deepEqual(runs.runs.map(r => [r.id, r.status]), [[flow.id,'waiting_human']]);
     const catalog = hold();
@@ -440,6 +552,15 @@ async function verifyDownloads(page) {
     }
     await page.waitForSelector('#sidebar-runner-dots > *');
     assert.equal(await page.inputValue('#draft'), '账号加载期间的草稿');
+    await page.locator('#contextual-controls [data-toggle-attention]').filter({hasText:'恢复提醒'}).waitFor();
+    await page.click('[data-nav-filter="all"]');
+    const menu = page.locator('[data-manage="chats"][data-id="' + cid + '"]');
+    await menu.hover();
+    await menu.click();
+    await page.locator('.library-actions [data-toggle-attention]').filter({hasText:'恢复提醒'}).click();
+    await page.locator('[data-open-chat="' + cid + '"] .chat-status.attention').waitFor();
+    assert.equal(await reminders(), beforeIgnore);
+    await page.waitForSelector('#running-bar [data-wait-code="human_confirmation"]');
     await page.setViewportSize({width:360,height:780});
     assert.ok(await fits(), 'workflow waiting state must fit a narrow window');
     assert.ok(await page.locator('#crumb-chat').evaluate(el => el.clientWidth >= Math.min(65,el.scrollWidth)), 'chat title squeezed by status');
@@ -451,10 +572,17 @@ async function verifyDownloads(page) {
     assert.match(await page.innerText('#delivery-toast'),/工作流.*已完成/);
     await page.click('#delivery-toast [data-report-view]');
     await page.locator('[data-report-body]').filter({hasText:'人工'}).waitFor();
+    const finalTime = await page.innerText('[data-report-body] .workflow-elapsed');
+    assert.match(finalTime, /\d{2,}:\d{2}:\d{2}/);
     await page.click('[data-close-reports]');
     await page.waitForSelector('#timeline [data-completion-id]');
+    const cardTimer = '#timeline .completion-card .workflow-elapsed';
+    assert.equal(await page.innerText(cardTimer), finalTime);
     assert.equal(await page.inputValue('#draft'), '账号加载期间的草稿');
     await page.setViewportSize({width:1366,height:850});
+    await page.reload();
+    await page.waitForSelector('#sse-indicator.live', {state:'attached'});
+    assert.equal(await page.innerText(cardTimer), finalTime, 'reloaded delivery must retain its final duration');
     await page.click('#nav-hub');
     await page.waitForSelector('#view-hub:not([hidden])');
     await verifyDownloads(page);

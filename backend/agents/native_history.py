@@ -10,12 +10,11 @@ import subprocess
 import threading
 import uuid
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from backend.agents import antigravity, drivers
-from backend.paths import resolved_folder
+from backend.paths import is_session_path, resolved_folder
 
 
 def client_home(client, config=None):
@@ -39,6 +38,18 @@ def within(path, root):
     return path
 
 
+def history_file(path, home):
+    # Only the exact data directory linked by a managed client home is external.
+    marker = home / ".workbench-history"
+    if marker.is_file() and not marker.is_symlink():
+        directory = Path(marker.read_text("utf8"))
+        if (".workbench" not in home.parts or not (is_session_path(directory) or "private-sessions" in directory.parts)
+                or directory.resolve() != directory or not same_path(home / directory.name, directory)):
+            raise ValueError("项目会话目录已被重定向")
+        return within(path, directory)
+    return within(path, home)
+
+
 def cli(client):
     command = drivers._launcher(client)
     if not command:
@@ -54,8 +65,13 @@ def invoke(args, env, work):
 
 @contextmanager
 def codex_server(home, work):
-    proc = subprocess.Popen([*cli("gpt"), "app-server", "--listen", "stdio://"], cwd=work,
-                            env=dict(os.environ, CODEX_HOME=str(home)), stdin=subprocess.PIPE,
+    env = dict(os.environ, CODEX_HOME=str(home))
+    command = [*cli("gpt")]
+    if (home / '.workbench-history').is_file():
+        env['CODEX_SQLITE_HOME'] = str(home)
+        command += ["-c", "sqlite_home=" + json.dumps(str(home), ensure_ascii=False)]
+    proc = subprocess.Popen([*command, "app-server", "--listen", "stdio://"], cwd=work,
+                            env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     messages = queue.Queue()
@@ -121,14 +137,11 @@ def codex_items(rpc, method, params):
             break
 
 
-def codex_project(rpc, work, project, create):
+def codex_project(rpc, work):
     for item in codex_items(rpc, "project/list", {}):
         roots = item.get("roots", [])
         if len(roots) == 1 and same_path(roots[0].get("path"), work):
             return item
-    if create:
-        return rpc("project/create", {"idempotencyKey": project["id"], "name": project["name"],
-                   "roots": [{"path": str(work)}], "metadata": {"workbenchId": project["id"]}})["project"]
 
 
 def codex_state(home):
@@ -139,22 +152,11 @@ def codex_state(home):
     raise ValueError("Codex 原生会话索引缺失")
 
 
-def codex_visible(home, work, sid, project_id, title):
-    # The desktop picker omits metadata-only threads and headless exec sources.
-    with closing(sqlite3.connect(codex_state(home))) as db, db:
-        row = db.execute("SELECT cwd,project_id FROM threads WHERE id=?", (sid,)).fetchone()
-        if not row or not same_path(row[0], work) or row[1] != project_id:
-            raise ValueError("Codex 原生索引尚未关联到当前项目")
-        db.execute("UPDATE threads SET has_user_event=1,source=CASE WHEN source='exec' THEN 'cli' ELSE source END,"
-                   "first_user_message=coalesce(nullif(first_user_message,''),?),"
-                   "preview=? WHERE id=?", (title, title, sid))
-
-
 def claude_file(home, work, sid):
     projects = home / "projects"
     # Short Windows paths and longer encoded project names can differ between CLI versions.
     for f in projects.glob(f"*/{sid}.jsonl"):
-        within(f, home)
+        history_file(f, home)
         with f.open(encoding="utf-8-sig") as stream:
             for line in stream:
                 record = json.loads(line)
@@ -170,7 +172,7 @@ def gemini_dirs(home, work):
     for directory in (home / "tmp").glob("*"):
         marker = directory / ".project_root"
         if directory.name == digest or (marker.is_file() and same_path(marker.read_text("utf-8-sig").strip(), work)):
-            yield within(directory / "chats", home)
+            yield history_file(directory / "chats", home)
 
 
 def gemini_files(home, work, sid):
@@ -178,16 +180,11 @@ def gemini_files(home, work, sid):
         for f in directory.glob(f"session-*-{sid[:8]}*.json*"):
             if f.suffix not in (".json", ".jsonl"):
                 continue
-            within(f, home)
+            history_file(f, home)
             with f.open(encoding="utf-8-sig") as stream:
                 head = stream.read(12000)
             if re.search(r'"sessionId"\s*:\s*"' + re.escape(sid) + '"', head):
                 yield f
-
-
-def registered_history_dirs(client, home):
-    base = home / ("projects" if client == "claude" else "tmp")
-    return {d.resolve() for d in base.glob("*") if d.is_dir()}
 
 
 def agy_row(home, work, sid):
@@ -289,120 +286,7 @@ def remove_agy_indexes(home, sid):
             replace_index(path, forget)
 
 
-def name_agy(home, sid, title):
-    # agy rebuilds its SQLite projection on resume from the native map of CascadeTrajectorySummary.
-    # Protobuf maps accept a later entry for the same key; append exactly one entry, retaining other writers' rows.
-    with closing(sqlite3.connect(home / "conversation_summaries.db")) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        old, raw = db.execute("SELECT title,raw_summary FROM conversation_summaries WHERE conversation_id=?",
-                              (sid,)).fetchone()
-        text = proto_bytes(1, title.encode())
-        annotations = proto_bytes(15, text)
-        if old == title and annotations in raw:
-            return
-        summary = raw + text + annotations
-        entry = proto_bytes(1, proto_bytes(1, sid.encode()) + proto_bytes(2, summary))
-        with within(home / "jetbox_summaries_proto.pb", home).open("ab") as f:
-            f.write(entry)
-            f.flush()
-            os.fsync(f.fileno())
-        db.execute("UPDATE conversation_summaries SET title=?,raw_summary=? WHERE conversation_id=?", (title, summary, sid))
-
-
 class NativeStore:
-    def ensure_codex_project(self, home, work, project):
-        with codex_server(home, work) as rpc:
-            return codex_project(rpc, work, project, True)["id"]
-
-    def sync(self, client, home, work, project, title, native, remember):
-        if native:
-            native = str(uuid.UUID(native))
-        if client == "gpt":
-            with codex_server(home, work) as rpc:
-                pid = codex_project(rpc, work, project, True)["id"]
-                if native:
-                    item = rpc("thread/read", {"threadId": native})["thread"]
-                    if not same_path(item["cwd"], work):
-                        raise ValueError("Codex 会话属于其他工作目录")
-                    if item.get("projectId") != pid:
-                        rpc("thread/metadata/update", {"threadId": native, "projectId": pid})
-                else:
-                    item = rpc("thread/start", dict(cwd=str(work), projectId=pid, ephemeral=False,
-                               historyMode="legacy"))["thread"]
-                    native = item["id"]
-                    remember(native)
-                rpc("thread/name/set", {"threadId": native, "name": title})
-                codex_visible(home, work, native, pid, title)
-        elif client == "claude":
-            sid = native or str(uuid.uuid4())
-            if native and not claude_file(home, work, sid):
-                raise ValueError("当前项目中找不到绑定的 Claude 原生记录")
-            flag = "--resume" if native else "--session-id"
-            result = invoke([*cli(client), flag, sid, "--name", title, "--print", "/rename " + title,
-                             "--output-format", "json", "--setting-sources", "user", "--settings",
-                             '{"disableAllHooks":true}', "--strict-mcp-config", "--tools", ""],
-                            dict(os.environ, CLAUDE_CONFIG_DIR=str(home)), work)
-            if path := claude_file(home, work, sid):
-                remember(sid, directory=path.parent)
-            else:
-                raise ValueError("Claude 未写入当前项目的原生会话")
-            reply = json.loads(result.stdout)
-            if result.returncode or reply.get("is_error") or reply.get("session_id") != sid or reply.get("num_turns") != 0:
-                raise ValueError("Claude 未能完成本地会话命名")
-            native = sid
-        elif client == "gemini":
-            folders = list(gemini_dirs(home, work))
-            if not folders:
-                invoke([*cli(client), "--list-sessions"], dict(os.environ, GEMINI_CLI_HOME=str(home.parent)), work)
-                folders = list(gemini_dirs(home, work))
-            if not folders:
-                raise ValueError("Gemini CLI 未登记此项目的聊天目录")
-            now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-            if native:
-                histories = list(gemini_files(home, work, native))
-                if not histories:
-                    raise ValueError("当前项目中找不到绑定的 Gemini 原生记录")
-                for path in histories:
-                    if path.suffix == ".jsonl":
-                        with path.open("a", encoding="utf8") as f:
-                            f.write("\n" + json.dumps({"$set": {"summary": title}}) + "\n")
-                    else:
-                        # The CLI still supports legacy JSON. Leave message content intact.
-                        def rename(data):
-                            obj = json.loads(data)
-                            if obj.get("summary") == title:
-                                return data
-                            obj["summary"] = title
-                            return json.dumps(obj, ensure_ascii=False).encode()
-                        replace_index(path, rename)
-            else:
-                native = str(uuid.uuid4())
-                directory = folders[0]
-                directory.mkdir(exist_ok=True, parents=True)
-                path = directory / f"session-{now[:16].replace(':','-')}-{native[:8]}.jsonl"
-                meta = dict(sessionId=native, projectHash=hashlib.sha256(str(work).encode()).hexdigest(),
-                            startTime=now, lastUpdated=now, summary=title)
-                event = dict(id=str(uuid.uuid4()), timestamp=now, type="user",
-                             content=[{"text": f"工作台创建群聊「{title}」"}])
-                with path.open("x", encoding="utf8") as f:
-                    f.write(json.dumps(meta) + "\n" + json.dumps(event, ensure_ascii=False) + "\n")
-                remember(native, directory=directory.parent)
-        elif client == "antigravity":
-            pid = antigravity.ensure_project(work)
-            if not native:
-                result = invoke([*antigravity.command(), "--project", pid, "--input-format", "stream-json",
-                                 "--output-format", "stream-json"], antigravity.account_env(), work)
-                for line in result.stdout.splitlines():
-                    msg = json.loads(line)
-                    if msg.get("event") == "init" and msg.get("conversation_id"):
-                        native = str(uuid.UUID(msg["conversation_id"]))
-                        remember(native)
-                        break
-            if not native or not agy_row(home, work, native):
-                raise ValueError("Antigravity 未写入当前项目的原生会话")
-            name_agy(home, native, title)
-        return native
-
     def delete(self, client, home, work, native):
         sid = str(uuid.UUID(native))
         if client == "gpt":
@@ -427,10 +311,14 @@ class NativeStore:
                 path.unlink()
         elif client == "antigravity":
             row = agy_row(home, work, sid)
-            data = within(home / "conversations" / (sid + ".db"), home)
+            data = history_file(home / "conversations" / (sid + ".db"), home)
             if row and data.exists():
+                env = antigravity.account_env()
+                if (home / ".workbench-history").is_file():
+                    from backend.agents.session_storage import environment
+                    env.update(environment("antigravity", home))
                 result = invoke([*antigravity.command(), "conversations", "clean", "--yes", sid],
-                                antigravity.account_env(), work if work.is_dir() else home)
+                                env, work if work.is_dir() else home)
                 if result.returncode:
                     raise ValueError("Antigravity 未完成指定会话的清理")
             if data.exists():
@@ -443,7 +331,7 @@ class NativeStore:
     def forget_project(self, client, home, work, project):
         if client == "gpt":
             with codex_server(home, work if work.is_dir() else home) as rpc:
-                item = codex_project(rpc, work, project, False)
+                item = codex_project(rpc, work)
                 if not item or (item.get("metadata") or {}).get("workbenchId") != project["id"]:
                     return
                 with closing(sqlite3.connect(codex_state(home))) as db:

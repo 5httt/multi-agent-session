@@ -133,6 +133,15 @@ class PiProviderTests(unittest.TestCase):
             self.assertEqual(body["top_p"], 0.4)
             self.assertEqual(body["messages"][0]["content"], "prompt")
 
+    def test_project_session_dir_changes_only_pi_history(self):
+        directory = self.root / ".agent" / "sessions" / "示例 pi"
+        directory.mkdir(parents=True)
+        first = self.run_turn(session_dir=str(directory))
+        resumed = self.run_turn(first["native"], session_dir=str(directory))
+        self.assertEqual([Path(turn["session"]) for turn in (first, resumed)], [directory] * 2)
+        self.assertFalse((self.root / "sessions").exists())
+        self.assertFalse((directory / "models.json").exists())
+
     def test_protocols_use_their_native_endpoint_and_auth_header(self):
         for protocol, params, path, header in (
             ("openai_compatible", {"api": "responses"}, "/v1/responses", "Authorization"),
@@ -182,12 +191,15 @@ class PiProviderTests(unittest.TestCase):
         script = """import sys,json,os
 assert '--provider' not in sys.argv and sys.argv[sys.argv.index('--model')+1]=='test/selected'
 assert os.environ['PI_CODING_AGENT_DIR']=='native-fixture'
+assert os.path.realpath(os.environ['PI_CODING_AGENT_SESSION_DIR'])==os.path.join(os.path.realpath(os.getcwd()), '.agent', 'sessions', 'pi')
 print(json.dumps(dict(type='message_end',message=dict(role='assistant',content=[dict(type='text',text='local')]))))
 """
         src = dict(kind="custom_cli", command=[sys.executable, "-I", "-B", "-c", script], adapter="pi")
-        with patch.dict(os.environ, PI_CODING_AGENT_DIR="native-fixture"):
-            reply, _ = local_agents.call(src, "prompt", None, self.root, {"model":"test/selected"},
+        opts = dict(model="test/selected", session_dir=str(self.root / ".agent" / "sessions" / "pi"))
+        with patch.dict(os.environ, PI_CODING_AGENT_DIR="native-fixture", PI_CODING_AGENT_SESSION_DIR="old"):
+            reply, _ = local_agents.call(src, "prompt", None, self.root, opts,
                                          lambda *_: None, threading.Event())
+            self.assertEqual(os.environ["PI_CODING_AGENT_SESSION_DIR"], "old")
         self.assertEqual(reply, "local")
         self.assertFalse(self.calls)
 
@@ -240,17 +252,33 @@ Socket.prototype.connect = function(...args) {
         timer.start()
         self.src, self.project, self.cancel, self.calls = src, project, cancel, calls
 
+    def test_installed_pi_exposes_only_the_tools_selected_in_the_workbench(self):
+        src = dict(self.src, command=[part for part in self.src["command"] if part not in ("--no-tools", "--no-extensions")])
+        for mode, expected in (("no-tools", set()), ("read-only", {"read", "grep", "find", "ls"}),
+                               ("edit", {"read", "grep", "find", "ls", "write", "edit"}),
+                               ("edit-shell", {"read", "grep", "find", "ls", "write", "edit", "bash", "powershell"})):
+            with self.subTest(mode=mode):
+                opts = dict(model="fixture/model", native_permissions=dict(mode=mode, trust="ignore"))
+                local_agents.call(src, "test", None, self.project, opts, lambda *_:None, self.cancel)
+                tools = self.calls[-1][2].get("tools") or []
+                self.assertEqual({tool["function"]["name"] for tool in tools}, expected)
+        self.assertFalse((self.project / "unexpected-network").exists())
+
     def test_two_calls_with_an_offline_pi_and_mock_openai_stream(self):
         src, project, cancel, calls = self.src, self.project, self.cancel, self.calls
+        sessions = project / ".agent" / "sessions" / "pi"
+        options = dict(model="fixture/model", session_dir=str(sessions))
         native = None
         for index in (1, 2):
-            answer, sid = local_agents.call(src, f"turn-{index}", native, project, {"model": "fixture/model"},
+            answer, sid = local_agents.call(src, f"turn-{index}", native, project, options,
                                             lambda *_: None, cancel)
             self.assertEqual(answer.strip(), f"reply-{index}")
             self.assertTrue(sid)
             if native:
                 self.assertEqual(native, sid)
             native = sid
+        self.assertTrue(any(sessions.rglob(f"*{native}*.jsonl")))
+        self.assertFalse(Path(src["pi_data_root"]).exists())
         self.assertFalse((project / "unexpected-network").exists())
         self.assertEqual([call[0] for call in calls], ["/v1/chat/completions"] * 2)
         body = calls[-1][2]

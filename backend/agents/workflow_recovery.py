@@ -60,7 +60,7 @@ def records(client, home, work, sid):
     for path in paths:
         if not path:
             continue
-        native_history.within(path, home)
+        native_history.history_file(path, home)
         with path.open(encoding="utf-8-sig") as stream:
             if path.suffix == ".json":
                 data = json.load(stream)

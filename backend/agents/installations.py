@@ -300,6 +300,11 @@ def catalog_driver(agent):
 def cli_catalog(driver, command, model=None):
     from backend.agents import runner_catalog
 
+    if driver == "opencode":
+        from backend.agents import opencode
+        if opencode.major(command) == 2:
+            return opencode.v2_catalog(command)
+
     if driver == "pi":
         probe = runner_catalog._command(command, "--mode", "rpc", "--no-session",
                                         input_text='{"type":"get_available_models","id":"catalog"}\n')

@@ -3,6 +3,7 @@
 
 # 工作台本地存档（含默认项目源码、账号、资料库、Skill、聊天和运行记录）
 .room-data/
+**/.agent/sessions/
 # 防止在仓库根目录备份时误提交 .room-data-日期/ 或 .room-data.zip
 /.room-data-*
 /.room-data.*

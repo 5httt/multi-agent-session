@@ -1,15 +1,22 @@
 """Prepare project-local instructions and runner configuration."""
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from backend import ROOT
 from backend.agents import runner_catalog
 from backend.agents.drivers import claude_servers, gemini_preset
+from backend.paths import SESSION_DIR
+from backend.room_context import excerpt
+
+_session_lock = threading.Lock()
 
 
 def local_file(root, relative):
@@ -17,6 +24,45 @@ def local_file(root, relative):
     if target.resolve() != target or not target.is_relative_to(root):
         raise ValueError(f"{relative} 是链接，请在项目内使用普通文件。")
     return target
+
+
+def ensure_session_exclusion(root):
+    """Protect local transcripts before the first write, without editing tracked rules."""
+    from backend.projects.worktree_runs import git as local_git
+
+    root = Path(root).resolve(strict=True)
+    with _session_lock:
+        directory = local_file(root, SESSION_DIR)
+        repo = next((p for p in (root, *root.parents) if (p / ".git").exists()), None)
+        if repo and local_git(root, "ls-files", "--cached", "--", f":(icase){SESSION_DIR}"):
+            raise ValueError(f"{SESSION_DIR} 已有 Git 跟踪文件，不能写入会话。")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        local_repo = repo == root and (root / ".git").is_dir()
+        if local_repo:
+            exclude = local_file(root, ".git/info/exclude")
+            rule = f"/{SESSION_DIR}/".encode()
+            exclude.parent.mkdir(exist_ok=True)
+            with exclude.open("a+b") as stream:
+                if os.fstat(stream.fileno()).st_nlink != 1:
+                    raise ValueError("Git 本地忽略文件是硬链接，请先检查。")
+                stream.seek(0)
+                raw = stream.read()
+                if rule not in raw.splitlines():
+                    stream.write((b"\n" if raw and not raw.endswith(b"\n") else b"") + rule + b"\n")
+        else:
+            # A plain project may be placed under Git later. Never edit a parent repository.
+            ignore = local_file(directory, ".gitignore")
+            if not ignore.exists():
+                ignore.write_bytes(b"*\n")
+            elif ignore.read_bytes().strip() != b"*":
+                raise ValueError(f"请检查 {SESSION_DIR}/.gitignore，需忽略全部会话文件。")
+        if repo:
+            try:
+                probe = f"{SESSION_DIR}/" if local_repo else f"{SESSION_DIR}/history.jsonl"
+                local_git(root, "check-ignore", "-q", "--", probe)
+            except ValueError as exc:
+                raise ValueError(f"Git 未忽略 {SESSION_DIR}，请先检查项目忽略规则。") from exc
+        return directory
 
 
 def write_text(path, value):
@@ -30,6 +76,52 @@ def write_text(path, value):
         os.replace(out.name, path)
     finally:
         Path(out.name).unlink(missing_ok=True)
+
+
+def instruction_details(root, name):
+    try:
+        path = local_file(root, "AGENTS.md")
+        if not path.exists():
+            return dict(instructions="", instructions_status="missing", instructions_revision="missing")
+        if not path.is_file():
+            raise ValueError("AGENTS.md 需要是普通文件")
+        body = path.read_text("utf-8-sig")
+    except (OSError, ValueError, RuntimeError):
+        return dict(instructions="", instructions_status="unreadable", instructions_revision=None)
+    # New projects get just a heading, which may predate a project rename.
+    status = "configured" if body.strip() else "empty"
+    if body.strip() in (f"# {name}", f"# {root.name}"):
+        status = "template"
+    return dict(instructions=body, instructions_status=status,
+                instructions_revision=hashlib.sha256(body.encode()).hexdigest())
+
+
+def coding_convention():
+    return (ROOT / "docx" / "AGENTS.md").read_text("utf-8-sig")
+
+
+def append_instructions(parts, db, project_id, root, options, previous, *, coding):
+    """Only changed instructions belong in a resumed conversation. Never write a fallback."""
+    name = db.execute("SELECT name FROM projects WHERE id=?", (project_id,)).fetchone()[0]
+    info = instruction_details(root, name)
+    status = info["instructions_status"]
+    label = "项目共享说明"
+    text = ""
+    if status == "configured":
+        text = excerpt(info["instructions"], 8000)
+    elif status == "unreadable":
+        raise ValueError("无法读取项目 AGENTS.md，请检查普通文件和 UTF-8 编码后重试。")
+    elif coding and status in ("missing", "template"):
+        label = "默认编码公约（仅用于代码实现步骤。工作台专属说明与验收命令只适用于工作台仓库，其他项目按各自的测试入口验证）"
+        text = coding_convention()
+    if not text:
+        if previous.get("project_note_hash"):
+            parts.append("此前的项目说明或默认编码公约不再适用于当前步骤。")
+        return
+    digest = hashlib.sha256((label + "\n" + text).encode()).hexdigest()
+    options["project_note_hash"] = digest
+    if digest != previous.get("project_note_hash"):
+        parts.append(label + "\n" + text)
 
 
 def shared_instructions(root, name, instructions):

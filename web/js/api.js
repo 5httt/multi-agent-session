@@ -121,6 +121,9 @@ export function openSseStream(url, { onEvent, onState } = {}) {
             }
             if (dataLines.length) {
               const payload = JSON.parse(dataLines.join('\n'));
+              if (evType === 'coordination_activity' && Number.isSafeInteger(payload.activity_id)) {
+                params.set('activity', payload.activity_id);
+              }
               onEvent?.(evType, payload);
               backoff = 800;
               if (id && /^\d+$/.test(id)) lastId = Math.max(lastId, Number(id));
@@ -295,16 +298,13 @@ export const api = {
   // Projects
   sidebar: () => request('/api/sidebar'),
   listProjects: () => request('/api/projects'),
+  codingConvention: () => request('/api/coding-convention'),
   saveFolder: (id, body) => request('/api/sidebar-folders' + (id ? '/' + enc(id) : ''), {
     method: id ? 'PATCH' : 'POST', body,
   }),
   moveEntry: (kind, id, folder_id) =>
     request(`/api/${kind}/${enc(id)}/folder`, { method: 'PATCH', body: { folder_id } }),
   deleteEntry: (kind, id) => request(`/api/${kind}/${enc(id)}`, { method: 'DELETE', timeout: 0 }),
-  syncNativeChat: (id, pendingOnly = false) => request(`/api/chats/${enc(id)}/native-sync`, {
-    method: 'POST', body: { pending_only: pendingOnly }, timeout: 0,
-  }),
-  syncNativeProject: (id) => request(`/api/projects/${enc(id)}/native-sync`, { method: 'POST', timeout: 0 }),
   getProject: (pid) => request(`/api/projects/${enc(pid)}`),
   pickFolder: (purpose, path = '') =>
     request('/api/project-folders/pick', { method: 'POST', body: { purpose, path }, timeout: 0 }),
@@ -340,6 +340,7 @@ export const api = {
   triggers: (cid, method = 'GET', id = '', body) =>
     request(`/api/chats/${enc(cid)}/triggers` + (id ? '/' + enc(id) : ''), { method, body }),
   coordination: (cid, body) => request(`/api/chats/${enc(cid)}/coordination`, body ? {method:'POST', body} : {}),
+  setReminder: (cid, key, enabled) => request(`/api/chats/${enc(cid)}/triggers/presets/${enc(key)}`, {method:'PATCH', body:{enabled}}),
   completionReports: (cid, id) => request(`/api/chats/${enc(cid)}/completion-reports` + (id ? '/' + enc(id) : '')),
   getPlanHistory: (cid) => request(`/api/chats/${enc(cid)}/plan-history`),
   getPlanDetail: (cid, id) => request(`/api/chats/${enc(cid)}/plan-history/${enc(id)}`),
@@ -348,6 +349,8 @@ export const api = {
   rejectProposal: (cid, version, payload) =>
     request(`/api/chats/${enc(cid)}/proposals/${version}/reject`, { method: 'POST', body: payload }),
   getStageActions: (cid) => request(`/api/chats/${enc(cid)}/stage-actions`),
+  setAttention: (cid, key, ignored) =>
+    request(`/api/chats/${enc(cid)}/attention`, { method: 'POST', body: { key, ignored } }),
   getExecutionTrace: (cid) => request(`/api/chats/${enc(cid)}/execution/trace`),
   pauseChat: (cid) => request(`/api/chats/${enc(cid)}/pause`, { method: 'POST', body: {} }),
   advanceStage: (cid, payload) => request(`/api/chats/${enc(cid)}/advance`, { method: 'POST', body: payload }),

@@ -13,15 +13,6 @@ class NativeFixture:
         self.items = {}
         self.block = None
 
-    def ensure_codex_project(self, home, work, project):
-        pass
-
-    def sync(self, client, home, work, project, title, native, remember):
-        key = native or str(uuid.uuid4())
-        self.items[client, key] = (str(work), title)
-        remember(key)
-        return key
-
     def delete(self, client, home, work, native):
         if self.block == client:
             raise ValueError("测试客户端正忙")
@@ -48,15 +39,31 @@ class LibraryTests(unittest.TestCase):
     def api(self, method, path, data=None):
         return self.w.route(method, "/api/" + path, data or {})[1]
 
-    def test_new_chat_syncs_empty_seats_and_groups_only_change_sidebar(self):
+    def record_sessions(self, rid):
+        # Emulate the per-seat IDs returned by a completed native dispatch.
+        with self.s.tx() as db:
+            for binding, actor in db.execute("SELECT id,actor FROM chats WHERE room_id=? AND active=1", (rid,)):
+                sid = str(uuid.uuid4())
+                route = f"{actor}|{actor}|||cli"
+                db.execute("INSERT INTO session_routes(binding_id,route,native) VALUES(?,?,?)", (binding, route, sid))
+                db.execute("UPDATE chats SET native=? WHERE id=?", (sid, binding))
+                self.s.library.remember(db, binding, {"runner": actor, "connection": "cli", "route": route},
+                                        sid, self.project["path"])
+                self.store.items[actor, sid] = (self.project["path"], "已派发")
+
+    def test_new_chats_and_legacy_sync_only_change_sidebar(self):
         room = self.api("POST", f"projects/{self.pid}/chats", {"title": "同名群"})
         rid = room["id"]
         other = self.api("POST", f"projects/{self.pid}/chats", {"title": "同名群"})["id"]
-        self.assertCountEqual([client for client, _ in self.store.items], ["gemini", "gpt"] * 2)
-        bindings = dict(self.store.items)
-        self.assertEqual(len(self.s.snapshot(rid)["runs"]), 0)
-        self.api("POST", f"chats/{rid}/native-sync")
-        self.assertEqual(self.store.items, bindings)
+        self.assertEqual(self.s.snapshot(rid)["runs"], [])
+        for data in ({}, {"pending_only": True}):
+            self.assertEqual(self.api("POST", f"chats/{rid}/native-sync", data), {"synced": [], "errors": {}})
+        with self.assertRaises(room_app.ApiError):
+            self.api("POST", f"chats/{rid}/native-sync", {"pending_only": "false"})
+        legacy = self.w.create_project({"name": "旧入口"}, legacy=True)
+        self.assertEqual(self.s.snapshot(legacy["id"])["runs"], [])
+        self.assertFalse(self.s.db.execute("SELECT 1 FROM session_routes").fetchone())
+        self.assertFalse(self.s.db.execute("SELECT 1 FROM native_mirrors").fetchone())
         top = self.api("POST", "sidebar-folders", {"name": "课程"})["id"]
         group = self.api("POST", "sidebar-folders", {"name": "草稿", "project_id": self.pid})["id"]
         self.api("PATCH", f"projects/{self.pid}/folder", {"folder_id": top})
@@ -69,12 +76,14 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(self.s.workspace(rid), Path(self.project["path"]))
         self.api("DELETE", f"sidebar-folders/{group}")
         self.assertIsNone(self.s.find(self.s.db, rid)["folder_id"])
-        self.assertEqual(self.store.items, bindings)
+        self.assertFalse(self.store.items)
 
     def test_deletion_retries_native_cleanup_and_preserves_files_and_unrelated_chats(self):
         members = ["gemini", "claude", "gpt"]
         first = self.api("POST", f"projects/{self.pid}/chats", {"title": "待删", "agent_ids": members})["id"]
         last = self.api("POST", f"projects/{self.pid}/chats", {"title": "保留", "agent_ids": members})["id"]
+        self.record_sessions(first)
+        self.record_sessions(last)
         sentinel = Path(self.project["path"]) / "existing.txt"
         sentinel.write_text("original")
         self.store.block = "gpt"
@@ -101,6 +110,8 @@ class LibraryTests(unittest.TestCase):
 
     def test_shared_binding_private_history_and_rotated_ids(self):
         first, second = [self.api("POST", f"projects/{self.pid}/chats", {"title": t})["id"] for t in ("甲", "乙")]
+        self.record_sessions(first)
+        self.record_sessions(second)
         with self.s.tx() as db:
             original = db.execute("SELECT c.id,s.route,s.native FROM chats c JOIN session_routes s ON s.binding_id=c.id "
                                   "WHERE c.room_id=? AND c.actor='gpt'", (first,)).fetchone()
@@ -119,7 +130,7 @@ class LibraryTests(unittest.TestCase):
         self.api("DELETE", "chats/" + second)
         self.assertEqual(self.store.items, {})
 
-    def test_folder_validation_and_native_sync_of_existing_empty_room(self):
+    def test_folder_validation_and_no_native_sync_of_existing_empty_room(self):
         project = self.w.create_project({"name": "另一个项目"})
         foreign = self.api("POST", "sidebar-folders", {"name": "资料", "project_id": project["id"]})
         top = self.api("POST", "sidebar-folders", {"name": "资料"})
@@ -133,6 +144,6 @@ class LibraryTests(unittest.TestCase):
             self.api("PATCH", "chats/" + rid + "/folder", {"folder_id": foreign["id"]})
         self.assertFalse(self.store.items)
         report = self.api("POST", "projects/" + self.pid + "/native-sync")
-        self.assertEqual(report, {"chats": 1, "errors": {}})
-        self.assertEqual(len(self.store.items), 3)
+        self.assertEqual(report, {"chats": 0, "errors": {}})
+        self.assertFalse(self.store.items)
         self.assertEqual(self.s.snapshot(rid)["runs"], [])

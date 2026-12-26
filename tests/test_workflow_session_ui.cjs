@@ -1,7 +1,61 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { workflowOverviewHtml, codeWorkflowOverview, resetWorkflowForChat, loadWorkflowForChat, refreshWorkflowRun } = require('../web/js/workflow_canvas.js');
+const { workflowCue, nodeActivity } = require('../web/js/activity_motion.js');
+
+test('动效只沿新通过的实际连线，重绘、查看历史、暂停和换版不重放', () => {
+  const edges = ['front','back'].map(target => ({id:target+'-fix', source:'review', target, outcome:'changes_requested'}));
+  const first = {id:7, node_id:'review', status:'running'};
+  const before = {id:4, revision:2, status:'running', current_entry_id:7, graph:{edges}, entries:[first]};
+  const sent = {...first, status:'completed', route_state:'traversed', edge_id:'back-fix'};
+  const run = {...before, current_entry_id:8, entries:[sent,{id:8, node_id:'back', status:'running'}]};
+  assert.equal(workflowCue(before, run).edge, 'back-fix');
+  for (const prior of [null,run,{...before,id:1},{...before,revision:1}]) {
+    assert.equal(workflowCue(prior, run), null);
+  }
+  for (const status of ['stopping','cancelled','waiting_human']) {
+    assert.equal(workflowCue(before, {...run,status}), null);
+  }
+  for (const route_state of ['paused','limited','awaiting_choice','cancelled',null]) {
+    assert.equal(workflowCue(before, {...run,entries:[{...sent,route_state},run.entries[1]]}), null);
+  }
+  assert.equal(workflowCue(before,{...run,entries:[{...sent,edge_id:'front-fix'},run.entries[1]]}),null);
+  const end = {...before,status:'completed',entries:[{...sent,edge_id:'pass'}],
+    graph:{edges:[{id:'pass',source:'review',target:'end'}],nodes:[{id:'end',kind:'end'}]}};
+  assert.equal(workflowCue(before,end).edge,'pass');
+  const batched = {...end,entries:[sent,run.entries[1],{...end.entries[0],id:9}],current_entry_id:9};
+  assert.equal(workflowCue(before,batched).edge,'pass');
+  assert.equal(workflowCue(end,end),null);
+});
+
+test('并行只显示新派发的席位，收到合并记录后才汇聚', () => {
+  const tasks = ['a','b'].map((participant_id,id) => ({id:id+1,participant_id,status:'running'}));
+  const snapshot = (tasks,merge_commit=null) => ({id:1,revision:1,status:'running',current_entry_id:3,
+    entries:[{id:3,node_id:'build',mode:'worktree',tasks,merge_commit}]});
+  assert.deepEqual(workflowCue(snapshot([]),snapshot(tasks)).split, ['a','b']);
+  assert.equal(workflowCue(null,snapshot(tasks)),null);
+  assert.deepEqual(workflowCue(null,snapshot(tasks),true).split,['a','b']);
+  const done = tasks.map(t => ({...t,status:'succeeded'}));
+  assert.equal(workflowCue(snapshot(tasks),snapshot(done)),null);
+  assert.deepEqual(workflowCue(snapshot(done),snapshot(done,'abc')).join, ['a','b']);
+  assert.deepEqual(workflowCue(snapshot(done),snapshot([...done,{...tasks[0],id:5}])).split,['a']);
+  assert.equal(workflowCue(snapshot(done,'abc'),snapshot(done,'abc')),null);
+  const stopped = {status:'waiting_human',wait_reason:{code:'user_pause'}};
+  assert.equal(nodeActivity(stopped),'paused');
+  assert.equal(nodeActivity({...stopped,wait_reason:{code:'human_confirmation'}}),'waiting');
+  assert.equal(nodeActivity({...stopped,wait_reason:{severity:'error'}}),'error');
+});
 const { nativeApprovalHtml, showPausedRunControls } = require('../web/js/state.js');
+
+test('workflow elapsed time uses the delivery boundary and does not wrap after a day', () => {
+  const { workflowTimeHtml } = require('../web/js/completion.js');
+  assert.equal(workflowTimeHtml(null), '');
+  assert.match(workflowTimeHtml({started_ms:1000,finished_ms:1000}), /用时 00:00:00/);
+  assert.match(workflowTimeHtml({started_ms:1000,finished_ms:1542000}), /用时 00:25:41/);
+  const day = workflowTimeHtml({started_ms:1000,finished_ms:90062999});
+  assert.match(day, /用时 25:01:01/);
+  assert.doesNotMatch(day, /data-clock-start/);
+});
 
 test('stream hides complete and partial peer requests without swallowing the public reply', () => {
   const { cleanStreamText } = require('../web/js/state.js');
@@ -150,6 +204,14 @@ test('running offers only pause; restart becomes available after the worker stop
     assert.match(button, /data-flow-id="9" data-flow-entry="5"/);
   }
   assert.deepEqual(actions(controls('completed')), ['restart']);
+  const selecting = status => workflowPlaybackHtml({id:9, current_entry_id:5, status:'completed',
+    smart_followup:{id:81,participant_id:'gpt',status}});
+  for (const status of ['queued','running','stopping']) {
+    assert.match(selecting(status), /@gpt/);
+    assert.doesNotMatch(selecting(status), /data-wf-followup|data-wf-play/);
+  }
+  assert.match(selecting('running'), /data-stop-selection="81"/);
+  assert.match(selecting('stopping'), /正在停止/);
   assert.deepEqual(actions(controls('cancelled')), ['restart']);
   assert.doesNotMatch(workflowPlaybackHtml({id:9,status:'completed',current_entry_id:null}), /data-wf-followup/);
   const {state} = require('../web/js/state.js');

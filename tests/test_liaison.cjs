@@ -34,6 +34,21 @@ test('native acceptance is separate from a reply and from a queued fallback', ()
   assert.equal(contactDeliveries(events, runs).get(3), '已回复');
 });
 
+test('a workbench receipt identifies the actual dispatch even after a disconnected reply', () => {
+  const events = [
+    {id:1,event_type:'liaison_question'},
+    {id:2,event_type:'liaison_dispatch',refs:[1,4],tool_receipt:{result:{ok:true,question_id:1,
+      action:'start_workflow',workflow_id:17,jobs:[{id:42,seat:'gpt'}]}}},
+    {id:3,event_type:'liaison_reply',refs:[1]},
+    {id:5,event_type:'liaison_question'},
+    {id:6,event_type:'liaison_dispatch',refs:[5,7],tool_receipt:{result:{ok:true,question_id:5,
+      action:'send_message',seq:7,status:'pending',target:'gemini'}}},
+  ];
+  const byId = contactDeliveries(events, [{id:9,role:'direct',source_id:1,status:'interrupted'}]);
+  assert.equal(byId.get(1),'已派发 · 工作流 #17');
+  assert.equal(byId.get(5),'已留言 @gemini · #7');
+});
+
 test('progress needs no worker id from the user and never exposes hidden text or raw command', () => {
   const runs = [{id:1, actor:'a', status:'running',role:'single', workflow_node_name:'实现'},
     {id:2, actor:'b', status:'running',role:'review',visibility:'private'}];

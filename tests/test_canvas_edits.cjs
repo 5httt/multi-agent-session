@@ -22,13 +22,19 @@ function editor(t, methods = {}) {
     querySelectorAll: selector => ({ '[data-wf-node]': [node], '[data-wf-empty-apply]': [template], '[data-wfi-join-agent]': [agent] }[selector] || []),
     querySelector(selector) {
       if (selector === '#wf-inspector') return this;
-      return ['#wfi-task', '#wf-btn-save', '#wf-btn-apply', '#wf-btn-new', '#wf-btn-reload', '#wfi-add-chat-seat'].includes(selector)
+      return ['#wfi-task', '#wf-btn-save', '#wf-btn-apply', '#wf-btn-start', '#wf-btn-new', '#wf-btn-reload', '#wfi-add-chat-seat'].includes(selector)
         ? { addEventListener: (_, handle) => { listeners[selector] = handle; } } : null;
     },
   };
-  const toastBox = {}, badge = {};
+  const toastBox = {}, badge = {}, backdrop = {}, cancel = {};
+  const fields = { '#wfs-form': {}, '#wfs-err': {}, '#wfs-submit': {}, '#wfs-ref-mode': {}, '#wfs-input': { value: '' } };
+  const dialog = {
+    querySelector: selector => fields[selector] || null,
+    querySelectorAll: selector => selector === '[data-close-modal]' ? [cancel] : [],
+  };
   global.document = {
-    getElementById: id => ({ 'workflow-workspace': root, toast: toastBox, 'workflow-mode-badge': badge }[id] || null),
+    getElementById: id => ({ 'workflow-workspace': root, toast: toastBox, 'workflow-mode-badge': badge,
+      'modal-dialog': dialog, 'modal-backdrop': backdrop }[id] || null),
     querySelector: () => null,
   };
   t.after(() => {
@@ -52,7 +58,9 @@ function editor(t, methods = {}) {
   for (const [method, fn] of Object.entries(mocks)) t.mock.method(api, method, fn);
   state.workspaceMode = 'workflow';
   return {
-    requests, root, template, agent, badge,
+    requests, root, template, agent, badge, dialog, fields,
+    cancel: () => cancel.onclick(),
+    submit: () => fields['#wfs-form'].onsubmit({ preventDefault() {} }),
     addAnother: () => listeners['#wfi-add-chat-seat'](),
     async select(cid) {
       state.activeChatId = cid;
@@ -67,6 +75,104 @@ function editor(t, methods = {}) {
     click: button => listeners['#wf-btn-' + button](),
   };
 }
+
+test('one-off run sends the edited graph only on confirmation and retains edits after a retry', async t => {
+  const starts = [];
+  const run = { id: 42, status: 'completed', revision: 0, temporary: true, entries: [], nodes: {} };
+  const ui = editor(t, {
+    startWorkflowRun: async (cid, body) => {
+      starts.push({ cid, ...body });
+      if (starts.length === 1) throw new Error('network error');
+      run.graph = body.graph;
+      return run;
+    },
+    getWorkflowRun: async () => run,
+  });
+  await ui.select('one-off');
+  ui.edit('only once');
+  ui.click('start');
+  await tick();
+  assert.equal(ui.requests.length, 0);
+  assert.match(ui.dialog.innerHTML, /仅本次运行/);
+  ui.cancel();
+  assert.equal(starts.length, 0);
+  ui.click('start');
+  await tick();
+  await ui.submit();
+  assert.match(ui.fields['#wfs-submit'].textContent, /仅本次运行/);
+  await ui.submit();
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0].request_id, starts[1].request_id);
+  assert.equal(starts[1].revision, 3);
+  assert.equal(starts[1].graph.nodes[0].task, 'only once');
+  assert.equal(ui.requests.length, 0);
+  assert.doesNotMatch(ui.root.innerHTML, /运行 v0/);
+  await ui.select('other');
+  await ui.select('one-off');
+  ui.click('save');
+  await tick();
+  assert.equal(ui.requests[0].graph.nodes[0].task, 'only once');
+});
+
+test('saved runs use their revision and edits made during confirmation invalidate the request', async t => {
+  const starts = [];
+  const ui = editor(t, { startWorkflowRun: async (_cid, body) => { starts.push(body); throw new Error('network error'); } });
+  await ui.select('saved-run');
+  ui.click('start');
+  await tick();
+  await ui.submit();
+  assert.equal(starts[0].revision, 3);
+  assert.ok(!Object.hasOwn(starts[0], 'graph'));
+  ui.edit('first');
+  ui.click('start');
+  await tick();
+  ui.edit('second');
+  await ui.submit();
+  assert.match(ui.fields['#wfs-err'].textContent, /已变化/);
+  assert.equal(starts.length, 1);
+  assert.equal(ui.requests.length, 0);
+});
+
+test('first one-off run has no saved version and setting a default does not replace the paused run', async t => {
+  const actions = [], starts = [];
+  let run;
+  const ui = editor(t, {
+    getWorkflowDraft: async () => sample('first', 0),
+    listWorkflowRuns: async () => ({runs: run ? [run] : []}),
+    startWorkflowRun: async (cid, body) => {
+      starts.push(body);
+      run = {id: 15, workflow_id: 7, revision: 0, temporary: true, status: 'waiting_human',
+        wait_reason: {code:'user_pause', label:'已暂停'}, current_entry_id: 5, graph: body.graph,
+        nodes: {work: {id:'work',mode:'single',agents:['gpt']}},
+        entries: [{id:5,node_id:'work',members:['gpt'],status:'waiting_human'}]};
+      return run;
+    },
+    getWorkflowRun: async () => run,
+    workflowRunAction: async (_cid, _wid, body) => { actions.push(body); return run; },
+  });
+  await ui.select('first-run');
+  ui.edit('temporary');
+  ui.click('start');
+  await tick();
+  await ui.submit();
+  assert.equal(starts[0].revision, 0);
+  assert.equal(starts[0].graph.nodes[0].task, 'temporary');
+  assert.equal(ui.requests.length, 0);
+  assert.match(ui.root.innerHTML, /仅本次运行/);
+  assert.doesNotMatch(ui.root.innerHTML, /运行 v0/);
+  await ui.select('other');
+  await ui.select('first-run');
+  ui.edit('future default');
+  ui.click('save');
+  await tick();
+  assert.equal(ui.requests[0].graph.nodes[0].task, 'future default');
+  assert.equal(actions.length, 0);
+  ui.click('apply');
+  await tick();
+  assert.equal(actions[0].action, 'apply_draft');
+  assert.equal(actions[0].run_revision, 0);
+  assert.equal(actions[0].revision, 1);
+});
 
 test('only the stopped step shows the cause, recovery action and escaped technical detail', async t => {
   const error = 'Codex thread/resume 失败 <session> already has an active writer';
@@ -125,10 +231,15 @@ test('while viewing history, resume targets the occupied live seat and never byp
   assert.doesNotMatch(ui.root.innerHTML, /data-wf-play="resume"/);
   entry.route_state = null;
   entry.members = [];
-  live.wait_reason = {code:'no_reviewer', severity:'warning', label:'缺少审查席位', action:'请调整审查席位并应用草稿。'};
+  live.wait_reason = {code:'missing_agent', severity:'warning', label:'缺少席位'};
   await refreshWorkflowRun('A', 5);
-  assert.match(ui.root.innerHTML, /请调整审查席位并应用草稿/);
-  assert.doesNotMatch(ui.root.innerHTML, /data-wf-play="resume"|结束流程」调整草稿/);
+  assert.doesNotMatch(ui.root.innerHTML, /data-wf-play="resume"/);
+  entry.resume_members = ['gpt'];
+  live.wait_reason = {code:'no_reviewer', label:'审查待继续', action:'点「继续」按原配置审查。'};
+  await refreshWorkflowRun('A', 5);
+  assert.match(ui.root.innerHTML, /点「继续」按原配置审查/);
+  assert.match(ui.root.innerHTML, /data-wf-play="resume"\s+data-flow-id="5" data-flow-entry="40"/);
+  assert.doesNotMatch(ui.root.innerHTML, /无可用席位|席位已被排除/);
 });
 
 test('applying a saved draft targets the selected pause, refreshes the overview and never resumes', async t => {

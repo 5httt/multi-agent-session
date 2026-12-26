@@ -446,10 +446,20 @@ export function seatIdentity(seat, modelOverride = '') {
   return { title, client, modelName };
 }
 
+export function nativePermissionLabel(agent) {
+  if (agent?.source_kind === 'custom_cli' && ['pi', 'opencode', 'qwen', 'aider'].includes(agent.source_config?.adapter)) {
+    return '权限与命令';
+  }
+  if (['gpt', 'claude'].includes(agent?.runner) && ['cli', 'local_profile'].includes(agent.source_kind) && !agent.source_config?.borrow_runner) {
+    return '权限与 Fast';
+  }
+  return ['cli', 'local_profile', 'acp'].includes(agent?.source_kind) || agent?.source_config?.borrow_runner ? '原生权限' : '';
+}
+
 export function hasNativePermissions(seatId) {
   const seat = getParticipantById(seatId);
   const agent = getAgentById(seat?.project_agent_id || seat?.agent_id);
-  return Boolean(seat && (['cli', 'local_profile', 'acp'].includes(agent?.source_kind) || agent?.source_config?.borrow_runner));
+  return Boolean(seat && nativePermissionLabel(agent));
 }
 
 export function getParticipantById(seatId) {

@@ -20,7 +20,7 @@ class WorkbenchInventoryTests(unittest.TestCase):
     def test_no_unresolved_merge_markers_in_source_or_tests(self):
         marker = re.compile(rb"^(?:<{7}|>{7}|\|{7})(?: |$)|^={7}$")
         paths = list(ROOT.glob("*.md")) + [ROOT / "main.py", ROOT / ".gitignore"]
-        for folder in ("backend", "native", "web", "tests"):
+        for folder in ("backend", "native", "web", "tests", "docx"):
             paths.extend(p for p in (ROOT / folder).rglob("*")
                          if p.suffix in {".py", ".js", ".cjs", ".html", ".css", ".md", ".json"} and p.is_file())
         conflicts = [f"{p.relative_to(ROOT)}@{n}" for p in paths if p.is_file()

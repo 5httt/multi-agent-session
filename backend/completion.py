@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 
 from backend.workbench import ApiError
 
@@ -92,14 +93,70 @@ def classic(db, room, pending):
     publish(db, room["id"], "基础流程已完成", basis="classic", reviews=[], summary=summary, pending=pending)
 
 
+def _utc_ms(value):
+    # workflow_runs uses SQLite UTC, while events include an explicit Z.
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return round(stamp.timestamp() * 1000)
+
+
+def workflow_timing(db, flow, *, event_id=None, finished_at=None):
+    """Time one delivery, including pauses. A follow-up may share the same run ID."""
+    upper = event_id if event_id is not None else 2**63 - 1
+    previous = db.execute(
+        "SELECT c.id FROM workflow_entries e JOIN completion_reports c ON c.entry_id=e.id "
+        "WHERE e.workflow_run_id=? AND c.id<? ORDER BY e.id DESC LIMIT 1",
+        (flow["id"], upper)).fetchone()
+    start = None
+    if previous:
+        # Subsequent redirects within this delivery must not restart its clock.
+        start = db.execute(
+            "SELECT created_at FROM events WHERE room_id=? AND id>? AND id<? AND event_type='workflow_followup' "
+            "AND kind='user' AND visibility='public' ORDER BY id LIMIT 1",
+            (flow["room_id"], previous[0], upper)).fetchone()
+        if not start:
+            return None
+    elif group := re.fullmatch(r"group-([0-9]{1,19})", flow["request_id"]):
+        # The launch message is the trigger. Other refs may be days-old materials.
+        start = db.execute(
+            "SELECT created_at FROM events WHERE room_id=? AND id=? AND kind='user' AND visibility='public'",
+            (flow["room_id"], group[1])).fetchone()
+    try:
+        started = _utc_ms(start[0] if start else flow["created_at"])
+        result = dict(started_ms=started)
+        if event_id is not None:
+            result["finished_ms"] = max(started, _utc_ms(finished_at))
+        return result
+    except (ValueError, AttributeError, OverflowError):
+        return None  # A legacy timestamp must never block report access.
+
+
+def delivery_timing(db, rid, event_id):
+    row = db.execute(
+        "SELECT w.id,w.room_id,w.request_id,w.created_at,t.created_at AS finished_at "
+        "FROM completion_reports c JOIN events t ON t.id=c.id "
+        "JOIN workflow_entries e ON e.id=c.entry_id JOIN workflow_runs w ON w.id=e.workflow_run_id "
+        "WHERE c.id=? AND c.room_id=? AND w.room_id=c.room_id", (event_id, rid)).fetchone()
+    if row:
+        return workflow_timing(db, row, event_id=event_id, finished_at=row["finished_at"])
+
+
 def get(db, rid, event_id):
     row = db.execute("SELECT report FROM completion_reports WHERE room_id=? AND id=?", (rid, event_id)).fetchone()
     if not row:
         raise ApiError(404, "未找到本群完成报告")
-    return json.loads(row[0])
+    report = json.loads(row[0])
+    if timing := delivery_timing(db, rid, event_id):
+        report["timing"] = timing
+    return report
 
 
 def history(db, rid):
-    return [dict(r) for r in db.execute(
+    reports = [dict(r) for r in db.execute(
         "SELECT c.id,e.text AS title,e.created_at FROM completion_reports c JOIN events e ON e.id=c.id "
         "WHERE c.room_id=? ORDER BY c.id DESC", (rid,))]
+    for report in reports:
+        if timing := delivery_timing(db, rid, report["id"]):
+            report["timing"] = timing
+    return reports

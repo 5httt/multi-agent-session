@@ -19,6 +19,35 @@ class LiaisonTests(FrameworkFixture, unittest.TestCase):
         super().setUp()
         self.use_http()
 
+    def test_edit_grant_is_scoped_to_the_current_contact_and_not_a_group_default(self):
+        def update(seat, enabled):
+            self.api("POST", "/coordination", dict(action="liaison_edit", seat=seat, enabled=enabled))
+
+        chat = self.api("GET", self.base)["chat"]
+        self.assertFalse(chat["liaison_edit"])
+        for seat, value, status in [("gemini", "false", 400), ("gpt", True, 409)]:
+            with self.assertRaises(HTTPError) as raised:
+                update(seat, value)
+            self.assertEqual(raised.exception.code, status)
+        update("gemini", True)
+        self.assertTrue(self.api("GET", "/view")["chat"]["liaison_edit"])
+        self.api("POST", "/api/chat-defaults", {"chat_id": self.rid})
+        other = self.api("POST", f"/api/projects/{chat['project_id']}/chats", {"title": "继承席位"})
+        self.assertFalse(self.api("GET", "/api/chats/" + other["id"])["chat"]["liaison_edit"])
+        self.api("POST", "/coordination", dict(action="liaison", seat="gpt"))
+        self.assertFalse(self.api("GET", self.base)["chat"]["liaison_edit"])
+        self.api("POST", "/coordination", dict(action="liaison", seat="gemini"))
+        self.assertFalse(self.api("GET", self.base)["chat"]["liaison_edit"])
+
+    def test_auto_contact_changes_and_agent_rebinding_clear_edit_grants(self):
+        self.api("POST", "/coordination", dict(action="liaison_edit", seat="gemini", enabled=True))
+        self.api("PATCH", "/discussion", dict(order=["gemini", "gpt"]))
+        self.api("PATCH", "/discussion", dict(order=["gemini", "claude"]))
+        self.assertFalse(self.api("GET", self.base)["chat"]["liaison_edit"])
+        self.api("POST", "/coordination", dict(action="liaison_edit", seat="gemini", enabled=True))
+        self.api("PATCH", "/participants/gemini", dict(agent_id="gpt"))
+        self.assertFalse(self.api("GET", self.base)["chat"]["liaison_edit"])
+
     def test_contact_is_a_room_seat_independent_of_coordination_and_portable(self):
         chat = self.api("GET", self.base)["chat"]
         self.assertEqual(chat["liaison"], "gemini")  # GPT is not participating in the legacy fixture.
@@ -46,6 +75,70 @@ class LiaisonTests(FrameworkFixture, unittest.TestCase):
 
 
 class ContactMessagingTests(FrameworkFixture, unittest.TestCase):
+    def test_authorized_contact_edits_in_one_direct_turn_without_a_plan_or_workflow(self):
+        self.api("POST", "/coordination", dict(action="liaison", seat="gpt"))
+        initial = self.service.snapshot(self.rid)["room"]["phase"]
+        def runner(actor, role, prompt, native, cwd, *args, **options):
+            self.calls.append((actor, role, prompt, native))
+            if "本轮允许你直接修改代码" in prompt:
+                (cwd / "label.py").write_text("title = '新的标题'", "utf8")
+            return "检查完成", "same-session"
+        self.service.runner = runner
+        for enabled in (False, True, False):
+            self.api("POST", "/coordination", dict(action="liaison_edit", seat="gpt", enabled=enabled))
+            source = self.send("把标题里的错别字改了", task="liaison")["seq"]
+            snap = self.wait(lambda s: any(r["source_id"] == source and r["status"] == "completed" for r in s["runs"]))
+            prompt = self.calls[-1][2]
+            self.assertEqual("本轮允许你直接修改代码" in prompt, enabled)
+            self.assertEqual("不得自行修改文件" in prompt, not enabled)
+            self.assertEqual(snap["room"]["phase"], initial)
+            if enabled:
+                self.assertIn("编码前思考", prompt)
+                self.assertIn("无需启动工作流", prompt)
+                self.assertIn("start_workflow", prompt)
+                self.assertEqual(self.calls[-1][3], "same-session")
+                self.assertTrue((self.service.workspace(self.rid) / "label.py").is_file())
+                sent = [e for e in snap["events"] if e["event_type"] == "liaison_reply" and source in e["refs"]]
+                self.assertEqual(sent[0]["file_change_count"], 1)
+                self.assertTrue(any(e["event_type"] == "exec_report" and "label.py" in e["text"] for e in snap["events"]))
+        self.assertEqual([(r["actor"], r["role"]) for r in snap["runs"]], [("gpt", "direct")] * 3)
+        self.assertFalse(self.api("GET", "/workflow/runs")["runs"])
+
+    def test_edit_grant_never_overrides_native_read_only_or_applies_to_other_channels(self):
+        self.api("POST", "/coordination", dict(action="liaison", seat="gpt"))
+        self.api("POST", "/coordination", dict(action="liaison_edit", seat="gpt", enabled=True))
+        self.api("PATCH", "/participants/gpt/native-permissions", dict(scope="seat", client="codex", mode="read-only"))
+        self.send("请改个小问题", task="liaison")
+        self.wait(lambda _: len(self.calls) == 1)
+        self.assertIn("只读", self.calls[0][2])
+        self.assertIn("不得自行修改文件", self.calls[0][2])
+        self.api("PATCH", "/participants/gpt/native-permissions", dict(scope="seat", client="codex", mode="workspace-write"))
+        self.send("普通点名", targets=["gpt"])
+        self.send("私聊", targets=["gpt"], visibility="private")
+        self.wait(lambda _: len(self.calls) == 3)
+        for call in self.calls:
+            self.assertNotIn("本轮允许你直接修改代码", call[2])
+
+    def test_revoking_edit_before_a_queued_contact_runs_prevents_write(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def runner(actor, role, prompt, native, *args, **kwargs):
+            self.calls.append(prompt)
+            if len(self.calls) == 1:
+                entered.set()
+                release.wait(5)
+            return "答复", "session"
+        self.service.runner = runner
+        self.api("POST", "/coordination", dict(action="liaison_edit", seat="gemini", enabled=True))
+        self.send("第一件事", task="liaison")
+        self.assertTrue(entered.wait(3))
+        self.send("第二件事", task="liaison")
+        self.api("POST", "/coordination", dict(action="liaison_edit", seat="gemini", enabled=False))
+        release.set()
+        self.wait(lambda _: len(self.calls) == 2)
+        self.assertIn("本轮允许你直接修改代码", self.calls[0])
+        self.assertIn("不得自行修改文件", self.calls[1])
+
     def test_repeat_questions_are_incremental_and_never_leak_private_activity(self):
         self.send("内部秘密", visibility="private", targets=["gpt"])
         self.wait(lambda _: len(self.calls) == 1)

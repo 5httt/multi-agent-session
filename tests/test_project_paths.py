@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from backend import paths, triggers, workbench
@@ -23,6 +24,60 @@ class ProjectPathTests(FrameworkFixture, unittest.TestCase):
 
     def browse(self, action="files", **params):
         return workspace_files.browse(self.service, self.rid, action, params)[1]
+
+    def test_optional_project_rules_detect_existing_files_and_guard_stale_edits(self):
+        self.use_http()
+        pid = self.service.snapshot(self.rid)["room"]["project_id"]
+        url = f"/api/projects/{pid}"
+        path = self.work / "AGENTS.md"
+        self.assertEqual(self.api("GET", url)["instructions_status"], "template")
+        path.unlink()
+        missing = self.api("GET", url)
+        self.assertEqual(missing["instructions_status"], "missing")
+        self.assertFalse(path.exists())
+        self.send("不设置公约直接开工", targets=["gpt"])
+        self.wait(lambda snap: any(e["text"] == "direct-answer" for e in snap["events"]))
+
+        path.write_text("  \n", "utf8")
+        self.assertEqual(self.api("GET", url)["instructions_status"], "empty")
+        path.write_text("# 只改后端", "utf8")
+        self.assertEqual(self.api("GET", url)["instructions_status"], "configured")
+        path.write_text("# 原有公约\n先验证输入", "utf-8-sig")
+        before = path.read_bytes()
+        existing = self.api("GET", url)
+        self.assertEqual(existing["instructions_status"], "configured")
+        self.assertEqual(existing["instructions"], "# 原有公约\n先验证输入")
+        for revision in (missing["instructions_revision"], None):
+            with self.assertRaises(HTTPError) as error:
+                self.api("PATCH", url, dict(instructions="过期修改", instructions_revision=revision))
+            self.assertIn(error.exception.code, (400, 409))
+            error.exception.close()
+        self.assertEqual(path.read_bytes(), before)
+        with self.assertRaises(HTTPError) as error:
+            self.api("PATCH", url, dict(instructions="x" * 32001, instructions_revision=existing["instructions_revision"]))
+        self.assertEqual(error.exception.code, 400)
+        error.exception.close()
+        self.assertEqual(path.read_bytes(), before)
+        rules = "新公约：只修改目标模块"
+        with patch.object(self.service.workbench, "_sync", side_effect=AssertionError):
+            project = self.api("PATCH", url, dict(instructions=rules, instructions_revision=existing["instructions_revision"]))
+        self.assertEqual(project["instructions_status"], "configured")
+        self.assertEqual(path.read_text("utf8"), rules)
+        self.assertNotEqual(project["instructions_revision"], existing["instructions_revision"])
+        self.send("确认公约", targets=["gpt"])
+        self.wait(lambda snap: len(snap["runs"]) == 2 and snap["runs"][-1]["status"] == "completed")
+        self.assertIn(rules, self.calls[-1][2])
+
+    def test_unreadable_rules_are_not_treated_as_a_blank_editable_file(self):
+        wb = self.service.workbench
+        pid = self.service.snapshot(self.rid)["room"]["project_id"]
+        path = self.work / "AGENTS.md"
+        path.write_bytes(b"\xff\xff")
+        self.assertEqual(wb.project(pid)["instructions_status"], "unreadable")
+        with self.assertRaises(ApiError) as err:
+            wb.edit_project(pid, dict(instructions="新公约", instructions_revision="missing"))
+        self.assertEqual(err.exception.code, 409)
+        self.assertEqual(path.read_bytes(), b"\xff\xff")
 
     def test_windows_namespaces_normalize_only_drive_and_unc_paths(self):
         with patch.object(paths, "Path", PureWindowsPath):
@@ -126,6 +181,40 @@ class ProjectPathTests(FrameworkFixture, unittest.TestCase):
             item.write_bytes(value)
             os.utime(item, (1600000000, 1600000000))
             self.assertEqual(self.service.file_state(self.external), {"source.txt": hashlib.sha256(value).hexdigest()})
+
+    def test_snapshot_skips_runtime_locks_but_requires_source_and_dependency_files(self):
+        runtime = self.external / ".data"
+        runtime.mkdir()
+        lock = runtime / "desktop.lock"
+        lock.write_bytes(b"0")
+        source = runtime / "app.py"
+        source.write_bytes(b"x")
+        dependency = self.external / "uv.lock"
+        dependency.write_bytes(b"x")
+
+        def with_lock(locked):
+            def guarded_open(path, *args, **kwargs):
+                if Path(path) == locked:
+                    raise PermissionError(13, "Permission denied")
+                return open(path, *args, **kwargs)
+            with patch.object(workspace_files, "open", guarded_open, create=True):
+                return self.service.file_state(self.external)
+
+        self.assertEqual(set(with_lock(lock)), {".data/app.py", "uv.lock"})
+        self.assertEqual(with_lock(lock), self.service.file_state(self.external))
+        for path in (source, dependency):
+            with self.assertRaisesRegex(PermissionError, path.name):
+                with_lock(path)
+
+    def test_permissions_report_local_access_separately_from_provider_refusal(self):
+        from backend.workflow_status import describe
+        row = dict(task_status="failed", marker=None, node_name="实现", node_id="code",
+                   task_id=491, participant_id="gpt", outcome=None, route_state=None)
+        for error in ("[Errno 13] Permission denied", "[WinError 5] 拒绝访问", "项目快照无法读取 .data/app.py"):
+            reason = describe(dict(row, error=error))
+            self.assertEqual(reason["code"], "local_access")
+            self.assertNotIn("客户端权限", reason["action"])
+        self.assertEqual(describe(dict(row, error="permission denied by policy"))["code"], "refused")
 
     def test_snapshot_keeps_case_sensitive_source_directories(self):
         (self.work / "Build").mkdir()

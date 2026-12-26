@@ -209,6 +209,14 @@ def _args(actor, role, session_id, config_dir, settings=None, *, persistent=Fals
             args += ["--model", gemini_preset(model, effort)[0] if effort else model]
     elif actor == "claude":
         args += ["--print", "--verbose", "--output-format", "stream-json"]
+        if native.get("service_tier") in ("fast", "standard") and not settings.get("borrow_url"):
+            # --settings only affects this invocation, including --resume.
+            options = {"fastMode": native["service_tier"] == "fast"}
+            if "--settings" in args:
+                index = args.index("--settings") + 1
+                args[index] = json.dumps({**json.loads(args[index]), **options})
+            else:
+                args += ["--settings", json.dumps(options)]
         if persistent:
             args += ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"]
         if session_id:
@@ -226,6 +234,9 @@ def _args(actor, role, session_id, config_dir, settings=None, *, persistent=Fals
     else:
         if settings.get("profile"):
             args += ["--profile", settings["profile"]]
+        env = settings.get("process_env", {})
+        if env.get("CODEX_SQLITE_HOME") and env["CODEX_SQLITE_HOME"] == env.get("CODEX_HOME"):
+            args += ["-c", "sqlite_home=" + json.dumps(env["CODEX_SQLITE_HOME"], ensure_ascii=False)]
         if url := settings.get("borrow_url"):
             args += ["-c", 'model_provider="room_gateway"', "-c", 'model_providers.room_gateway.name="Room gateway"',
                      "-c", "model_providers.room_gateway.base_url=" + json.dumps(url), "-c", 'model_providers.room_gateway.wire_api="responses"',
@@ -1000,7 +1011,11 @@ def _native_command(actor, role, session_id, cwd, temp, settings, *, persistent=
     command = _args(actor, role, session_id, Path(temp), settings, persistent=persistent)
     if account:
         if role != "worktree":
-            command += ["--project", antigravity.ensure_project(cwd, settings.get("native_project_id"))]
+            # ACP receives cwd on session/new and session/load. Registering an
+            # unknown folder via --new-project can launch interactive OAuth.
+            project = antigravity._project_for_folder(cwd, settings.get("native_project_id"))
+            if project:
+                command += ["--project", project]
         if persistent:
             command.append("acp")
         # In ACP these switches must reach the subcommand that handles tool requests.
@@ -1019,9 +1034,8 @@ def _native_command(actor, role, session_id, cwd, temp, settings, *, persistent=
         env = antigravity.account_env()
     elif actor == "gemini":
         env = {**os.environ, "NO_BROWSER": "true"}
-        if (settings or {}).get("process_env", {}).get(
-            "GEMINI_CLI_HOME"
-        ) or gemini_auth_method() == "oauth-personal":
+        configured_home = (settings or {}).get("process_env", {}).get("GEMINI_CLI_HOME")
+        if (settings or {}).get("gemini_profile", configured_home) or gemini_auth_method() == "oauth-personal":
             env["GOOGLE_GENAI_USE_GCA"] = "true"
     if settings and settings.get("process_env"):
         env = {
@@ -1081,7 +1095,8 @@ def run_agent(
     if cancel.is_set():
         raise InterruptedError("运行在投递前已取消")
     settings = settings or {}
-    if settings.get("input_images") or settings.get("skill_read_dirs") or settings.get("workflow_server"):
+    if (settings.get("input_images") or settings.get("skill_read_dirs") or settings.get("workflow_server")
+            or actor == "gpt" and (settings.get("native_permissions") or {}).get("service_tier")):
         with dispatch_runner(run_agent, actor) as send:
             return send(actor, role, prompt, session_id, cwd, on_event, cancel, settings=settings)
     account = actor == "gemini" and settings.get("connection_mode") == "account"

@@ -65,8 +65,6 @@ def switch(db, room, actors, name, create, cutoff):
             )
         else:
             db.execute("UPDATE chats SET active=1 WHERE id=?", (target,))
-    if any(not actor.startswith("private:") for actor in actors):
-        db.execute("UPDATE rooms SET native_index_title=NULL WHERE id=?", (rid,))
 
 
 def command(text):

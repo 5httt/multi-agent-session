@@ -164,6 +164,23 @@ class ClientImportTests(FrameworkFixture, unittest.TestCase):
             local_agents.call(source, "test", "../outside", self.root, {}, lambda *_: None, threading.Event())
         factory.assert_not_called()
 
+    def test_opencode_native_bin_is_found_outside_path_and_respects_explicit_scan_root(self):
+        home = self.root / "home"
+        binary = home / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        binary.chmod(0o755)
+        with patch.object(Path, "home", return_value=home), patch.object(os, "get_exec_path", return_value=[]), \
+                patch.object(agent_sources.runner_catalog, "local_profiles", return_value=[]), \
+                patch.object(installations, "candidates", return_value=[]), \
+                patch.object(installations, "harness_candidates", return_value=[]):
+            def paths(folder=None):
+                return [Path(item["path"]) for item in agent_sources.discovered(directory=folder)
+                        if item["name"] == "opencode"]
+            self.assertEqual(paths(), [binary])
+            self.assertEqual(paths(home), [binary])
+            self.assertEqual(paths(self.root), [])
+
     def test_discover_register_select_and_dispatch_each_local_adapter(self):
         self.use_http()
         root = self.root.resolve() / "client installations"

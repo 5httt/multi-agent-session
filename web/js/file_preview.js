@@ -2,7 +2,7 @@
 
 import { api } from './api.js';
 import { escapeHtml } from './markdown.js';
-import { $, formatBytes, state, toast } from './state.js';
+import { $, formatBytes, state, storage, toast } from './state.js';
 
 let hooks = {
   onSnapshotAttached: () => {},
@@ -30,10 +30,67 @@ let loadSerial = 0;
 
 export function initFilePreview(callbacks = {}) {
   hooks = { ...hooks, ...callbacks };
+  initPreviewResize();
   $('btn-toggle-files')?.addEventListener('click', () => {
     if (view.open) closeFilePreview();
     else void openFileBrowser({ path: view.dirPath || '.', runId: null });
   });
+}
+
+function initPreviewResize() {
+  const pane = $('file-preview-pane');
+  const handle = $('fp-resize');
+  const key = 'workbench.file-preview-width';
+  const saved = Number(storage(key));
+  if (Number.isFinite(saved) && saved >= 320) pane.style.setProperty('--fp-width', saved + 'px');
+  const maxWidth = () => pane.parentElement.clientWidth - parseFloat(getComputedStyle(pane).getPropertyValue('--fp-reserve'));
+  const resize = (width, limit) => {
+    const next = Math.max(320, Math.min(Math.round(width), limit));
+    pane.style.setProperty('--fp-width', next + 'px');
+  };
+  const save = () => storage(key, parseInt(pane.style.getPropertyValue('--fp-width'), 10));
+  const reset = () => {
+    pane.style.removeProperty('--fp-width');
+    storage(key, '');
+  };
+
+  let drag = null;
+  handle.onpointerdown = e => {
+    if (e.button !== 0 || drag) return;
+    drag = {id: e.pointerId, x: e.clientX, width: pane.offsetWidth, limit: maxWidth()};
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add('dragging');
+  };
+  handle.onpointermove = e => {
+    if (drag?.id === e.pointerId) resize(drag.width + drag.x - e.clientX, drag.limit);
+  };
+  handle.onlostpointercapture = e => {
+    if (drag?.id !== e.pointerId) return;
+    drag = null;
+    handle.classList.remove('dragging');
+    save();
+  };
+  handle.ondblclick = reset;
+  handle.onkeydown = e => {
+    if (e.key === 'Enter') return reset();
+    const width = pane.offsetWidth;
+    const max = maxWidth();
+    const sizes = {ArrowLeft: width + 24, ArrowRight: width - 24, Home: 320, End: max};
+    if (!Object.hasOwn(sizes, e.key)) return;
+    e.preventDefault();
+    resize(sizes[e.key], max);
+    save();
+  };
+  const observer = new ResizeObserver(() => {
+    if (!pane.offsetWidth) return;
+    const max = maxWidth();
+    handle.setAttribute('aria-valuemin', Math.min(320, max));
+    handle.setAttribute('aria-valuemax', max);
+    handle.setAttribute('aria-valuenow', pane.offsetWidth);
+    handle.setAttribute('aria-valuetext', pane.offsetWidth + ' 像素');
+  });
+  observer.observe(pane);
+  observer.observe(pane.parentElement);
 }
 
 export function isFilePreviewOpen() {
@@ -126,7 +183,7 @@ export async function openFilePreview({ path, runId = null, startLine = null } =
     view.truncatedLines = new Set();
   }
   const serial = ++loadSerial;
-  renderFilePane();
+  renderFilePane(isAppend);
 
   try {
     const res = await api.getChatFile(cid, {
@@ -161,7 +218,7 @@ export async function openFilePreview({ path, runId = null, startLine = null } =
   } finally {
     if (serial === loadSerial) {
       view.loading = false;
-      renderFilePane();
+      renderFilePane(isAppend);
       if (!isAppend && view.fileData?.kind === 'text' && view.fileData.line > 1) {
         requestAnimationFrame(() => {
           const target = $('file-preview-pane')?.querySelector('.fp-line.hl');
@@ -255,6 +312,7 @@ function renderFileBody() {
       ? `L${f.line}${f.end_line > f.line ? `-L${f.end_line}` : ''}${f.column > 1 ? `:${f.column}` : ''}`
       : '';
   const openAnchor = f.line > 1 || f.column > 1 ? `${f.path}:${f.line}:${f.column}` : f.path;
+  const wrap = storage('workbench.file-preview-wrap') === 'on';
 
   const metaBar = `
     <div class="fp-file-meta">
@@ -272,6 +330,8 @@ function renderFileBody() {
           f.path,
         )}">定位目录</button>
         <button type="button" class="btn btn-ghost btn-xs" data-fp-attach="${escapeHtml(f.path)}">固定为附件</button>
+        ${f.kind === 'text' ? `<button type="button" class="btn btn-secondary btn-xs" id="fp-wrap"
+          aria-pressed="${wrap}" title="只改变显示方式，不修改文件">自动换行</button>` : ''}
       </div>
     </div>
   `;
@@ -304,8 +364,8 @@ function renderFileBody() {
 
   return `${metaBar}
     ${view.error ? `<div class="form-error" style="margin:6px 10px">${escapeHtml(view.error)}</div>` : ''}
-    <div class="fp-code-wrap">
-      ${rowsHtml || `<div class="fp-state">（空文件）</div>`}
+    <div class="fp-code-wrap${wrap ? ' wrap' : ''}" tabindex="0" role="region" aria-label="文件内容">
+      <div class="fp-lines">${rowsHtml || `<div class="fp-state">（空文件）</div>`}</div>
       ${
         view.nextLine
           ? `<div class="fp-more-wrap">
@@ -318,11 +378,13 @@ function renderFileBody() {
     </div>`;
 }
 
-function renderFilePane() {
+function renderFilePane(keepPosition = false) {
   const pane = $('file-preview-pane');
   if (!pane || !view.open) return;
+  const previous = keepPosition && pane.querySelector('.fp-code-wrap');
+  const scroll = previous && {left: previous.scrollLeft, top: previous.scrollTop};
 
-  pane.innerHTML = `
+  $('fp-content').innerHTML = `
     <div class="fp-head">
       <div style="display:flex;align-items:center;gap:6px;min-width:0">
         ${
@@ -347,7 +409,17 @@ function renderFilePane() {
     </div>
   `;
 
+  if (scroll) pane.querySelector('.fp-code-wrap')?.scrollTo(scroll);
   pane.querySelector('#fp-close').onclick = closeFilePreview;
+  $('fp-wrap')?.addEventListener('click', e => {
+    const code = pane.querySelector('.fp-code-wrap');
+    const {left, top} = code.getBoundingClientRect();
+    const anchor = document.elementFromPoint(left + 16, top + 2)?.closest('.fp-line');
+    const wrap = code.classList.toggle('wrap');
+    e.currentTarget.setAttribute('aria-pressed', String(wrap));
+    storage('workbench.file-preview-wrap', wrap ? 'on' : '');
+    if (anchor) code.scrollTop += anchor.getBoundingClientRect().top - top - code.clientTop;
+  });
   pane.querySelector('#fp-back-tree')?.addEventListener('click', () => {
     const dir = view.fileData?.path ? parentDir(view.fileData.path) : view.dirPath || '.';
     void openFileBrowser({ path: dir, runId: view.runId });

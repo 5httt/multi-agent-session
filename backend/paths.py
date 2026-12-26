@@ -14,6 +14,13 @@ WEB_ROOT = ROOT / "web"
 RUNTIME = ".runtime"
 WORKSPACES = "workspaces"
 FILE_LIBRARY = "file-library"
+SESSION_DIR = ".agent/sessions"
+
+
+def is_session_path(path):
+    """Also shield nested projects while leaving .agent rules visible."""
+    name = str(path).replace("\\", "/").casefold()
+    return f"/{SESSION_DIR}/" in f"/{name}/"
 
 
 def portable_name(value, maximum):
@@ -92,7 +99,7 @@ def project_file(root, name, data_root=None):
     if os.name != "nt" and "\\" in name and not (root / name).exists():
         name = name.replace("\\", "/")
     path = resolved_folder(root / name)
-    if (not path.is_relative_to(root) or any(p.casefold() == ".git" for p in path.relative_to(root).parts)
+    if (not path.is_relative_to(root) or is_session_path(path) or any(p.casefold() == ".git" for p in path.relative_to(root).parts)
             or data_root is not None and data_root.is_relative_to(root) and path.is_relative_to(data_root)):
         raise PermissionError("文件不在本项目可浏览范围内")
     return path

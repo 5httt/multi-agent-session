@@ -5,7 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from backend.paths import file_reference, resolved_folder
+from backend.paths import file_reference, is_session_path, resolved_folder
 from backend.workbench import ApiError
 
 
@@ -23,7 +23,8 @@ def walk_project(start, data_root, *, snapshot=False):
         dirs, files = [], []
         with os.scandir(base) as items:
             for item in items:
-                if item.is_symlink() or item.name.casefold() == ".git":
+                if item.is_symlink() or item.name.casefold() == ".git" or (
+                        item.name.casefold() == "sessions" and is_session_path(item.path)):
                     continue
                 if item.is_dir(follow_symlinks=False):
                     name = item.name if snapshot else item.name.casefold()
@@ -49,11 +50,20 @@ def file_state(cwd, data_root):
     buffer = memoryview(bytearray(256 * 1024))
     for prefix, _, entries in walk_project(resolved_folder(cwd), data_root, snapshot=True):
         for item in entries:
+            # Runtime mutexes can be byte-locked for the application's whole lifetime.
+            # Exclude them consistently even while unlocked. Keep dependency lockfiles.
+            if ("/" + prefix).casefold().endswith("/.data/") and item.name.casefold().endswith(".lock"):
+                continue
+            relative = prefix + item.name
             digest = hashlib.sha256()
-            with open(item.path, "rb", buffering=0) as stream:
-                while size := stream.readinto(buffer):
-                    digest.update(buffer[:size])
-            files[prefix + item.name] = digest.hexdigest()
+            try:
+                with open(item.path, "rb", buffering=0) as stream:
+                    while size := stream.readinto(buffer):
+                        digest.update(buffer[:size])
+            except PermissionError as exc:
+                # readinto on Windows may return EACCES without a filename.
+                raise PermissionError(f"项目快照无法读取 {relative}，文件可能被占用或没有读取权限") from exc
+            files[relative] = digest.hexdigest()
     return files
 
 

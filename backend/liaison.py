@@ -4,8 +4,45 @@ import json
 from collections import deque
 from contextlib import contextmanager
 
-from backend import media
+from backend import coordination, liaison_dispatch, media
 from backend.projects import file_library
+from backend.workbench import ApiError
+
+
+def edit_blocker(service, db, room, run, src, settings):
+    """Called under the scheduler lock before this direct turn reserves the workspace."""
+    from backend.framework import seats
+
+    pid = run["participant_id"]
+    if room["liaison_edit_seat"] != pid or coordination.liaison(room, seats(db, room["id"])) != pid:
+        return "本群已关闭直改或更换了对接人"
+    if src["kind"] in ("api", "webhook") and not src.get("borrow_runner"):
+        return "该连接没有本地文件工具"
+    permissions = settings.get("native_permissions") or {}
+    if (permissions.get("mode") in ("read-only", "plan", "no-tools")
+            or permissions.get("agent") == "plan"
+            or src.get("adapter") == "aider" and permissions.get("mode") == "ask"):
+        return "客户端当前为只读、计划模式或已禁用工具"
+    flow = service.workflows.active(db, room["id"])
+    if flow and flow["status"] != "waiting_human":
+        return "本群工作流正在运行或停止中"
+    if db.execute(
+        "SELECT 1 FROM workflow_runs w JOIN rooms c ON c.id=w.room_id "
+        "JOIN workflow_entries e ON e.id=w.current_entry_id WHERE c.project_id=? "
+        "AND w.status IN ('running','waiting_human','stopping') "
+        "AND e.base_commit IS NOT NULL AND e.merge_commit IS NULL LIMIT 1", (room["project_id"],)
+    ).fetchone():
+        return "本项目有尚未合并的并行工作树"
+    if db.execute(
+        "SELECT 1 FROM runs r JOIN rooms c ON c.id=r.room_id WHERE c.project_id=? AND r.id!=? AND ("
+        "r.exit_guard IS NOT NULL OR (r.workflow_entry_id IS NOT NULL AND r.status='needs_review') OR "
+        "(r.status IN ('queued','running','stopping','waiting_user') AND ("
+        "r.role IN ('backend','review','frontend','single','worktree','direct_review') OR "
+        "(r.role='direct' AND json_extract(r.effective_params,'$.liaison_edit')=1)))) LIMIT 1",
+        (room["project_id"], run["id"]),
+    ).fetchone():
+        return "本项目有写入或审查任务尚未结束"
+    return None
 
 
 def bind_question(db, rid, pid, seq, flow):
@@ -21,7 +58,8 @@ def bind_question(db, rid, pid, seq, flow):
 
 
 def binding(db, row, src, routes):
-    owner = db.execute("SELECT r.chat_id,r.agent_id,coalesce(r.participant_id,r.actor) participant_id FROM events e "
+    owner = db.execute("SELECT r.chat_id,r.agent_id,r.status,r.workflow_entry_id,"
+                       "coalesce(r.participant_id,r.actor) participant_id FROM events e "
                        "JOIN runs r ON r.id=e.owner_run_id AND r.room_id=e.room_id "
                        "WHERE e.id=? AND e.room_id=? AND r.visibility!='private'",
                        (row["source_id"], row["room_id"])).fetchone()
@@ -33,6 +71,16 @@ def binding(db, row, src, routes):
                       (owner["chat_id"], row["room_id"])).fetchone()
     route = db.execute("SELECT native FROM session_routes WHERE binding_id=? AND route IN (?,?) "
                        "ORDER BY (route=?) DESC LIMIT 1", (owner["chat_id"], *routes, src["route"])).fetchone()
+    # A pause can precede the first session event. Only reuse a genuinely empty
+    # binding on the account pinned in that step, never an unrelated active chat.
+    if (bind and not route and owner["workflow_entry_id"] and owner["status"] in ("interrupted", "failed")
+            and not bind["native"] and not bind["account_native"]
+            and not db.execute("SELECT 1 FROM session_routes WHERE binding_id=?", (bind["id"],)).fetchone()):
+        from backend.workflows import Workflows
+        _, _, snap, node = Workflows.context(db, owner["workflow_entry_id"])
+        saved = snap["agents"][node["id"]].get(owner["participant_id"])
+        if saved and saved["source"]["route"] in routes:
+            return bind, None
     if not bind or not route:
         raise ValueError("原会话无法恢复或账号已变更，未另开会话")
     return bind, route["native"]
@@ -60,10 +108,10 @@ def briefing(db, room, run):
     return "\n".join(lines)
 
 
-def question(db, room, run, seq, text):
-    return ("用户向你这个对接人插话。请先简短公开答复，再继续原任务，保留原交付格式和选线。"
-            "若已提交原任务结果，只回答问题，不重复提交。"
-            "这条消息不派发给全队。\n" + briefing(db, room, run) + f"\n[user][#{seq}] {text}")
+def question(service, db, room, run, seq, text):
+    return ("用户向你这个对接人插话。处理后继续原任务，保留原交付格式和选线。若已提交原任务结果，不重复提交。"
+            + liaison_dispatch.instructions(service, db, room, run, seq)
+            + "\n" + briefing(db, room, run) + f"\n[user][#{seq}] {text}")
 
 
 class LiveTurn:
@@ -104,7 +152,7 @@ class LiveTurn:
                 self.defer(db)
 
     def offer(self, db, seq):
-        if self.cancel.is_set() or not db.execute(
+        if self.cancel.is_set() or json.loads(self.run["params"]).get("_peer") or not db.execute(
             "SELECT 1 FROM runs WHERE id=? AND status='running' AND NOT EXISTS "
             "(SELECT 1 FROM runs WHERE room_id=? AND participant_id=? AND status='queued' "
             "AND json_extract(params,'$._liaison')=1)", (self.run["id"], *self.key)
@@ -122,7 +170,7 @@ class LiveTurn:
                 seq = self.pending.popleft()
                 row = self.committed(db, seq)
                 if row:
-                    text = question(db, self.service.find(db, self.key[0]), self.run, seq, row[0])
+                    text = question(self.service, db, self.service.find(db, self.key[0]), self.run, seq, row[0])
                     self.inflight = seq
                     return text
                 if not self.broadcast:
@@ -179,8 +227,26 @@ class LiveTurn:
             if outcome == "accepted" and reply.strip():
                 # A client may delimit a side reply after its original result.
                 # It must never become the workflow entry's output or review vote.
+                if call := coordination.REQUEST.fullmatch(reply.strip().splitlines()[-1].strip()):
+                    reply = self.side_receipt(db, seq, call[1])
                 tagged(db, self.key[0], "message", self.key[1], reply.strip(),
                        event_type="liaison_reply", visibility="directed", targets=[self.key[1]], refs=[seq])
+
+    def side_receipt(self, db, seq, raw):
+        # This client has already ended the side turn. Return the workbench's
+        # receipt directly, without another turn or touching the original vote.
+        db.execute("SAVEPOINT contact_reply")
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get("question_id") != seq or self.cancel.is_set():
+                raise ApiError(409, "插话编号不匹配或原任务已停止")
+            result = coordination.exchange(self.service, self.run, raw, self.cancel)
+            return result.get("summary") or result.get("progress") or json.dumps(result, ensure_ascii=False)
+        except (ApiError, ValueError) as exc:
+            db.execute("ROLLBACK TO contact_reply")
+            return f"对接请求未执行，{exc}"
+        finally:
+            db.execute("RELEASE contact_reply")
 
     def defer(self, db):
         from backend.framework import enqueue

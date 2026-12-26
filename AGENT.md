@@ -1,6 +1,8 @@
 # 工作台项目架构
 
-编码、修改范围和验收约定统一维护在 [AGENTS.md](AGENTS.md)。工作台从仓库根目录的 [main.py](main.py) 启动，默认只监听本机。
+编码、修改范围和验收约定统一维护在 [docx/AGENTS.md](docx/AGENTS.md)。Windows 运行 [workbench.cmd](workbench.cmd)，Linux 和 macOS 运行 [workbench](workbench)。两者在需要时校验并准备仓库内的 Python，再启动 [main.py](main.py)，默认只监听本机。更新运行时须同步核对所有目标平台的 SHA-256 和便携包内的归档文件名。
+
+原生 Codex 和 Claude Code 的 Fast 由 [native_modes.py](backend/agents/native_modes.py) 按项目和群席位合并。Codex 先查询当前模型能力再传单轮服务档位，Claude Code 合并进本次进程设置。借用客户端的 API 连接不继承该选项。验证见 [协议测试](tests/test_driver_events.py) 和 [权限面板测试](tests/test_native_approval_ui.cjs)。
 
 ## 从一条消息到一次执行
 
@@ -13,8 +15,12 @@
 | 要修改的行为 | 对应代码 |
 | --- | --- |
 | 源码与存档位置、项目路径、文件链接与快照 | [paths.py](backend/paths.py) 统一路径和命名规则，[workspace_files.py](backend/projects/workspace_files.py) 遍历目录、计算快照和预览文件 |
+| 文件预览、横向滚动与自动换行 | [file_preview.js](web/js/file_preview.js) 和 [style.css](web/style.css) 让代码区同时负责横向与纵向滚动。长文件也能在可视区底部拖到行尾 |
+| 终端客户端的权限与命令 | [native_modes.py](backend/agents/native_modes.py) 定义允许的选项和项目、席位两级覆盖，[native_permissions.js](web/js/native_permissions.js) 展示设置，[local_agents.py](backend/agents/local_agents.py) 和 [opencode.py](backend/agents/opencode.py) 将选项转为原生参数。Pi 的工具权限与项目文件信任分别设置 |
 | 群聊阶段、席位顺序、方案版本、插话与私聊投递 | [framework.py](backend/framework.py) |
-| 对接人、进度与原生插话回执 | [liaison.py](backend/liaison.py)、[输入框收件人](web/js/liaison.js)、[测试](tests/test_liaison.py) |
+| 对接人、进度与原生插话回执 | [liaison.py](backend/liaison.py)、[对接人调度](backend/liaison_dispatch.py)、[输入框收件人](web/js/liaison.js)、[测试](tests/test_liaison.py) |
+| 项目公约与编码默认值 | [项目文件校验与派发](backend/projects/project_sync.py)、[默认公约](docx/AGENTS.md)、[公约入口](web/js/project_rules.js) |
+| 内置协作提醒与动态 | [六类事件](backend/trigger_presets.py)、[协作栏](web/js/coordination.js)。默认只记录，执行动作需另存规则 |
 | 补充按席位送达、公开协作任务和事件规则 | [deliveries.py](backend/deliveries.py)、[coordination.py](backend/coordination.py)、[triggers.py](backend/triggers.py) |
 | 终审依据、遗留问题、完成报告和底部通知 | [completion.py](backend/completion.py)、[completion.js](web/js/completion.js) |
 | 预制工作流、步骤库、应用模板时的席位绑定 | [workflow_presets.py](backend/workflow_presets.py) 定义预制图与分工，[workflow_assets.py](backend/workflow_assets.py) 负责目录、版本与草稿 |
@@ -43,19 +49,31 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 工作台默认把数据写入仓库根目录的 `.room-data/rooms.sqlite`。`projects.path` 指向项目实际工作目录，同一项目可以有多条群聊。`rooms` 保存群聊状态，`events` 保存发言、交接与回执，`proposals` 保存方案版本，`runs` 记录每次派发。`chats` 和 `session_routes` 记录席位与原生会话的绑定，各客户端另存自己的历史。
 
-新增服务端存档时统一使用 `RoomService.root`（默认 `.room-data/`，可由 `--data` 指定）。备份、运行证据和临时工作树也放在该目录下，避免在源码根目录散落数据。保留用户另选的项目和资料库路径。备份范围及例外见 [本地存档](README.md#本地存档)。
+项目会话由 [session_storage.py](backend/agents/session_storage.py) 在首次实际派发时创建。公共席位使用项目根目录下的 `.agent/sessions/`，私聊使用 `RoomService.root/private-sessions/`。并行任务仍用原项目根目录定位。账号、认证文件和客户端索引留在项目外，禁止把整个客户端主目录链接到项目内。项目文件浏览、快照和 Git 合并都要排除会话目录，保留同级规则。打开群聊不能预创建原生会话或拉起交互登录。
+
+其余新增服务端存档统一使用 `RoomService.root`（默认 `.room-data/`，可由 `--data` 指定）。备份、运行证据和临时工作树也放在该目录下，避免在源码根目录散落数据。保留用户另选的项目和资料库路径。备份范围及例外见 [本地存档](README.md#本地存档)。
 
 群输入框默认向对接席位发公开定向消息。`POST /api/chats/{id}/coordination` 的 `action=liaison` 选择席位，空字符串恢复自动。`chat.liaison_id` 保存手选值，`chat.liaison` 是当前收件人。沿用 `POST /api/chats/{id}/messages`，`task=liaison` 和 `targets=[席位编号]` 一起提交，收件人已变更时返回 409。无目标、无任务标记的普通消息仍按全群处理。私聊与原生授权沿用各自入口。
 
-对接问答用 `liaison_question` 和 `liaison_reply` 标记，不消耗全群补充，不触发协作转派。忙碌时，原生进程的读循环负责发送插话。Codex、Pi、DeepSeek Harness、Antigravity 和 Claude Code 分别按原生协议核对回执。不可用时复用原席位队列与会话绑定。明确拒绝后才允许回退重排，发送中断且未确认时不自动重发。进度条只展示公开活动，额外返回的对接答复不参与原任务的工作流选线。
+对接问答用 `liaison_question` 和 `liaison_reply` 标记，不消耗全群补充。忙碌时，原生进程的读循环负责发送插话。Codex、Pi、DeepSeek Harness、Antigravity 和 Claude Code 分别按原生协议核对回执。不可用时复用原席位队列与会话绑定。明确拒绝后才允许回退重排，发送中断且未确认时不自动重发。进度条只展示公开活动，额外返回的对接答复不参与原任务的工作流选线。
+
+对接人直改使用本群的 `liaison_edit_seat`，默认关闭，不写入新群默认值。发送和出队都校验当前席位，只有独立的对接 `direct` 请求能取得直改提示，保留原生权限、项目公约和会话。直改与同项目写入和审查互斥。按文件快照报告路径，有变更后同一问题不能再派发。项目快照排除 `.data/*.lock` 运行锁，其他不可读文件应报告项目相对路径。见 [快照回归](tests/test_project_paths.py) 和 [对接人回归](tests/test_liaison.py)。
+
+用户委托对接人调度独立于成员主动协作开关。模型通过末行 `[[COORDINATE …]]` 选择 `get_status`、`list_tasks`、`start_workflow`、`resume_workflow`、`supplement`、`assign_task`、`request_review` 或 `send_message`。普通对话不触发派发，禁止按自然语言关键词猜测操作。复核当前席位、原始问题、插话确认、工作流和草稿版本。任务和 `liaison_dispatch` 回执同事务保存，每个问题只允许一次成功调度。保留人工决策和写入保护。见 [调度回归](tests/test_liaison_dispatch.py)。
+
+画布「仅本次运行」在启动请求中传入 `graph` 和基准 `revision`。校验后只冻结本次快照，运行版本记为 0，接口返回 `temporary=true`。本群默认版本从 1 开始。临时运行暂停时不自动采用本群默认图，重新开始沿用快照。显式应用本群版本时仍检查当前步骤、版本与工作树。见 [运行快照回归](tests/test_workflow_apply.py)。
 
 同目录的串行写入在前一个任务退出后交接。基础流程和画布的全群插话先落库，再通过当前席位的 `LiveTurn` 发送。原生客户端确认后记录 `supplement_ids`。讨论与画布返工默认不限次数，尊重已保存的上限。画布恢复时由席位核对中断的工具调用。
 
-工作流运行中只提供暂停。暂停或交付后，群聊输入框按 `stage_actions.continuations` 的首项接续，通常是最后实际执行的步骤。用户可以改选「直接改代码」。沿用消息接口，传入当前选项的 `continuation` 或原有的 `resume_task_id`。服务端在同一事务里校验停点、保存消息、派发任务。停点已变返回 409，人工确认和人工选线不自动推进。画布另有「智能接续」和指定块接续。暂停或结束后点「重新开始」会从原图首块执行，保留群工作流编号和历史。启动、账号和测试步骤见 [README](README.md)。
+工作流运行中只提供暂停。暂停或交付后，群聊输入框按 `stage_actions.continuations` 的首项接续，通常是最后实际执行的步骤。用户可以改选「直接改代码」。沿用消息接口，传入当前选项的 `continuation` 或原有的 `resume_task_id`。服务端在同一事务里校验停点、保存消息、派发任务。停点已变返回 409，人工确认和人工选线不自动推进。暂停或结束后点「重新开始」会从原图首块执行，保留群工作流编号和历史。启动、账号和测试步骤见 [README](README.md)。
+
+「智能接续」由 `backend/workflow_followup.py` 给本群对接人派发一次选块任务。候选只含运行快照里实际完成的业务块。提交时复核运行、停点、版本、对接人、唯一入口和理由，确认后在一个事务里发布理由并接续。失败或停止保留原交付，禁止关键词兜底或暗中重发。手动接续当前块或指定块直接执行。文件预览宽度只保存在浏览器本地。
 
 修改画布编排、工作流与步骤库、原生确认或工作流恢复时，先核对 [workflows.py](backend/workflows.py) 中的状态和接口。已保存工作流、群聊草稿和运行快照分别管理。修改或删除库定义不改变已启动运行。新工作流与原群聊阶段接口分离，启动时锁定整图、模块和 Agent 配置，同一群始终使用一个工作流编号。结束再开始会保存新的运行记录，重连沿用当前步骤和席位的原生会话。文件、终端和联网权限由每个原生 Agent 管理。原生确认在发起派发的频道应答，私聊可见范围和资料库授权由工作台管理。
 
 画布步骤可自定义出口，同一出口可以有多个目标。选路只认当次快照的 `edge_id`，仅在目标唯一时兼容只报 `outcome`。原生工具在 `backend/agents/workflow_tools.py` 暂存本次派发的选择，`backend/workflow_routes.py` 校验并汇总席位意见，`backend/workflows.py` 在任务成功、必要的合并和终审完成后负责推进。一次进入最多走一条线，暂停、纠偏、投票或待人工选择都不能提前增加回环次数或生成交付报告。
+
+[审查派发](backend/workflows.py) 按审查块的实际席位和选线审查人去重。多人且没有特别分工时，提示各席优先核对他人负责的分区。上游并行分工仅作参考，不传其他席位的角色卡。旧审查块的 `exclude_previous_writer` 不再影响派发和候补。旧规则导致的空审查步骤在用户点「继续」时恢复原席位。
 
 新块默认 `reviewer`。唯一业务去向自动交接，多个去向由本群审查席位或本块指定的 `route_agent` 决定。执行成员只交回执，讨论先达成同版共识，并行先合并。审查人拿到回执后才有选线工具，掉线只重试审查。人工门保持人工决定，旧运行按锁定策略处理。修改此处须覆盖 [审查选线与事件](tests/test_review_interactions.py)、[工具授权](tests/test_workflow_route_tools.py) 和 [并行合并](tests/test_workflow_parallel.py)。
 
@@ -85,8 +103,9 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 | 文件 | 处理方式 |
 | --- | --- |
-| `backend/`、`web/`、`native/`、`tests/`、`assets/`、启动入口、README、AGENT.md、AGENTS.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明。README 插图使用[模拟项目的浏览器回归](tests/verify_presets.cjs)生成 |
+| `backend/`、`web/`、`native/`、`tests/`、`assets/`、启动入口、README、AGENT.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明。README 插图使用[模拟项目的浏览器回归](tests/verify_presets.cjs)生成 |
 | 根目录的 `docs/` | 本地设计稿、接口草稿、验收记录和附件统一放在这里。整个目录留在本机，不强制添加，公开说明不依赖其中的文件 |
+| `docx/` | `AGENTS.md` 是代码实现步骤使用的默认公约，需要随源码分发。 |
 | `.runtime/` | 仅提交 `package.json` 和 `package-lock.json`。各家 CLI、安装包和依赖目录留在本机。新增客户端时更新 [环境依赖与下载](README.md#环境依赖与下载) |
 | `.room-data/`、SQLite 数据库、资料库、运行日志和临时目录 | 留在本机。自定义 `--data` 或资料根目录应放在仓库外，避免附带聊天、附件和其他项目 |
 | 根目录的 `.gemini/`、`.claude/`、`.codex/`、`.mcp.json`、自动生成的 `CLAUDE.md` | 留在本机。只供本机使用的额外排除项可写入 `.git/info/exclude` |
@@ -101,7 +120,8 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 ```powershell
 gh api user --jq .login
 git init -b main
-git add -- .gitignore AGENT.md AGENTS.md README.md main.py backend web native tests assets .runtime/package.json .runtime/package-lock.json
+git add -- .gitignore .gitattributes AGENT.md AGENTS.md README.md docx/AGENTS.md main.py workbench.cmd backend web native tests assets .runtime/package.json .runtime/package-lock.json
+git add --chmod=+x -- workbench
 git diff --cached --stat
 git ls-files -- docs/
 ```

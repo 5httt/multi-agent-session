@@ -14,6 +14,17 @@ from tests.test_framework import FrameworkFixture
 
 class WebFixture(FrameworkFixture, unittest.TestCase):
     def run_turn(self, actor, role, prompt, native, cwd, callback, cancel, **options):
+        if role == "single" and "审查席位修复验收" in prompt:
+            return '实现完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', native or str(uuid.uuid4())
+        if role == "review" and "交叉审查验收" in prompt:
+            assert "优先交叉审查" in prompt
+            if actor == "gpt":
+                assert "本次只交回执" in prompt
+                return '复核完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', native or str(uuid.uuid4())
+            assert actor == "gemini" and "复核完成" in prompt
+            vote = dict(outcome="approved", completion=dict(reason="核对回执", evidence=["交叉审查通过"],
+                                                            remaining=[], unverified=[]))
+            return "验收通过\n[[WORKFLOW_RESULT " + json.dumps(vote) + "]]", native or str(uuid.uuid4())
         if role == "backend" and "调整现有分页" in prompt and "暂停插话验收" not in prompt:
             cancel.wait(.4)
         if role == "backend" and "暂停插话验收" in prompt and not getattr(self, "writer_paused", False):
@@ -65,6 +76,16 @@ class WebFixture(FrameworkFixture, unittest.TestCase):
                           unverified=[f"{actor} 未验证离线模式"])
             result = json.dumps(dict(outcome="approved", completion=detail), ensure_ascii=False)
             return "核对完毕\n[[WORKFLOW_RESULT " + result + "]]", native or str(uuid.uuid4())
+        if role == "direct" and '"action": "start_workflow"' in prompt and "本次工具回执" in prompt:
+            receipt = json.loads(prompt.split("本次工具回执\n")[-1].splitlines()[-1])
+            assert receipt["ok"] and receipt["jobs"]
+            return receipt["summary"], native
+        if role == "direct" and "模拟对接直改验收" in prompt and "本轮允许你直接修改代码" in prompt:
+            (cwd / "inline-edit.py").write_text("label = '新标题'", encoding="utf8")
+            return "直接修改验收成功", native or str(uuid.uuid4())
+        if role == "direct" and "模拟对接派发验收" in prompt:
+            assert "start_workflow" in prompt
+            return '[[COORDINATE {"action":"start_workflow"}]]', native or str(uuid.uuid4())
         if role == "direct":
             for index in range(32):
                 callback("delta", "正在检查" if index == 0 else "。")
@@ -100,7 +121,6 @@ class WebFixture(FrameworkFixture, unittest.TestCase):
                 tagged(db, self.rid, "message", actor,
                        f"第 {n+1} 组已通过。**10 个用例**覆盖群聊切换、草稿和工具回执。\n\n验证记录见 #{source}。",
                        run_id=run)
-            db.execute("UPDATE rooms SET native_index_title=title")
         return pid
 
     def seed_presets(self):
@@ -122,7 +142,6 @@ class WebFixture(FrameworkFixture, unittest.TestCase):
             tagged(db, self.rid, "user", "user", "导出全部匹配订单。手机号只保留后四位，空结果也要能打开。")
             tagged(db, self.rid, "message", "claude", "**我会按这三项验收**\n\n"
                    "1. 跨页导出的行数与筛选总数一致。\n2. 电话列只显示末四位。\n3. 空结果仍有表头，中文和逗号能正确显示。")
-            db.execute("UPDATE rooms SET native_index_title=title")
 
         def reply(actor, role, prompt, native, *args, **options):
             if "步骤 discussion，" in prompt:

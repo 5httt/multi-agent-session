@@ -1,6 +1,8 @@
 'use strict';
 
 import { api } from './api.js';
+import { paintWorkflowMotion } from './activity_motion.js';
+import { waitingApprovals } from './chat_sync.js';
 import { cachedRunActivity, loadRunActivity, workerSteps, workerStepsHtml } from './worker_activity.js';
 import { codeWorkflowOverview, selectOverviewInCanvas, workflowNodes, workflowOverviewHtml, workflowPlaybackHtml } from './workflow_canvas.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
@@ -1170,11 +1172,12 @@ function renderChainPanelHtml(chainModel, flow) {
 
   if (flow) {
     const title = flow.graph?.name || '工作流';
-    const status = flow.wait_reason?.label || RUN_STATUS_LABELS[flow.status] || flow.status || '草稿';
+    const status = flow.wait_reason?.label || RUN_STATUS_LABELS[flow.status] || flow.status || '本群默认';
+    const version = flow.temporary ? '仅本次运行' : flow.revision ? `v${flow.revision}` : '';
     const canvas = '<button type="button" class="btn btn-secondary btn-xs" data-open-flow-canvas>打开画布</button>';
     return `<div class="code-chain-panel uml-frame">
       <div class="code-chain-head"><div class="code-chain-title-group"><strong>${escapeHtml(title)}</strong>
-        ${flow.revision ? `<span class="pill">${escapeHtml(status)} · v${escapeHtml(String(flow.revision))}</span>` : ''}
+        ${version ? `<span class="pill">${escapeHtml(status)} · ${escapeHtml(version)}</span>` : ''}
       </div><div class="code-chain-actions">${canvas}${actions.join('')}</div></div>
       ${umlCollapsed ? '' : `<div class="uml-canvas-wrap">${flow.loading ? '正在读取工作流运行图…' : workflowOverviewHtml(flow)}</div>`}
     </div>`;
@@ -1292,6 +1295,7 @@ function renderPane(seatId, {seatRuns, activeRun, selectedRun, scopedEvents}, st
   const statusKey = selectedRun ? selectedRun.status : 'idle';
   const wait = state.stageActions?.workflow_status === 'waiting_human' && state.stageActions.wait_reason;
   const reason = selectedRun && wait?.task_id === selectedRun.id ? wait : null;
+  const executing = statusKey === 'running' && !reason && !waitingApprovals(scopedEvents,[selectedRun]).length;
   const statusLabel = reason?.label || RUN_STATUS_LABELS[statusKey] || statusKey;
   const isErr = reason ? reason.severity === 'error' : ['failed', 'interrupted', 'needs_review'].includes(statusKey);
   const isFocused = state.focusedCodeSeat === seatId;
@@ -1341,7 +1345,7 @@ function renderPane(seatId, {seatRuns, activeRun, selectedRun, scopedEvents}, st
     : '';
 
   return `
-    <article class="code-pane${isActive ? ' is-running' : ''}${isErr ? ' is-error' : ''}${isFocused ? ' is-focused' : ''}" data-code-pane="${escapeHtml(
+    <article class="code-pane${isActive ? ' is-running' : ''}${isErr ? ' is-error' : ''}${isFocused ? ' is-focused' : ''}"${executing ? ' data-executing' : ''} data-code-pane="${escapeHtml(
       seatId,
     )}">
       <header class="code-pane-head">
@@ -1510,6 +1514,7 @@ export function renderCodeWorkspace() {
   });
 
   bindCodeWorkspaceEvents(root);
+  paintWorkflowMotion(root, flow);
 
   if (activeSeatInput) {
     const restored = root.querySelector(`[data-pane-input="${CSS.escape(activeSeatInput)}"]`);

@@ -6,6 +6,13 @@ const scopeNames = { room:'本群', node:'指定步骤', project:'本项目所�
 const groupNames = { message:'消息与协作', run:'成员执行', entry:'步骤与审查', flow:'工作流', phase:'群聊阶段',
   library:'项目资料', member:'成员与会话', clock:'时间与文件', external:'外部' };
 const logStatus = { done:'已执行', error:'执行失败', cooldown:'冷却中', skipped:'已跳过' };
+export const actionTemplates = {
+  implementation_supplement:{name:'实现补充交给调度', cooldown:0, action:{type:'dispatch_message',
+    prompt:'根据分工核对哪些席位需要跟进。'}},
+  interval:{name:'每 30 分钟提醒我', seconds:1800, action:{type:'notify_user', prompt:'请查看本群进展'}},
+  task_completed:{name:'任务完成后请调度审查', cooldown:0, action:{type:'request_review', prompt:'核对本次交付、验证依据和遗留问题。'}},
+  quota:{name:'额度耗尽时尝试候补', action:{type:'takeover'}},
+};
 const options = (map, selected) => Object.entries(map).map(([k,v]) =>
   `<option value="${esc(k)}" ${k === selected ? 'selected' : ''}>${esc(v)}</option>`).join('');
 const btn = (attr, text, cls='btn-secondary') =>
@@ -37,9 +44,9 @@ function listHtml(data) {
       ${btn('data-edit','编辑')+btn('data-delete','删除','btn-ghost')}
     </div>`).join('');
   const presets = { failed:'成员失败', stalled:'长时间无进展', rework_repeated:'重复返工', review_stale:'审查文件变化' };
-  return `<div class="tr-head"><strong>生效范围内的规则 · ${data.rules.length}</strong>
+  return `<div class="tr-head"><strong>自定义规则 · ${data.rules.length}</strong>
       <div class="tr-row">${btn('data-log','执行记录')+btn('data-add','＋ 新规则','btn-primary')}</div></div>
-    ${rules || '<div class="tr-empty">还没有规则。选一个常用场景，保存后开始提醒。</div>'}
+    ${rules || '<div class="tr-empty">本群尚无自定义规则。内置提醒在「协作 → 自动提醒」里设置。</div>'}
     <div class="tr-row">快捷设置 ${Object.entries(presets).map(([k,v]) => btn('data-preset="'+k+'"',v)).join('')}</div>`;
 }
 
@@ -124,6 +131,7 @@ function update(form) {
     ['retry','takeover'].includes(action) ? '仅对限流、额度或服务故障生效。' : '',
     action==='assign_task' && !event.startsWith('task_') ? '在说明开头指定任务编号，如 T12。' : '',
     event==='interval' ? '工作台运行期间循环计时，停机期间错过的周期合并一次。' : '',
+    event==='implementation_supplement' && action==='dispatch_message' ? '下次向该席位派发时附上补充编号，不另开对话。' : '',
   ].join(' ');
 }
 
@@ -145,7 +153,7 @@ export function closeTriggers() {
   if ($('modal-dialog').querySelector('[data-triggers]')) closeModal();
 }
 
-export async function openTriggers() {
+export async function openTriggers(template) {
   const cid = state.activeChatId;
   if (!cid) return;
   openModal(style + `<div class="modal-head"><h2 class="modal-title">事件触发器</h2>
@@ -213,5 +221,17 @@ export async function openTriggers() {
       await refresh();
     });
   };
-  await run(refresh);
+  await run(async()=>{
+    await refresh();
+    if (!current() || !Object.hasOwn(actionTemplates,template)) return;
+    const preset=actionTemplates[template];
+    const existing=data.rules.find(r=>r.scope==='room' && r.event===template &&
+      (!preset.seconds || r.seconds===preset.seconds) &&
+      r.action.type===preset.action.type && !r.action.target && !Object.values(r.conditions || {}).flat().length);
+    body.innerHTML=editor(data,existing || {event:template,...preset},cid);
+    update(body.querySelector('form'));
+    if (existing) {
+      body.insertAdjacentHTML('afterbegin','<div class="tr-help">本群已有同类规则，正在编辑原规则。</div>');
+    }
+  });
 }

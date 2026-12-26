@@ -43,7 +43,7 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(nodes["discussion"]["agents"], ["gemini", "gpt"])
         self.assertEqual(nodes["implement"]["agents"], ["gpt"])
         self.assertEqual(nodes["review"]["agents"], ["gemini"])
-        self.assertTrue(nodes["review"]["exclude_previous_writer"])
+        self.assertNotIn("exclude_previous_writer", nodes["review"])
         self.call("PATCH", base + "/discussion", dict(order=["gpt"], assignments={"backend": "gemini", "review": "gpt"}))
         self.assertEqual(self.call("GET", base + "/workflow")["graph"]["nodes"], list(nodes.values()))
         nodes = apply(1)
@@ -59,7 +59,7 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
         base = "/api/chats/" + rid
         nodes = apply(0, "implement_review")
         self.assertEqual(nodes["review"]["agents"], ["gpt"])
-        self.assertFalse(nodes["review"]["exclude_previous_writer"])
+        self.assertNotIn("exclude_previous_writer", nodes["review"])
         self.assertEqual(self.call("GET", "/api/workflows/discussion_implement")["graph"], preset)
 
     def run_quick_rework(self, *results):

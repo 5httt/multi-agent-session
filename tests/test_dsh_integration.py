@@ -141,10 +141,12 @@ Socket.prototype.connect = function(...args) {
         self.assertFalse(self.calls, "listing models must not use the inference API")
 
     def test_resume_with_offline_deepseek_stream(self):
+        sessions = self.project / ".agent" / "sessions" / "dsh"
+        options = dict(model=self.model, session_dir=str(sessions))
         native = None
         for index, prompt in enumerate(("first-turn", "second-turn"), 1):
             events = []
-            answer, sid = local_agents.call(self.source, prompt, native, self.project, {"model": self.model},
+            answer, sid = local_agents.call(self.source, prompt, native, self.project, options,
                                             lambda kind, value: events.append((kind, value)), self.cancel)
             self.assertEqual(answer.strip(), f"reply-{index}")
             self.assertTrue(sid)
@@ -155,6 +157,8 @@ Socket.prototype.connect = function(...args) {
                 self.assertEqual(sid, native)
             native = sid
 
+        self.assertTrue(any(sessions.rglob("session*.jsonl*")))
+        self.assertFalse(any(Path(os.environ["DSH_HOME"]).rglob(f"*{native}*")))
         self.assertEqual(len(self.calls), 2)
         for path, headers, body in self.calls:
             if path.endswith("/v1/messages"):

@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
   addWorkflowOutput, removeWorkflowOutput, connectWorkflowEdge, resolveDisplayNode, applyWorkflowModule,
-  syncNodeModeAndEdges, buildModulePayloadFromNode, sanitizeGraphForApi, computeEdgeGeometry,
+  syncNodeModeAndEdges, buildModulePayloadFromNode, sanitizeGraphForApi, computeEdgeGeometry, edgeLayout, autoLayoutGraph,
   workflowRouteChoices, workflowOverviewHtml, workflowPlaybackHtml, workflowRouteRecommendations, moduleSeats, toggleModuleSeat,
 } = require('../web/js/workflow_canvas.js');
 
@@ -85,6 +85,38 @@ test('切换模式保留额外出口和同出口多条线，旧单线没有 outc
   assert.equal(raw.route_policy, 'reviewer');
   delete graph.edges[0].outcome;
   assert.throws(() => connectWorkflowEdge(graph, {sourceId:'r', outcome:'completed', targetId:'front'}, modules));
+});
+
+test('多出口分开布线，阶段推进、暂停、返修和讨论回流互不遮挡', () => {
+  const nodes = [['start',30,170],['build',500,150],['check',850,150],['talk',1200,355],['end',1280,85]]
+    .map(([id,x,y]) => ({id,kind:['start','end'].includes(id)?id:'step',position:{x,y}}));
+  const edges = [
+    {id:'start', source:'start',target:'build'}, {id:'main',source:'build',target:'check'},
+    {id:'ok',source:'check',target:'end'},
+    {id:'fix',source:'check',target:'build',loop:true,source_handle:'bottom',target_handle:'bottom'},
+    {id:'clarify',source:'check',target:'talk',loop:true,source_handle:'bottom',target_handle:'bottom'},
+    {id:'more',source:'check',target:'build',loop:true,source_handle:'top',target_handle:'top'},
+    {id:'next',source:'check',target:'talk',loop:true,source_handle:'right',target_handle:'left'},
+    {id:'ask',source:'check',target:null,source_handle:'top'},
+    {id:'return',source:'talk',target:'build',source_handle:'left',target_handle:'bottom'},
+  ];
+  const original = structuredClone({nodes,edges});
+  const {geometry} = edgeLayout(nodes,edges);
+  assert.deepEqual({nodes,edges},original);
+  const paths = Object.fromEntries(edges.map(e=>[e.id,geometry.get(e)]));
+  const starts = edges.filter(e=>e.source==='check').map(e=>geometry.get(e).points[0]);
+  assert.equal(new Set(starts.map(p=>p.x+','+p.y)).size,starts.length);
+  assert.ok(paths.more.my < 150 && paths.fix.my > 242);
+  assert.ok(paths.ask.mx > paths.more.points[0].x);
+  assert.ok(paths.return.my > paths.clarify.my + 24);
+  assert.ok(paths.clarify.my > paths.next.my + 24);
+  assert.match(paths.fix.d,/ Q /);
+  const manual = {...edges[3],waypoints:[{x:815,y:308}]};
+  assert.equal(edgeLayout(nodes, [...edges,manual]).geometry.get(manual).d,
+    computeEdgeGeometry(nodes[2],nodes[1],manual).d);
+  autoLayoutGraph({nodes,edges},{clearWaypoints:true});
+  assert.ok(nodes[3].position.y > nodes[2].position.y + 120);
+  assert.ok(nodes[4].position.x > nodes[2].position.x);
 });
 
 test('同向回环有不同曲线与标签位置', () => {

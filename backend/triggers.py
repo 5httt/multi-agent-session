@@ -1,4 +1,4 @@
-"""Opt-in room rules. Capture edges atomically and evaluate outside the originating request."""
+"""Capture edges atomically for built-in observations and opt-in user actions."""
 import hashlib
 import json
 import logging
@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 from pathlib import PureWindowsPath
 
+from backend import coordination, trigger_presets
 from backend.agents.drivers import workflow_tool_status
 from backend.framework import availability_error, tagged
 from backend.paths import project_file, resolved_folder
@@ -17,6 +18,7 @@ from backend.workbench import ApiError, fields, label
 GROUPS = {
     "message": {
         "user_message": "收到用户消息", "mention": "用户点名", "supplement": "新增补充",
+        "implementation_supplement": "实现中收到全群补充",
         "reply": "成员发言", "agent_question": "成员提问", "question_answer": "用户答复",
         "task_created": "任务创建", "task_completed": "任务完成", "task_updated": "任务更新",
         "task_ready": "依赖就绪", "task_blocked": "任务等待依赖", "task_unowned": "任务待分配",
@@ -34,7 +36,7 @@ GROUPS = {
         "queued": "成员排队", "dispatched": "派发执行", "invoked": "开始模型请求",
         "succeeded": "成员执行完成", "failed": "成员执行失败", "interrupted": "成员执行中断",
         "quota": "额度耗尽", "limited": "请求限流", "auth": "登录失效", "busy": "会话被占用",
-        "network": "网络或服务异常", "refused": "权限或安全拒绝", "malformed": "回复格式或内容异常",
+        "network": "网络或服务异常", "refused": "权限或安全拒绝", "local_access": "本地访问受限", "malformed": "回复格式或内容异常",
         "context": "上下文过长", "no_receipt": "缺少结束回执", "review_passed": "基础审查通过",
         "review_rejected": "基础审查打回", "no_change": "写入没有变化",
         "agent_recovered": "故障后再次执行成功", "fallback_exhausted": "候补失败且无人接替",
@@ -91,7 +93,10 @@ CREATE TABLE IF NOT EXISTS trigger_sources(event_id INTEGER PRIMARY KEY REFERENC
 
 
 def install(db):
-    db.executescript(SCHEMA)
+    db.executescript(SCHEMA + trigger_presets.SCHEMA)
+    # Existing queued work belongs only to previously subscribed user rules.
+    if "preset" not in {r[1] for r in db.execute("PRAGMA table_info(trigger_queue)")}:
+        db.execute("ALTER TABLE trigger_queue ADD COLUMN preset TEXT")
     # A later retry or a child dispatched from an automated reply stays in that chain.
     db.execute("""CREATE TEMP TRIGGER capture_child AFTER INSERT ON runs
         WHEN NEW.retry_of IN (SELECT run_id FROM trigger_runs)
@@ -138,10 +143,12 @@ def install(db):
          "OLD.agent_id!=NEW.agent_id OR OLD.role_in_chat IS NOT NEW.role_in_chat OR OLD.overrides IS NOT NEW.overrides "
          "OR OLD.in_discussion!=NEW.in_discussion OR OLD.removed!=NEW.removed", "NEW.room_id", "NEW.id", "'seat_changed'", node),
     ]:
+        preset = trigger_presets.CAPTURE.get(name, "NULL")
         db.execute(f"""CREATE TEMP TRIGGER capture_{name} AFTER {table}
-            WHEN ({when}) AND EXISTS(SELECT 1 FROM trigger_rules WHERE enabled=1 AND family='{family}')
-            BEGIN INSERT INTO trigger_queue(room_id,family,item,status,node)
-            VALUES({rid},'{family}',{item},{status},{nid}); END""")
+            WHEN ({when}) AND (({preset}) IS NOT NULL OR EXISTS(
+                SELECT 1 FROM trigger_rules WHERE enabled=1 AND family='{family}'))
+            BEGIN INSERT INTO trigger_queue(room_id,family,item,status,node,preset)
+            VALUES({rid},'{family}',{item},{status},{nid},{preset}); END""")
     for op, when in (("INSERT", "NEW.published=1"), ("UPDATE", "NEW.published=1 AND OLD.published=0")):
         db.execute(f"""CREATE TEMP TRIGGER capture_library_{op} AFTER {op} ON attachments
             WHEN {when} AND EXISTS(SELECT 1 FROM trigger_rules WHERE enabled=1 AND family='library')
@@ -212,6 +219,8 @@ def route(service, method, rid, path, rule_id, data):
     with service.tx() as db:
         room = service.find(db, rid)
         pid = room["project_id"]
+        if path == "triggers/presets" and method == "PATCH":
+            return trigger_presets.toggle(db, rid, rule_id, data, latest(db))
         if path == "signals" and not rule_id and method == "POST":
             fields(data, ("request_id","name","text"))
             key, text = label(data.get("request_id"), "请求 ID"), data.get("text")
@@ -224,7 +233,7 @@ def route(service, method, rid, path, rule_id, data):
                 if previous["digest"] != digest:
                     raise ApiError(409, "同一请求 ID 已用于其他信号")
                 return 200, {"id": previous["id"]}
-            seq = db.execute("INSERT INTO trigger_queue(room_id,family,item,status,node) SELECT ?, 'external', ?, ?, "
+            seq = db.execute("INSERT INTO trigger_queue(room_id,family,preset,item,status,node) SELECT ?, 'external', 'external', ?, ?, "
                              "(SELECT e.node_id FROM workflow_runs w JOIN workflow_entries e ON e.id=w.current_entry_id "
                              "WHERE w.room_id=? AND w.status='running')", (rid,text,name,rid)).lastrowid
             db.execute("INSERT INTO trigger_external VALUES(?,?,?,?)", (rid,key,digest,seq))
@@ -242,7 +251,8 @@ def route(service, method, rid, path, rule_id, data):
                      for n in json.loads(row[0]) if n.get("kind") not in ("start","end")}
             seats = [r[0] for r in db.execute("SELECT id FROM chat_participants WHERE room_id=? AND NOT removed", (rid,))]
             return 200, dict(rules=rules, log=log, events=EVENTS, groups={k:list(v) for k,v in GROUPS.items()},
-                             actions=ACTIONS, filters=FILTERS, operators=OPS, nodes=names, seats=seats)
+                             actions=ACTIONS, filters=FILTERS, operators=OPS, nodes=names, seats=seats,
+                             **trigger_presets.panel(db, room, seats))
         existing = None
         if rule_id:
             existing = db.execute(f"SELECT * FROM trigger_rules WHERE id=? AND {SCOPE}", (rule_id,rid,pid)).fetchone()
@@ -273,6 +283,8 @@ def route(service, method, rid, path, rule_id, data):
 
 
 def fault(text):
+    if re.search(r"项目快照无法读取|\[(?:Errno 13|WinError (?:5|32|33))\]", text or "", re.I):
+        return "local_access"
     availability = availability_error(text)
     if availability == "quota":
         return "limited" if re.search(r"\b429\b|rate.?limit|限流",text,re.I) else "quota"
@@ -342,6 +354,8 @@ def describe(db, q):
                 kinds.add("mention")
         if key in ("workflow_seat_note","user_interjection","proposal_addendum"):
             kinds.add("supplement")
+        if q["preset"] == "implementation_supplement" and key == "user_interjection" and not row["superseded_by"]:
+            kinds.add("implementation_supplement")
         if row["attachments"] and row["attachments"] != "[]":
             kinds.add("attachment")
         if row["kind"] == "message" and key not in ("native_approval","agent_question"):
@@ -356,16 +370,21 @@ def describe(db, q):
         if row["kind"] == "tool" and row["tool_receipt"]:
             kinds.update(tool_events(db, row, event))
         if key == "workflow_result" and 'WORKFLOW_RESULT' in row["text"]:
+            # Use workflow_tasks and run_messages, independent of unrelated rooms and streamed fragments.
             matches = db.execute("SELECT e.text FROM events e JOIN runs r ON r.id=e.run_id "
-                                 "WHERE e.event_type='workflow_result' AND e.id<=? AND r.actor=? AND "
+                                 "WHERE e.kind='message' AND e.event_type='workflow_result' "
+                                 "AND e.visibility!='private' AND r.visibility!='private' AND e.id<=? AND r.actor=? AND "
                                  "r.workflow_entry_id=(SELECT workflow_entry_id FROM runs WHERE id=?) "
-                                 "ORDER BY e.id DESC LIMIT 3", (row["id"],row["actor"],row["run_id"])).fetchall()
+                                 "ORDER BY e.id DESC LIMIT 4", (row["id"],row["actor"],row["run_id"])).fetchall()
             votes = [r[0].rsplit("WORKFLOW_RESULT ",1)[-1].strip()[:-2] for r in matches]
-            if len(votes) == 3:
+            if len(votes) >= 3:
                 try:
-                    values = [json.loads(v) for v in votes]
+                    values = [json.loads(v) for v in votes[:3]]
                     if all(v.get("outcome")=="refine" and v.get("proposal") == values[0].get("proposal") for v in values):
                         kinds.add("discussion_repeated")
+                        if len(votes) == 4:
+                            prior = json.loads(votes[3])
+                            event["continued"] = prior.get("outcome")=="refine" and prior.get("proposal")==values[0].get("proposal")
                 except (ValueError, AttributeError):
                     pass
     elif family == "run":
@@ -431,9 +450,11 @@ def describe(db, q):
                 kinds.add("parallel_join")
             if "review_changes" in kinds:
                 last = db.execute("SELECT outcome FROM workflow_entries WHERE workflow_run_id=? AND node_id=? "
-                                  "AND id<? ORDER BY id DESC LIMIT 1", (entry["workflow_run_id"],q["node"],item)).fetchone()
-                if last and last[0] == status:
+                                  "AND id<? ORDER BY id DESC LIMIT 2", (entry["workflow_run_id"],q["node"],item)).fetchall()
+                if last and last[0][0] == status:
                     kinds.add("rework_repeated")
+                    event["continued"] = len(last)==2 and last[1][0]==status
+                    event["review_actor"] = entry["route_actor"] or (votes[-1].get("agent") if votes else None)
     elif family == "flow":
         kinds.add("workflow_" + {"running":"resumed", "waiting_human":"waiting"}.get(status, status))
         event["text"] = f"工作流运行记录 #{item} · {event['node']} · {status}"
@@ -479,8 +500,7 @@ def perform(service, db, rid, action, event):
         message = action.get("prompt") or EVENTS[event["type"]]
         tagged(db, rid, "system", "system", "提醒 · " + message, event_type="trigger_notification")
         return message
-    from backend.coordination import trigger_action
-    return trigger_action(service, db, rid, action, event)
+    return coordination.trigger_action(service, db, rid, action, event)
 
 
 def fire(service, db, room, rule, cfg, event, now, dispatched=None):
@@ -488,7 +508,6 @@ def fire(service, db, room, rule, cfg, event, now, dispatched=None):
     if not matches(cfg, event):
         return
     action = cfg["action"]
-    identity = tuple(action.get(k, "") for k in ("type","target","prompt"))
     recovery = (action["type"] in ("retry","takeover") and event.get("status") == "failed" and
                 (event.get("run_id") or 0) > (room["pause_through"] or 0) and
                 availability_error(event["text"]) in ("quota","unavailable") and
@@ -496,32 +515,39 @@ def fire(service, db, room, rule, cfg, event, now, dispatched=None):
     state = db.execute("SELECT last FROM trigger_state WHERE rule_id=? AND room_id=?", (key,rid)).fetchone()
     if state and state[0] and now - state[0] < cfg["cooldown"]:
         status, detail = "cooldown", "冷却中"
-    elif dispatched is not None and identity in dispatched:
-        status, detail = "skipped", "同一事件已执行此动作"
-    elif action["type"] in ("retry","takeover") and not recovery:
-        status, detail = "skipped", "仅在限流、额度或网络服务故障时允许恢复"
-    elif room["phase"] in ("paused","handoff","stopping") and not recovery and action["type"] not in ("notify_user","record_only"):
-        status, detail = "skipped", "当前暂停或正在交接"
     else:
-        seq = latest(db)
-        run, source = db.execute("SELECT coalesce(max(id),0),(SELECT coalesce(max(id),0) FROM events) FROM runs").fetchone()
         db.execute("SAVEPOINT trigger_action")
         try:
-            result = perform(service, db, rid, action, dict(event,type=cfg["event"]))
-            # An action does not feed another rule, even if its seat replies after commit.
-            db.execute("DELETE FROM trigger_queue WHERE id>?", (seq,))
-            db.execute("INSERT OR IGNORE INTO trigger_runs SELECT id FROM runs WHERE id>?", (run,))
-            db.execute("INSERT OR IGNORE INTO trigger_sources SELECT id FROM events WHERE id>?", (source,))
-            if dispatched is not None and action["type"] != "record_only":
-                dispatched.add(identity)
-            status, detail = "done", str(result or "已执行")[:300]
+            # Resolve for this event only. An explicit seat may also be the room's coordinator.
+            if (dispatched is not None and not action.get("target")
+                    and action["type"] in ("dispatch_message","invoke_agent","request_review")):
+                action = dict(action, target=coordination.default_seat(db, room))
+            identity = tuple(action.get(k, "") for k in ("type","target","prompt"))
+            if dispatched is not None and identity in dispatched:
+                status, detail = "skipped", "同一事件已执行此动作"
+            elif action["type"] in ("retry","takeover") and not recovery:
+                status, detail = "skipped", "仅在限流、额度或网络服务故障时允许恢复"
+            elif room["phase"] in ("paused","handoff","stopping") and not recovery and action["type"] not in ("notify_user","record_only"):
+                status, detail = "skipped", "当前暂停或正在交接"
+            else:
+                seq = latest(db)
+                run, source = db.execute("SELECT coalesce(max(id),0),(SELECT coalesce(max(id),0) FROM events) FROM runs").fetchone()
+                result = perform(service, db, rid, action, dict(event,type=cfg["event"]))
+                # An action does not feed another rule, even if its seat replies after commit.
+                db.execute("DELETE FROM trigger_queue WHERE id>?", (seq,))
+                db.execute("INSERT OR IGNORE INTO trigger_runs SELECT id FROM runs WHERE id>?", (run,))
+                db.execute("INSERT OR IGNORE INTO trigger_sources SELECT id FROM events WHERE id>?", (source,))
+                if dispatched is not None and action["type"] != "record_only":
+                    dispatched.add(identity)
+                status, detail = "done", str(result or "已执行")[:300]
         except Exception as exc:
             db.execute("ROLLBACK TO trigger_action")
             status, detail = "error", str(exc)[:300]
         finally:
             db.execute("RELEASE trigger_action")
-        db.execute("INSERT INTO trigger_state(rule_id,room_id,last) VALUES(?,?,?) ON CONFLICT(rule_id,room_id) "
-                   "DO UPDATE SET last=excluded.last", (key,rid,now))
+        if status != "skipped":
+            db.execute("INSERT INTO trigger_state(rule_id,room_id,last) VALUES(?,?,?) ON CONFLICT(rule_id,room_id) "
+                       "DO UPDATE SET last=excluded.last", (key,rid,now))
     links = (("node","步骤 "), ("actor","@"), ("run_id","派发 #"), ("task_id","T"), ("message_id","发言 #"), ("name",""))
     source = " · ".join(prefix + str(event[k]) for k,prefix in links if event.get(k))
     db.execute("INSERT INTO trigger_log(rule_id,room_id,event,name,source,status,detail,created) VALUES(?,?,?,?,?,?,?,?)",
@@ -630,7 +656,7 @@ def destinations(db, rule):
     return db.execute(sql, params).fetchall()
 
 
-def tick(service, now=None):
+def tick(service, now=None, *, check_stalled=True):
     now = time.time() if now is None else now
     with service.tx() as db:
         queue = db.execute("SELECT * FROM trigger_queue ORDER BY id LIMIT 128").fetchall()
@@ -644,6 +670,7 @@ def tick(service, now=None):
             if not room:
                 continue
             kinds, event = describe(db, q)
+            trigger_presets.observe(db, q, kinds, event, EVENTS, now)
             rules = db.execute(f"SELECT * FROM trigger_rules WHERE {SCOPE} AND enabled AND family=? AND after_id<?",
                                (room["id"],room["project_id"],q["family"],q["id"])).fetchall()
             dispatched = set()
@@ -653,6 +680,8 @@ def tick(service, now=None):
                     fire(service,db,room,rule,cfg,event,now,dispatched)
         if queue:
             db.execute("DELETE FROM trigger_queue WHERE id<=?", (queue[-1]["id"],))
+        if check_stalled:
+            trigger_presets.stalled(service, db, now)
         for rule in timers:
             cfg = json.loads(rule["config"])
             for room in destinations(db, rule):
@@ -660,8 +689,12 @@ def tick(service, now=None):
 
 
 def listen(service):
+    next_check = 0
     while not service.stop.wait(1):
         try:
-            tick(service)
+            now = time.monotonic()
+            tick(service, check_stalled=now >= next_check)
+            if now >= next_check:
+                next_check = now + 30
         except Exception:
             logging.exception("工作台暂未处理触发事件")

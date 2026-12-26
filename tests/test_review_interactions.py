@@ -45,6 +45,9 @@ class ReviewerRouting(FrameworkFixture, unittest.TestCase):
         run = self.launch(dict(module="review", agents=["gemini", "gpt"]),
                           ("甲发现阻塞", DONE), ("乙认为已修复", DONE), ("核对后的结论", PASS))
         self.assertEqual([r[0] for r in self.calls], ["gemini", "gpt", "claude"])
+        for _, _, prompt in self.calls:
+            self.assertEqual(prompt.count("优先交叉审查"), 1)
+            self.assertIn("@gemini、@gpt、@claude", prompt)
         for _, _, prompt in self.calls[:-1]:
             self.assertNotIn("workflow_select_route", prompt)
             self.assertNotIn("edge_id", prompt)
@@ -75,6 +78,8 @@ class ReviewerRouting(FrameworkFixture, unittest.TestCase):
                           ("仍需确认", dict(edge_id="b", reason="有疑问")), edges=edges)
         self.assertEqual([r[0] for r in self.calls], ["gpt", "gpt", "gemini"])
         self.assertIn("保留导出表头", self.calls[-1][2])
+        for _, _, prompt in self.calls:
+            self.assertNotIn("优先交叉审查", prompt)
         self.assertEqual(run["entries"][0]["edge_id"], "b")
 
     def test_reviewer_retry_keeps_completed_work(self):

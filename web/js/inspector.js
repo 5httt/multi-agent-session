@@ -30,6 +30,7 @@ import {
   getParticipantById,
   normalizeModelsResponse,
   nativeApprovalHtml,
+  nativePermissionLabel,
   runActions,
   openModal,
   setDrawers,
@@ -414,6 +415,7 @@ function renderSeatsTab(body) {
       const draftKey = modelKey(seat.id, seat.project_agent_id || agent.id);
       const showManual = state.manualModelOpen.has(draftKey);
       const isNativeCli = agent.source_kind === 'cli' || agent.source_kind === 'local_profile';
+      const permissionLabel = nativePermissionLabel(agent);
       const matchingAccounts = isNativeCli
         ? state.accounts.filter(
             (a) => a.runner === agent.runner && (a.id === (a.login_account_id || a.id) || a.id === overrides.account_id),
@@ -447,8 +449,8 @@ function renderSeatsTab(body) {
                     : ''
               }
               ${actions.skip ? `<button type="button" class="btn btn-warn btn-xs" data-run-action="skip" ${runAttrs}>跳过</button>` : ''}
-              ${['cli', 'local_profile', 'acp'].includes(agent.source_kind) || agent.source_config?.borrow_runner
-                ? `<button type="button" class="btn btn-secondary btn-xs" data-seat-permissions="${escapeHtml(seat.id)}">原生权限</button>` : ''}
+              ${permissionLabel
+                ? `<button type="button" class="btn btn-secondary btn-xs" data-seat-permissions="${escapeHtml(seat.id)}">${permissionLabel}</button>` : ''}
               <button type="button" class="btn btn-ghost btn-xs" data-config-agent="${escapeHtml(seat.project_agent_id || agent.id)}">配置 Agent</button>
               <button type="button" class="btn btn-ghost btn-xs" style="margin-left:auto" data-edit-seat="${escapeHtml(seat.id)}">编辑席位</button>
             </div>

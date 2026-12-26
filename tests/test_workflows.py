@@ -39,6 +39,34 @@ def graph():
 
 
 class WorkflowTests(FrameworkFixture, unittest.TestCase):
+    def test_coding_convention_only_defaults_on_implementation_and_never_writes_itself(self):
+        work = self.service.workspace(self.rid) / "AGENTS.md"
+        before = work.read_bytes() if work.exists() else None
+        self.save(graph())
+        self.done(self.start())
+        writer, reviewer = [c[2] for c in self.calls]
+        self.assertIn("编码前思考", writer)
+        template = Path(__file__).resolve().parents[1] / "docx" / "AGENTS.md"
+        self.assertIn("# 项目协作约定", writer)
+        self.assertIn(template.read_text(encoding="utf-8").strip(), writer)
+        self.assertNotIn("编码前思考", reviewer)
+        self.assertEqual(work.read_bytes() if work.exists() else None, before)
+
+    def test_existing_project_rules_override_default_on_the_canvas(self):
+        path = self.service.workspace(self.rid) / "AGENTS.md"
+        path.write_text("# 约定\n使用本项目的测试命令。", encoding="utf8")
+        self.save(graph())
+        self.done(self.start())
+        for _, _, prompt, *_ in self.calls:
+            self.assertIn("使用本项目的测试命令", prompt)
+            self.assertNotIn("编码前思考", prompt)
+
+    def test_empty_convention_opts_out_of_coding_defaults(self):
+        (self.service.workspace(self.rid) / "AGENTS.md").write_text("", encoding="utf8")
+        self.save(graph())
+        self.done(self.start())
+        self.assertNotIn("编码前思考", self.calls[0][2])
+
     def test_same_native_changes_block_without_repeating_unchanged_roles(self):
         self.use_http()
         self.api("PATCH", "/api/agents/gpt", {"role_prompt": "stable-global-card"})
@@ -54,10 +82,13 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
             self.assertIn("审查须亲自核对，不能用他人回执代替。指定验收和复测必须执行", prompt)
         self.assertIn("stable-global-card", writer)
         self.assertIn("only-for-write", writer)
+        self.assertIn("交接产物或改动位置、验证结果和遗留问题", writer)
         self.assertNotIn("stable-global-card", reviewer)
         self.assertNotIn("only-for-write", reviewer)
         self.assertIn("阶段角色卡已结束", reviewer)
         self.assertIn("verify-only", reviewer)
+        self.assertIn("区分阻塞缺陷与可选建议", reviewer)
+        self.assertIn("下一步要做什么、如何验收", reviewer)
         self.assertIn("changes_requested", reviewer)
         self.assertIn("completion", reviewer)
 
@@ -81,6 +112,9 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         for i, (prompt, expected) in enumerate(zip(self.calls, [[], [1], [1,2], [2,3], [3,4], [4,5]])):
             self.assertEqual([n for n in range(1,7) if f"statement-{n}" in prompt], expected)
             self.assertEqual(prompt.count("initial brief"), int(i < 3))
+            self.assertEqual(prompt.count("只补充新证据或修订"), int(i < 3))
+            if i >= 3:
+                self.assertIn("无实质分歧用 agree", prompt)
             self.assertNotIn("条件未变可复用本轮已通过的全量测试结果", prompt)
             self.assertLessEqual(prompt.count("[[WORKFLOW_RESULT "), 1)
         self.assertNotIn("revised version", self.calls[4])
@@ -369,6 +403,49 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertFalse(self.api("GET", "/view")["stage_actions"].get("wait_reason"))
         self.assertFalse(self.api("GET", "/api/sidebar")["chats"][0]["attention"])
         self.assertEqual(self.calls, [("gpt", None), ("gemini", None), ("gpt", sid), ("gpt", sid)])
+
+    def test_local_access_failure_before_invocation_can_resume_the_same_step(self):
+        from unittest.mock import patch
+        self.use_http()
+        self.save(graph())
+        with patch.object(self.service, "file_state", side_effect=PermissionError(13, "Permission denied")):
+            held = self.done(self.start(), "waiting_human")
+        self.assertFalse(self.calls)
+        self.assertEqual(held["wait_reason"]["code"], "local_access")
+        self.assertEqual(self.api("GET", "/api/sidebar")["chats"][0]["attention"], "本地访问受限")
+        self.act(held, "resume")
+        self.done(held)
+        self.assertEqual([c[1] for c in self.calls], ["single", "review"])
+
+    def test_authorized_contact_and_workflow_writers_never_overlap(self):
+        editing, release, writing = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.use_http()
+        self.save(graph())
+        project = self.service.snapshot(self.rid)["room"]["project_id"]
+        other = self.api("POST", f"/api/projects/{project}/chats", dict(title="同项目另一个群"))["id"]
+        base = "/api/chats/" + other
+        self.api("POST", base + "/coordination", dict(action="liaison_edit", seat="gpt", enabled=True))
+        def runner(actor, role, prompt, native, cwd, *args, **kwargs):
+            if role == "direct":
+                if "本轮允许你直接修改代码" in prompt:
+                    editing.set()
+                    release.wait(5)
+                    (cwd / "label.py").write_text("title = 'new'", encoding="utf8")
+                return "已处理", native or str(uuid.uuid4())
+            if role == "single":
+                writing.set()
+            return self.run_turn(actor, role, prompt, native, cwd, *args, **kwargs)
+        self.service.runner = runner
+        self.api("POST", base + "/messages", dict(text="改个标题", task="liaison", client_request_id=uuid.uuid4().hex))
+        self.assertTrue(editing.wait(3))
+        flow = self.start()
+        self.assertFalse(writing.wait(0.15))
+        release.set()
+        self.assertTrue(writing.wait(3))
+        self.done(flow)
+        changes = [e for e in self.service.snapshot(other)["events"] if e["event_type"] == "liaison_reply"]
+        self.assertEqual(changes[-1]["file_change_count"], 1)
 
     def test_failed_workflow_distinguishes_rejection_from_busy_resume(self):
         self.save(graph())
@@ -1477,26 +1554,48 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual([(d["participant_id"], d["attachment_id"], d["status"]) for d in deliveries],
                          [("gpt", item["id"], "restricted")])
 
-    def test_retry_without_review_members_returns_conflict_and_keeps_pause(self):
+    def test_resume_legacy_empty_review_keeps_the_completed_write_and_inputs(self):
         self.use_http()
         value = graph()
-        value["nodes"][2]["agents"] = ["gpt"]
-        value["nodes"][2]["exclude_previous_writer"] = True
+        value["nodes"][2].update(agents=["gpt"], route_agent="gemini", exclude_previous_writer=True)
         self.save(value)
-        run = self.start()
-        state = self.done(run, "waiting_human")
+        workflow = self.service.workflows
+        original = workflow.entry_members
+
+        def old_filter(*args):
+            if args[-1]["mode"] == "review_panel":
+                return [], "排除写入者后没有可用审查席位，执行席位 @gpt 均参与了上次实现"
+            return original(*args)
+
+        with patch.object(workflow, "entry_members", old_filter):
+            run = self.start()
+            self.done(run, "waiting_human")
+        # Reopen the saved pause with the upgraded planner.
+        state = self.state(run)
         self.assertEqual(state["entries"][-1]["members"], [])
         self.assertEqual(state["wait_reason"]["code"], "no_reviewer")
+        self.assertIn("继续", state["wait_reason"]["action"])
+        self.assertEqual(state["entries"][-1]["resume_members"], ["gpt"])
+        self.assertEqual(state["entries"][-1]["reviewer"], "gemini")
+        self.assertEqual(len(self.calls), 1)
+        self.act(run, "resume")
+        after = self.done(run)
+        self.assertEqual(after["entries"][0], state["entries"][0])
+        self.assertEqual(after["entries"][-1]["id"], state["current_entry_id"])
+        self.assertEqual(after["entries"][-1]["inputs"], state["entries"][-1]["inputs"])
+        self.assertEqual([r[:2] for r in self.calls], [("gpt", "single"), ("gpt", "review"), ("gemini", "review")])
+
+    def test_unrelated_empty_review_still_requires_a_valid_seat(self):
+        self.use_http()
+        self.save(graph())
+        with patch.object(self.service.workflows, "entry_members", side_effect=[(["gpt"], None), ([], "缺少席位")]):
+            run = self.start()
+            state = self.done(run, "waiting_human")
         with self.assertRaises(HTTPError) as error:
             self.act(run, "retry")
         self.assertEqual(error.exception.code, 409)
-        self.assertIn("席位", error.exception.read().decode("utf-8"))
-        after = self.state(run)
-        self.assertEqual(after["status"], "waiting_human")
-        self.assertEqual(after["current_entry_id"], state["current_entry_id"])
+        self.assertEqual(self.state(run)["current_entry_id"], state["current_entry_id"])
         self.assertEqual(len(self.calls), 1)
-        self.act(run, "select", outcome="approved", note="人工完成审查")
-        self.assertEqual(self.state(run)["status"], "completed")
 
 
 if __name__ == "__main__":

@@ -1000,21 +1000,23 @@ class RoomHTTPTests(unittest.TestCase):
                 self.assertEqual((first[0], other[0], resumed[0]), (None, None, first[1]))
                 self.assertNotEqual(first[1], other[1])
 
-    def test_open_project_prepares_a_configured_google_quota_seat_and_retries_native_registration(self):
+    def test_open_project_only_reads_google_registration_without_launching_login(self):
         project = self.snapshot()["room"]["project_id"]
         seat = self.request("/api/agents", {"name": "Google 席位", "runner": "gemini", "account_id": "google-quota"})
         self.request(f"/api/chats/{self.room}/participants", {"agent_id": seat["id"], "display_tag": "Google"})
         work = self.service.workspace(self.room)
         url = f"/api/projects/{project}/activate"
-        with patch("backend.agents.antigravity.ensure_project", side_effect=[ValueError("登记失败"), "native-a", "native-a"]) as prepare:
+        with patch("backend.agents.antigravity.ensure_project") as prepare, \
+             patch("backend.agents.antigravity._project_for_folder", side_effect=[None, "native-a", "native-a"]) as lookup:
             def activate():
                 return next(m for m in self.request(url, {})["members"] if m["runner"] == "gemini")
-            self.assertEqual(activate()["native_project_error"], "登记失败")
+            self.assertIsNone(activate()["native_project_error"])
             restored = activate()
             self.assertEqual(restored["native_project_id"], "native-a")
             self.assertIsNone(restored["native_project_error"])
             self.assertEqual(activate()["native_project_id"], "native-a")
-            self.assertEqual([call.args for call in prepare.call_args_list], [(work, None), (work, None), (work, "native-a")])
+            prepare.assert_not_called()
+            self.assertEqual([call.args for call in lookup.call_args_list], [(work, None), (work, None), (work, "native-a")])
         self.assertFalse(self.calls)
 
     def test_login_pauses_only_the_next_speaker_and_resumes_the_same_handoff(self):

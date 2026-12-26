@@ -3,18 +3,22 @@
 import http.server
 import json
 import os
+import shutil
+import sqlite3
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 from backend import room_app
-from backend.agents import antigravity, drivers, native_history, runner_catalog
-from backend.projects import project_sync
+from backend.agents import antigravity, drivers, native_history, runner_catalog, session_storage
+from backend.paths import SESSION_DIR
+from backend.projects import library, project_sync
 from tests.verify_room import LocalModel, isolated_environment
 
 
@@ -183,6 +187,8 @@ def code_workspace():
     try:
         yield folder
     finally:
+        if (folder / ".agent").exists():
+            shutil.rmtree(project_sync.local_file(folder, ".agent"))
         if (folder / ".gemini").exists():
             (folder / ".gemini/settings.json").unlink(missing_ok=True)
             (folder / ".gemini").rmdir()
@@ -385,7 +391,15 @@ def verify_antigravity_stream(root, work, fixture):
     try:
         with patch.dict(os.environ, {k: str(home) for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
                                                             "XDG_CONFIG_HOME", "XDG_DATA_HOME")}), \
+             patch.object(antigravity, "_probe", side_effect=AssertionError("Unexpected interactive registration")), \
              patch.object(drivers, "_start_cli", side_effect=loopback):
+            source = dict(agent_id="gemini", runner="gemini", kind="cli", connection="account", route="test")
+            job = dict(source=source, room_id="room", chat_id=7, visibility="public")
+            session_storage.prepare(SimpleNamespace(workspace=lambda _: work), job, None, options)
+            profile = Path(source["_session_home"])
+            assert profile.is_relative_to(home) and (profile / "settings.json").samefile(config)
+            history = (profile / "conversations").resolve(strict=True)
+            assert history.is_relative_to(work / SESSION_DIR / "antigravity")
             with drivers.dispatch_runner(drivers.run_agent, "gemini") as send:
                 for marker in markers:
                     start = len(fixture.requests)
@@ -394,6 +408,8 @@ def verify_antigravity_stream(root, work, fixture):
                     assert any(marker in seen for seen, _, _ in fixture.requests[start:])
                     session = sid
             assert len(processes) == 1 and processes[0].poll() is not None
+            assert (history / (session + ".db")).is_file()
+            assert not (config.parent / "conversations" / (session + ".db")).exists()
             marker = uuid.uuid4().hex
             fixture.markers.append(marker)
             with drivers.dispatch_runner(drivers.run_agent, "gemini") as send:
@@ -414,7 +430,11 @@ def main():
         prefix="debate-wires-"
     ) as temp, code_workspace() as work:
         root = Path(temp).resolve()
-        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(library.SCHEMA)
+            service = SimpleNamespace(root=root, workspace=lambda _: work, condition=threading.Lock(), db=db)
+            sessions = library.Library(service, native_history.NativeStore())
+            homes = {}
             server.reviewing = True
             server.write_requested = False
             server.patch_requested = False
@@ -493,11 +513,24 @@ def main():
                     options = {"model": model, "native_effort": effort}
                     if actor == "gpt" and marker == separate_marker:
                         options["permission"] = "workspace_terminal"
+                    binding = 2 * ("gemini", "gpt", "claude").index(actor) + 1 + (marker == separate_marker)
+                    source = dict(agent_id=actor, runner=actor, kind="cli", connection="cli", route=actor)
+                    job = dict(source=source, room_id="room", chat_id=binding, visibility="public")
+                    session_storage.prepare(service, job, previous, options)
+                    profile = Path(source["_session_home"])
+                    assert profile.is_relative_to(root), f"{actor} escaped the isolated fixture"
+                    history = (profile / session_storage.HISTORY[actor]).resolve(strict=True)
+                    assert history.is_relative_to(work / SESSION_DIR / actor), history
+                    if previous:
+                        assert profile == homes[previous], f"{actor} switched profile on resume"
                     with drivers.dispatch_runner(drivers.run_agent, actor) as dispatch:
                         result = dispatch(actor, role, f"Return a concise public response. Reference {marker}.",
                                           previous, work, record_event, cancel, settings=options)
                 finally:
                     guard.cancel()
+                sid = result[1]
+                sessions.remember(db, binding, source, sid, work)
+                homes[sid] = profile
                 requests = [seen for seen, _, _ in server.requests if marker in seen]
                 assert requests, f"{actor} did not receive the current message"
                 actual = [(m, e) for seen, m, e in server.requests if marker in seen]
@@ -517,15 +550,26 @@ def main():
                 return result
 
             def new_chat(actor, role, original):
-                store = native_history.NativeStore()
-                home = native_history.client_home(actor)
-                before = len(server.requests)
-                sid = store.sync(actor, home, work, {"id": "verify", "name": work.name},
-                                 "空群续聊验收", None, lambda _, **kw: None)
-                assert len(server.requests) == before, f"{actor} created a model turn while registering a chat"
-                _, fresh = run(actor, role, previous=sid, marker=separate_marker)
-                assert fresh == sid and fresh != original, f"{actor} did not resume the new native chat"
-                store.delete(actor, home, work, fresh)
+                _, fresh = run(actor, role, marker=separate_marker)
+                assert fresh and fresh != original, f"{actor} reused the old native chat"
+                assert homes[fresh] != homes[original], f"{actor} reused the old profile"
+
+                def exists(sid):
+                    home = homes[sid]
+                    if actor == "claude":
+                        return native_history.claude_file(home, work, sid) is not None
+                    if actor == "gemini":
+                        return any(native_history.gemini_files(home, work, sid))
+                    uri = native_history.codex_state(home).as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(uri, uri=True)) as db:
+                        row = db.execute("SELECT rollout_path FROM threads WHERE id=?", (sid,)).fetchone()
+                    if row is None:
+                        return False
+                    return Path(row[0]).resolve(strict=True).is_relative_to(work / SESSION_DIR / actor)
+
+                assert exists(original) and exists(fresh), f"{actor} did not preserve both chats"
+                sessions.store.delete(actor, homes[fresh], work, fresh)
+                assert exists(original) and not exists(fresh), f"{actor} did not delete only the new chat"
 
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
@@ -551,14 +595,6 @@ def main():
                     print("PASS: native Gemini credential store supplied the new API key on the original session.")
                     answer, codex_id = run("gpt", "backend")
                     assert answer == "Backend reply" and codex_id
-                    codex_home = native_history.client_home("gpt")
-                    native_project = {"id": "verify", "name": work.name}
-                    native_history.NativeStore().sync("gpt", codex_home, work, native_project, "已有执行记录",
-                                                      codex_id, lambda _: None)
-                    with native_history.codex_server(codex_home, work) as rpc:
-                        pid = native_history.codex_project(rpc, work, native_project, False)["id"]
-                        assert any(t["id"] == codex_id and (t["name"] or t["preview"]) == "已有执行记录"
-                                   for t in native_history.codex_items(rpc, "thread/list", {"projectId": pid}))
                     assert server.source_path.read_text("utf8").strip() == server.secret
                     new_chat("gpt", "backend", codex_id)
                     assert run("gpt", "backend", codex_id, resumed_marker) == (answer, codex_id)
@@ -580,7 +616,7 @@ def main():
                         encoding="utf8"
                     ).strip() == "<main>frontend-fixture</main>"
                     print(
-                        "PASS: 9 CLI turns in one project, two native chats per CLI and all three originals resumed; Codex patch, Claude Glob/Grep/Read and Write."
+                        "PASS: 9 CLI turns with per-project storage, two isolated chats per CLI, three selective deletions and three originals resumed; Codex patch, Claude Glob/Grep/Read and Write."
                     )
                     verify_http_config(root, work, server)
                     verify_antigravity_stream(root, work, server)

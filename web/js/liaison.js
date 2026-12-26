@@ -16,18 +16,33 @@ export function contactDeliveries(events, runs, approvals = []) {
   const labels = {queued:'排队中', running:'回复中', waiting_user:'等你回答', completed:'已回复',
     stopping:'停止中', interrupted:'已中断', failed:'未完成', skipped:'已跳过'};
   const result = new Map();
+  const dispatched = new Map();
   for (const event of events) {
     if (event.event_type === 'liaison_question') {
       const task = byQuestion.get(event.id);
       const waiting = byId.get(event.owner_run_id)?.status === 'running';
       const status = task ? labels[task.status] || '未完成' : waiting ? '插话中' : '未确认';
       result.set(event.id, waitingForApproval.has(task?.id) ? '等你授权' : status);
-    } else if (event.event_type === 'liaison_reply' && !event.run_id && event.refs?.length) {
-      result.set(event.refs[0], '已回复');
+    } else if (event.event_type === 'liaison_dispatch') {
+      const receipt = event.tool_receipt?.result;
+      if (!receipt?.ok || receipt.question_id !== event.refs?.[0]) continue;
+      const {action, target, seq, workflow_id, run_id, jobs} = receipt;
+      let status;
+      if (action === 'send_message') status = `已留言 @${target} · #${seq}`;
+      else if (action === 'supplement') status = `已提交补充 #${seq}`;
+      else if (run_id) status = `已派发 @${target} · #${run_id}`;
+      else if (workflow_id) status = `${jobs?.length ? '已派发' : '已提交'} · 工作流 #${workflow_id}`;
+      else status = `已提交 · 消息 #${seq}`;
+      dispatched.set(receipt.question_id, status);
+    } else if (event.event_type === 'liaison_reply' && event.refs?.length) {
+      if (event.file_change_count > 0) result.set(event.refs[0], `本轮变更 ${event.file_change_count} 个文件`);
+      else if (!event.run_id) result.set(event.refs[0], '已回复');
     } else if (event.event_type === 'liaison_accepted' || event.event_type === 'liaison_uncertain') {
       result.set(event.refs[0], event.event_type === 'liaison_accepted' ? '已插入本轮' : '未确认');
     }
   }
+  // The contact's reply can arrive later, or fail after the team has started.
+  for (const [id, status] of dispatched) result.set(id, status);
   return result;
 }
 

@@ -19,11 +19,43 @@ from backend.room_context import split_reply
 
 
 class DriverEventsTests(unittest.TestCase):
+    def test_aider_only_switches_direct_turns_to_code_for_an_authorized_contact(self):
+        from backend.agents.local_agents import dispatch
+        script = "import sys; print(sys.argv[sys.argv.index('--chat-mode') + 1])"
+        src = dict(kind="custom_cli", adapter="aider", command=[sys.executable, "-I", "-B", "-c", script])
+        with tempfile.TemporaryDirectory() as tmp:
+            for role, enabled, mode, expected in [
+                ("direct", False, "code", "ask"), ("direct", True, "ask", "ask"),
+                ("direct", True, "code", "code"), ("review", True, "code", "ask"),
+            ]:
+                options = dict(liaison_edit=enabled, native_permissions={"mode": mode})
+                with dispatch(src, Path(tmp), options, threading.Event(), role=role) as send:
+                    reply, _ = send("question", None, lambda *_: None)
+                    self.assertEqual(reply.strip(), expected)
+
+    def test_aider_history_stays_in_binding_folder_without_changing_parent_environment(self):
+        from backend.agents.local_agents import call
+        script = """import json, os
+print(json.dumps([os.environ.get('AIDER_CHAT_HISTORY_FILE'), os.environ.get('AIDER_INPUT_HISTORY_FILE')]))
+"""
+        src = dict(kind="custom_cli", adapter="aider", command=[sys.executable, "-I", "-B", "-c", script])
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, AIDER_CHAT_HISTORY_FILE="old"):
+            cwd = Path(tmp)
+            folder = cwd / ".agent" / "sessions" / "设计 1"
+            answer, _ = call(src, "question", None, cwd, {"session_dir": str(folder)}, lambda *_: None, threading.Event())
+            self.assertEqual(json.loads(answer), [str(folder / "chat.history.md"), str(folder / "input.history")])
+            self.assertEqual(os.environ["AIDER_CHAT_HISTORY_FILE"], "old")
+
     def test_opencode_and_qwen_pass_prompts_models_and_native_session_to_cli(self):
         from backend.agents.local_agents import call
         script = """
-import json,sys
+import json,sys,os
 adapter,log,*args=sys.argv[1:]
+if adapter == 'qwen':
+    assert os.environ['QWEN_RUNTIME_DIR'] == log + '-sessions'
+if adapter == 'opencode':
+    assert 'first' not in args and '第二条 & more' not in args
+    args += [sys.stdin.buffer.read().decode('utf8')]
 with open(log,'a',encoding='utf8') as f: print(json.dumps(args),file=f)
 if adapter=='opencode':
     e=dict(type='text',sessionID='sid',part=dict(text='ok'))
@@ -36,7 +68,7 @@ print(json.dumps(e))
                 cwd = Path(tmp)
                 log = cwd / "args"
                 src = dict(kind="custom_cli", adapter=name, command=[sys.executable, "-c", script, name, str(log)])
-                opts = dict(model="vendor/model",effort="high")
+                opts = dict(model="vendor/model",effort="high",session_dir=str(log) + '-sessions')
                 for text, sid in [("first",None),("第二条 & more","sid")]:
                     self.assertEqual(call(src,text,sid,cwd,opts,lambda *_:None,threading.Event()), ("ok","sid"))
                 first, second = map(json.loads, log.read_text("utf8").splitlines())
@@ -592,7 +624,7 @@ for raw in sys.stdin:
                 "print(json.dumps({'event':'result','result':{'status':'SUCCESS','conversation_id':sid,'response':'已回读'}}))\n",
                 encoding="utf8")
             with patch.object(antigravity, "launcher", return_value=[sys.executable, "-X", "utf8", str(fixture)]), \
-                 patch.object(antigravity, "ensure_project", return_value="native-project-a") as workspace, \
+                 patch.object(antigravity, "_project_for_folder", return_value="native-project-a") as workspace, \
                  patch.dict(os.environ, {k: "unused" for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH")}), \
                  patch.object(drivers, "_launcher", side_effect=AssertionError("switched to another provider")):
                 for role in ("intake", "scope_review"):
@@ -626,7 +658,7 @@ for line in sys.stdin:
         guard.start()
         self.addCleanup(guard.cancel)
         with tempfile.TemporaryDirectory() as folder, patch.object(antigravity, "launcher",
-                return_value=[sys.executable, "-u", "-c", program]), patch.object(antigravity, "ensure_project",
+                return_value=[sys.executable, "-u", "-c", program]), patch.object(antigravity, "_project_for_folder",
                 return_value="project"), drivers.dispatch_runner(drivers.run_agent, "gemini") as dispatch:
             events = []
             args = native, Path(folder), lambda kind, _: events.append(kind), cancel
@@ -1232,6 +1264,7 @@ print('{"type":"turn.completed"}')
         notify = lambda k,v: events.append((k,v))
         codex = object.__new__(CodexThread)
         codex.native, codex.items, codex.effort, codex.token_total = "thread", {}, None, None
+        codex.service_tier = None
         codex.cwd, codex.role = Path.cwd(), "backend"
         codex.call = lambda *args, **kw: {"turn":{"id":"this-turn"}}
         def packet(method, **params):

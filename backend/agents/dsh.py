@@ -13,15 +13,20 @@ from backend.workbench import ApiError
 
 
 @contextmanager
-def _client(command, cwd, env, notify, cancel):
+def _client(command, cwd, env, notify, cancel, *, session_dir=None):
     with ExitStack() as stack:
         temp = Path(stack.enter_context(TemporaryDirectory(prefix="workbench-dsh-")))
         overlay = temp / "workbench.yml"
-        overlay.write_text(json.dumps([
+        plugins = [
             {"id": "session-title-llm", "disabled": True},
             {"id": "headless-runner", "disabled": True},
             {"insert": [{"id": "workbench", "name": Path(__file__).with_name("dsh_plugin.mjs").resolve().as_uri()}]},
-        ], ensure_ascii=False), encoding="utf-8")
+        ]
+        if session_dir:
+            plugins.append({"id": "session-persistence-jsonl", "config": {"root": session_dir}})
+            # Desktop builds also cache a projection of the conversation under DSH_HOME.
+            plugins.append({"id": "session-projection-cache", "disabled": True})
+        overlay.write_text(json.dumps(plugins, ensure_ascii=False), encoding="utf-8")
         # The startup plugin also configures the native sandbox. Only the task runner is replaced.
         args = [*command, "--profile", "headless", "--patch", str(overlay), "workbench"]
         yield native_turns.JsonLines(stack, "DeepSeek Harness", args, cwd or temp, env, notify, cancel)
@@ -73,7 +78,7 @@ def run(command, packet, cwd, options, notify, cancel, role):
         raise ValueError("DeepSeek Harness 会话编号无效")
     turn = drivers.Turn("dsh", role, cwd, notify, workflow=bool(options.get("workflow_step")))
     env = {**os.environ, **options.get("process_env", {})}
-    with _client(command, cwd, env, notify, cancel) as client, ExitStack() as stack:
+    with _client(command, cwd, env, notify, cancel, session_dir=options.get("session_dir")) as client, ExitStack() as stack:
         inbox = None
 
         def steer(text):

@@ -6,6 +6,7 @@ import uuid
 
 from backend.framework import DEFAULT
 from backend.projects import worktree_runs
+from backend.workbench import ApiError
 from backend.workflow_presets import bind_seats, builtin_templates
 from tests.test_framework import FrameworkFixture
 from tests.test_workflows import review_details
@@ -18,6 +19,29 @@ REVISE = dict(outcome="changes_requested", handoff="补测空值")
 
 
 class PresetTests(FrameworkFixture, unittest.TestCase):
+    def test_preset_tasks_are_explicit_and_old_previews_cannot_overwrite_the_room(self):
+        before = self.api("GET", "/workflow")
+        for key, item in builtin_templates().items():
+            with self.subTest(key=key):
+                previous = 2 if key in ("discussion_implement", "quick_rework") else 1
+                self.assertGreater(item["revision"], previous)
+                with self.assertRaises(ApiError) as rejected:
+                    self.api("POST", "/workflow/apply",
+                             dict(workflow_id=key, workflow_revision=previous, revision=before["revision"]))
+                self.assertEqual(rejected.exception.code, 409)
+                for node in item["graph"]["nodes"]:
+                    if "module" in node:
+                        self.assertTrue(node.get("task", "").strip(), (key, node["id"]))
+                        self.assertNotRegex(node["task"] + node.get("prompt", ""), r"(?i)@[\w-]+|gpt|claude|gemini|codex")
+        self.assertEqual(self.api("GET", "/workflow"), before)
+
+    def test_implementation_and_review_receive_distinct_acceptance_instructions(self):
+        run = self.start("implement_review", DONE, PASS)
+        self.check(run, "implement review")
+        self.assertIn("实际结果", self.calls[0][2])
+        self.assertIn("非阻塞建议", self.calls[1][2])
+        self.assertNotIn("阶段通过", self.nodes["review"]["task"])
+
     def test_single_seat_parallel_fallback_also_works_before_saving_the_draft(self):
         graph = builtin_templates()["parallel_delivery"]["graph"]
         bind_seats(graph, ["gpt"], DEFAULT)
@@ -39,8 +63,8 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
 
     def test_catalog_binds_every_preset_without_mutating_saved_graphs(self):
         catalog = self.service.framework.route("GET", "/api/workflows", {})[1]["workflows"]
-        self.assertEqual(len(catalog), 11)
-        self.assertEqual({p["category"] for p in catalog}, {"开发", "修复", "决策", "优化", "交付"})
+        self.assertEqual(len(catalog), 18)
+        self.assertEqual({p["category"] for p in catalog}, {"开发", "修复", "决策", "优化", "交付", "测试", "写作", "调研", "分析"})
         for seats in (["gpt"], ["gemini", "gpt"], ["claude", "gemini", "gpt"]):
             self.group(*seats)
             for revision, item in enumerate(catalog):
@@ -63,9 +87,12 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
 
         def reply(actor, role, prompt, native, cwd, *args, **options):
             self.calls.append((actor, role, prompt, cwd))
+            result = next(script)
             if role == "worktree":
                 (cwd / f"{actor}.txt").write_text("实现或补测", "utf8")
-            return "核查记录\n[[WORKFLOW_RESULT " + json.dumps(next(script)) + "]]", native or str(uuid.uuid4())
+            if key == "direct_edit" and role == "single" and result == DONE:
+                (cwd / "main.py").write_text("print(42)\n", "utf8")
+            return "核查记录\n[[WORKFLOW_RESULT " + json.dumps(result) + "]]", native or str(uuid.uuid4())
 
         self.service.runner = reply
         run = self.api("POST", "/workflow/runs", dict(request_id=key, revision=1, input="导出 CSV"))
@@ -111,6 +138,10 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(run["entries"][3]["members"], ["gemini", "gpt"])
         self.assertIn("讨论第二阶段数据格式", self.calls[4][2])
         self.assertIn("按已定格式导出第三阶段", self.calls[-2][2])
+        self.assertIn("阶段通过", self.nodes["review"]["task"])
+        self.assertIn("全部通过", self.nodes["review"]["task"])
+        self.assertIn(self.nodes["review"]["task"], self.calls[3][2])
+        self.assertIn("不重议", self.calls[4][2])
         self.assertEqual(run["loop_counts"], {"next_stage": 1, "next_implement": 1})
         self.assertEqual(len(run["completion"]["reviews"]), 1)
 
@@ -120,6 +151,9 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         self.check(run, "discussion implement review implement review", "waiting_human")
         self.assertEqual(run["entries"][-1]["route_state"], "paused")
         self.assertIn("请确认交付范围", run["wait_reason"]["message"])
+        self.assertIn("一轮", self.nodes["discussion_2"]["task"])
+        self.assertIn("阶段通过", self.nodes["review"]["task"])
+        self.assertIn("全部通过", self.nodes["review"]["task"])
         self.assertEqual(run["loop_counts"], {"next_implement": 1})
         self.assertNotIn("completion", run)
 
@@ -165,6 +199,11 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         run = self.start("parallel_delivery", AGREE, AGREE, DONE, DONE, PASS, seats=("gemini", "gpt"))
         self.check(run, "discussion parallel review")
         self.assertEqual(len({c[3] for c in self.calls if c[1] == "worktree"}), 2)
+        jobs = self.nodes["parallel"]["agent_overrides"]
+        for actor, role, prompt, _ in self.calls:
+            if role == "worktree":
+                self.assertIn(jobs[actor]["task"], prompt)
+        self.assertEqual(len({job["task"] for job in jobs.values()}), 2)
         self.assertTrue(run["entries"][1]["merge_commit"])
         for actor in ("gemini", "gpt"):
             self.assertTrue((project / f"{actor}.txt").is_file())
@@ -174,6 +213,7 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         run = self.start("parallel_delivery", AGREE, DONE, PASS)
         self.check(run, "discussion parallel review")
         self.assertFalse(any(c[1] == "worktree" for c in self.calls))
+        self.assertNotIn("工作树", self.nodes["parallel"]["task"])
 
     def test_documentation_can_be_returned_for_correction(self):
         run = self.start("docs_walkthrough", DONE, REVISE, DONE, PASS)
@@ -186,3 +226,72 @@ class PresetTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(run["entries"][-1]["route_state"], "paused")
         self.assertNotIn("completion", run)
         self.check(self.action(run, "resume"), "inventory review")
+
+    def test_debate_uses_distinct_sides_and_a_third_judge_if_available(self):
+        for seats in (("gpt",), ("gemini", "gpt"), ("claude", "gemini", "gpt")):
+            with self.subTest(seats=seats):
+                self.calls.clear()
+                run = self.start("debate_verdict", DONE, DONE, PASS, seats=seats)
+                self.check(run, "affirmative negative review")
+                self.assertEqual(len(self.calls), 3)
+                self.assertEqual([call[1] for call in self.calls], ["single", "single", "review"])
+                self.assertEqual(len({call[0] for call in self.calls}), len(seats))
+                self.assertIn("正方", self.calls[0][2])
+                self.assertIn("反方", self.calls[1][2])
+                self.assertEqual([item["node_id"] for item in run["entries"][-1]["inputs"]], ["affirmative", "negative"])
+                self.assertEqual(run["completion"]["basis"], "panel")
+                if len(seats) == 1:
+                    self.assertIn("单席", self.calls[2][2])
+
+    def test_debate_respects_the_room_speaker_list_and_selected_reviewer(self):
+        self.group("gemini", "gpt", "claude")
+        self.api("PATCH", "/discussion", dict(order=["gemini", "gpt"], assignments={"review": "gemini"}))
+        nodes = self.apply("debate_verdict")
+        self.assertEqual([nodes[k]["agents"] for k in ("affirmative", "negative", "review")],
+                         [["gemini"], ["gpt"], ["gemini"]])
+
+    def test_text_presets_handoff_and_finish_in_chat_without_code_instructions(self):
+        for key, steps, requirement in (
+            ("paper_revision", "diagnose revise review", "不覆盖原稿"),
+            ("source_check", "sources review", "不得编造"),
+            ("data_analysis", "profile analyze review", "样本量"),
+            ("meeting_minutes", "minutes review", "负责人"),
+        ):
+            with self.subTest(key=key):
+                self.calls.clear()
+                count = len(steps.split())
+                run = self.start(key, *([DONE] * (count - 1)), PASS, seats=("gemini", "gpt"))
+                self.check(run, steps)
+                self.assertEqual(len(self.calls), count)
+                self.assertEqual(run["completion"]["basis"], "panel")
+                prompts = "\n".join(c[2] for c in self.calls)
+                self.assertIn(requirement, prompts)
+                self.assertNotIn("复用本轮已通过的全量测试结果", prompts)
+                self.assertNotIn("依据输入方案完成实现", prompts)
+                self.assertTrue(all(self.nodes[k]["module"] == "inspect" for k in steps.split()))
+
+    def test_research_pauses_for_missing_material_then_for_unsupported_claims(self):
+        run = self.start("source_check", dict(outcome="needs_input"), DONE, REVISE, PASS)
+        self.check(run, "sources", "waiting_human")
+        self.assertNotIn("completion", run)
+        run = self.action(run, "resume")
+        self.check(run, "sources review", "waiting_human")
+        self.assertNotIn("completion", run)
+        self.check(self.action(run, "resume"), "sources review")
+
+    def test_direct_edit_is_one_implementation_turn_without_a_discussion(self):
+        run = self.start("direct_edit", DONE, seats=("gemini", "gpt"))
+        self.check(run, "implement")
+        self.assertEqual(self.nodes["implement"]["module"], "implement")
+        self.assertEqual([call[1] for call in self.calls], ["single"])
+        self.assertEqual(run["completion"]["basis"], "execution")
+        self.assertEqual((self.service.workspace(self.rid) / "main.py").read_text("utf8"), "print(42)\n")
+
+    def test_coverage_repairs_tests_but_pauses_for_product_defects(self):
+        run = self.start("test_coverage", DONE, DONE, REVISE, DONE, dict(outcome="product_bug"), PASS,
+                         seats=("gemini", "gpt"))
+        self.check(run, "baseline tests review tests review", "waiting_human")
+        self.assertIn("不改业务代码", self.calls[1][2])
+        self.assertEqual(run["entries"][-1]["outcome"], "product_bug")
+        self.assertNotIn("completion", run)
+        self.check(self.action(run, "resume"), "baseline tests review tests review")

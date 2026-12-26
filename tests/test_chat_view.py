@@ -292,6 +292,47 @@ class ChatViewTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(view["stage_actions"]["wait_reason"]["code"], "human_confirmation")
         self.assertEqual(view["stage_actions"]["wait_reason"]["severity"], "info")
         self.assertFalse(chat["busy"])
+        body = dict(key=chat["attention_key"], ignored=True)
+        self.api("POST", "/attention", body)
+        hidden = self.api("GET", "/api/sidebar")["chats"][0]
+        self.assertIsNone(hidden["attention"])
+        self.assertEqual(hidden["ignored_attention"], "待人工确认")
+        after = self.api("GET", "/view")
+        self.assertEqual(after["stage_actions"], first["stage_actions"])
+        self.assertEqual(after["cursor"], first["cursor"])
+        self.assertEqual(after["runs"], first["runs"])
+        self.api("POST", "/attention", dict(body, ignored=False))
+        self.assertEqual(self.api("GET", "/api/sidebar")["chats"][0], chat)
+
+    def test_ignore_attention_is_scoped_to_one_public_stop(self):
+        def sidebar():
+            return {c["id"]: c for c in self.api("GET", "/api/sidebar")["chats"]}
+
+        other = self.service.create()["id"]
+        with self.service.tx() as db:
+            db.execute("UPDATE rooms SET phase='paused'")
+            tagged(db, self.rid, "error", "gpt", "超时", event_type="member_status")
+        old = dict(key=sidebar()[self.rid]["attention_key"], ignored=True)
+        for invalid, expected in (({}, 400), (dict(old, ignored="false"), 400),
+                                  (dict(old, action="approve"), 400), (dict(old, key=""), 400),
+                                  (dict(old, key=sidebar()[other]["attention_key"]), 409)):
+            with self.subTest(invalid=invalid), self.assertRaises(HTTPError) as exc:
+                self.api("POST", "/attention", invalid)
+            self.assertEqual(exc.exception.code, expected)
+        self.api("POST", "/attention", old)
+        with self.service.tx() as db:
+            tagged(db, self.rid, "error", "gpt", "私聊", visibility="private")
+            tagged(db, self.rid, "tool", "gpt", "普通进度")
+        current = sidebar()
+        self.assertEqual(current[other]["attention"], "已暂停")
+        self.assertEqual(current[self.rid]["ignored_attention"], "已暂停")
+        with self.service.tx() as db:
+            tagged(db, self.rid, "error", "gpt", "超时", event_type="member_status")
+        self.assertEqual(sidebar()[self.rid]["attention"], "已暂停")
+        with self.assertRaises(HTTPError) as exc:
+            self.api("POST", "/attention", old)
+        self.assertEqual(exc.exception.code, 409)
+        self.assertEqual(sidebar()[self.rid]["attention"], "已暂停")
 
     def test_invalid_or_unrelated_cursor(self):
         for invalid in ["-1", "1.2", "true", "9"*30]:
@@ -323,4 +364,12 @@ class ChatViewTests(FrameworkFixture, unittest.TestCase):
         with self.service.tx() as db:
             q = tagged(db, self.rid, "message", "gpt", "confirm", event_type="native_approval")
         self.service.framework.native_approvals[q] = {"options": ["允许"]}
+        self.assertEqual(self.api("GET", "/api/sidebar")["chats"][0]["attention"], "待授权")
+        key = self.api("GET", "/api/sidebar")["chats"][0]["attention_key"]
+        self.api("POST", "/attention", dict(key=key, ignored=True))
+        self.assertIn(q, self.service.framework.native_approvals)
+        self.assertIsNone(self.api("GET", "/api/sidebar")["chats"][0]["attention"])
+        with self.service.tx() as db:
+            new = tagged(db, self.rid, "message", "gpt", "confirm", event_type="native_approval")
+        self.service.framework.native_approvals[new] = {"options": ["允许"]}
         self.assertEqual(self.api("GET", "/api/sidebar")["chats"][0]["attention"], "待授权")

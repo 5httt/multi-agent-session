@@ -1,13 +1,15 @@
 'use strict';
 
 import { api, openSseStream, uploadDraftFiles } from './api.js';
+import { activityEvent, clearMotion, initActivityMotion } from './activity_motion.js';
+import { bindRulesField, openRulesEditor, renderRulesButton, rulesField } from './project_rules.js';
 import { entriesByFolder, mergeChatEvents, sidebarCounts, sidebarResults, waitingApprovals } from './chat_sync.js';
 import { initTimelineNav } from './timeline_nav.js';
 import { closePlanHistory, openPlanHistory } from './plan_history.js';
-import { closeCoordination, openCoordination } from './coordination.js';
+import { closeCoordination, openCoordination, renderCoordinationBar } from './coordination.js';
 import { contactDeliveries, progressText, recipientMode } from './liaison.js';
 import { closeTriggers } from './triggers.js';
-import { closeReports, completionCard, checkCompletions, notifyCompletion } from './completion.js';
+import { closeReports, completionCard, checkCompletions, notifyCompletion, workflowTimeHtml } from './completion.js';
 import { openNativePermissions, chooseNativePermissions } from './native_permissions.js';
 import {
   initFilePreview,
@@ -180,6 +182,9 @@ function refreshReadingPosition() {
 new ResizeObserver(refreshReadingPosition).observe(scrollEl);
 $('btn-plan-history').onclick = () => void openPlanHistory();
 $('btn-coordination').onclick = () => void openCoordination();
+$('co-open-hooks').onclick = () => void openCoordination('presets');
+$('co-open-requests').onclick = () => void openCoordination('requests');
+$('co-summary').onclick = () => void openCoordination($('co-summary').dataset.tab);
 
 // ==================== THEME & SHELL ====================
 function syncThemeIcon() {
@@ -471,6 +476,7 @@ function updateComposerState() {
 
 // ==================== VIEW NAVIGATION ====================
 function setView(view, hubTab = null) {
+  if (view !== state.view) clearMotion();
   const returning = view === 'chat' && state.view === 'hub';
   if (view === 'hub') {
     timelineNav.remember();
@@ -500,14 +506,33 @@ $('nav-hub').onclick = () => {
 $('btn-back-chat').onclick = () => setView('chat');
 $('nav-project-settings').onclick = () => {
   setDrawers({});
-  if (!state.activeProjectId) openProjectModal(null);
-  else openProjectModal(state.projectDetails.get(state.activeProjectId) || { id: state.activeProjectId });
+  void editCurrentProject();
 };
 $('btn-new-project').onclick = () => {
   setDrawers({});
   openProjectModal(null);
 };
 $('btn-open-folder').onclick = openProjectFolder;
+$('btn-project-rules').onclick = () => editCurrentProject(true);
+async function editCurrentProject(rulesOnly = false) {
+  const pid = state.activeProjectId, serial = selectionSerial, view = state.view;
+  if (pendingProjectId) return;
+  if (!pid) return openProjectModal(null);
+  const button = $(rulesOnly ? 'btn-project-rules' : 'nav-project-settings');
+  button.disabled = true;
+  try {
+    const project = await api.getProject(pid);
+    if (serial !== selectionSerial || state.view !== view || !$('modal-backdrop').hidden) return;
+    state.projectDetails.set(pid, project);
+    renderRulesButton();
+    if (rulesOnly) openRulesEditor(project);
+    else openProjectModal(project);
+  } catch (err) {
+    if (serial === selectionSerial) toast(err.message);
+  } finally {
+    button.disabled = false;
+  }
+}
 $('crumb-project').onclick = () => {
   if (!state.activeProjectId) return;
   switchInspectorTab('project');
@@ -519,7 +544,6 @@ $('crumb-project').onclick = () => {
 let rootFolders = [];
 const chatFolders = new Map();
 const closedFolders = new Set();
-const nativeAttempts = new Map();
 const creatingChats = new Set();
 let navFilter = 'all';
 const navSearch = $('nav-search');
@@ -629,11 +653,6 @@ function folderDialog(pid, folder = null) {
     });
 }
 
-function nativeErrors(report, seats) {
-  return Object.entries(report?.errors || {}).filter(([seat]) => !seats || seats.includes(seat))
-    .map(([seat, error]) => `${seat}：${error}`).join('；');
-}
-
 async function deleteSidebarEntry(kind, item, pid) {
   const project = kind === 'projects';
   let deleted;
@@ -652,7 +671,6 @@ async function deleteSidebarEntry(kind, item, pid) {
     state.questionDrafts.delete(id);
     state.retries.delete(id);
     storage('workbench.retry.' + id, '');
-    nativeAttempts.delete(id);
   }
   if (project) {
     state.projectDetails.delete(item.id);
@@ -667,7 +685,24 @@ async function deleteSidebarEntry(kind, item, pid) {
     await selectProject(next || null);
   }
   closeModal();
-  toast('已删除，原生会话已同步清理');
+  toast('已删除工作台记录');
+}
+
+function attentionButton(chat) {
+  if (!chat?.attention_key) return '';
+  const ignored = chat.ignored_attention;
+  const tip = ignored ? `把「${ignored}」放回待处理` : `仅隐藏这次「${chat.attention}」提醒，保留原状态和操作`;
+  return `<button type="button" class="btn btn-ghost btn-sm" data-toggle-attention title="${escapeHtml(tip)}">${ignored ? '恢复提醒' : '忽略提醒'}</button>`;
+}
+
+async function toggleAttention(chat) {
+  const ignore = !chat.ignored_attention;
+  try {
+    await api.setAttention(chat.id, chat.attention_key, ignore);
+  } finally {
+    await refreshProjectsList();
+  }
+  toast(ignore ? '已忽略本次提醒，新的待处理事项仍会提示' : '已恢复本次提醒');
 }
 
 function manageEntry(kind, id, pid) {
@@ -678,30 +713,28 @@ function manageEntry(kind, id, pid) {
   if (!item) return;
   const name = project ? item.name : item.title;
   libraryDialog(`管理${project ? '项目' : '群聊'}「${name}」`, `
+    ${item.attention_key ? `<div class="library-actions">${escapeHtml(item.attention || item.ignored_attention)}
+      ${attentionButton(item)}</div>` : ''}
     <div class="field-group"><label class="ins-label" for="library-destination">整理到</label>
       <select id="library-destination" class="input"><option value="">${project ? '项目列表' : '本项目群聊列表'}</option>
       ${folders.map((f) => `<option value="${escapeHtml(f.id)}" ${f.id === item.folder_id ? 'selected' : ''}>${escapeHtml(f.name)}</option>`).join('')}</select></div>
     <div class="library-actions"><button class="btn btn-primary" data-move>保存位置</button>
       ${project ? '<button class="btn btn-secondary" data-new>新建群聊整理文件夹</button>' : ''}
-      <button class="btn btn-secondary" data-sync>同步${project ? '项目内全部' : ''}原生会话</button>
       <button class="btn btn-danger" data-delete>${item.library_deleting ? '继续删除' : '删除' + (project ? '项目' : '群聊')}</button></div>`, (dlg, action) => {
+      action('[data-toggle-attention]', async () => {
+        await toggleAttention(item);
+        closeModal();
+      });
       action('[data-move]', async () => {
         await api.moveEntry(kind, id, dlg.querySelector('select').value || null);
         await refreshProjectsList();
         closeModal();
       });
       action('[data-new]', () => folderDialog(id));
-      action('[data-sync]', async () => {
-        const report = await (project ? api.syncNativeProject(id) : api.syncNativeChat(id));
-        await refreshProjectsList();
-        if (nativeErrors(report)) throw new Error(nativeErrors(report));
-        closeModal();
-        toast(project ? `已同步项目及 ${report.chats} 个群聊` : '原生会话已同步');
-      });
       const scope = project ? `其中 ${state.projectChats.get(id)?.length || 0} 个群聊的` : '此群的';
       action('[data-delete]', () => deleteSidebarEntry(kind, item, pid), [
         `删除${project ? '项目' : '群聊'}「${name}」？`,
-        `将清除${scope}工作台历史和专属原生会话。项目目录和源文件会保留。`, '确认删除',
+        `将清除${scope}工作台历史及支持清理的专属原生会话。项目文件和其他客户端的会话副本会保留。`, '确认删除',
       ]);
     });
 }
@@ -908,7 +941,8 @@ function connectChatStream(cid, afterSeq) {
     return;
   }
   dot.hidden = false;
-  const stream = openSseStream(`/api/chats/${encodeURIComponent(cid)}/events?after=${afterSeq || 0}`, {
+  const activity = state.chatData?.latest_activity?.id || 0;
+  const stream = openSseStream(`/api/chats/${encodeURIComponent(cid)}/events?after=${afterSeq || 0}&activity=${activity}`, {
     onState: (s) => {
       if (s === 'closed' || state.activeChatId !== cid) return;
       state.sseStatus = s;
@@ -943,8 +977,9 @@ function connectChatStream(cid, afterSeq) {
           }, 160);
         }
       }
+      if (payload.id && payload.kind !== 'delta') activityEvent(payload);
       if (payload.event_type === 'workflow_completed') notifyCompletion(cid, payload);
-      if (['workflow_status', 'workflow_result', 'workflow_tool', 'workflow_completed'].includes(payload.event_type)) {
+      if (['workflow_status', 'workflow_result', 'workflow_tool', 'workflow_completed', 'workflow_followup_error'].includes(payload.event_type)) {
         onWorkflowSseEvent(payload);
       }
       if (['supplement_delivered','liaison_accepted','liaison_uncertain'].includes(payload.event_type)) {
@@ -1029,7 +1064,6 @@ async function selectProject(pid, cid = null, prepared = null) {
   const chats = (state.projectChats.get(pid) || []).filter((c) => !c.library_deleting);
   const remembered = storage('workbench.last-chat.' + pid);
   cid = cid || chats.find((c) => c.id === remembered)?.id || chats[0]?.id || null;
-  if (cid && cid !== state.activeChatId) nativeAttempts.delete(cid);
   closePrivateDrawer();
   timelineNav.switchRoom(cid);
   state.chatStream?.close();
@@ -1061,6 +1095,7 @@ async function selectProject(pid, cid = null, prepared = null) {
   olderMessages.hidden = true;
   olderMessages.disabled = false;
   resetFilePreviewForChat(cid);
+  clearMotion();
   resetWorkflowForChat(cid);
   timelineEl.replaceChildren();
   $('live-streams').hidden = true;
@@ -1088,11 +1123,13 @@ async function selectProject(pid, cid = null, prepared = null) {
 
   const chatReady = cid && refreshChat();
   if (activate) void runSync(pid, null, true);
+  else if (pid && !prepared) void refreshProjectDetail(pid);
   await chatReady;
 }
 
 // ==================== WORKSPACE TOPBAR, ARENA STRIP & COMPOSER TARGETS ====================
 function renderWorkspaceChrome() {
+  renderRulesButton();
   const proj =
     state.projectDetails.get(state.activeProjectId) ||
     state.projects.find((p) => p.id === state.activeProjectId);
@@ -1101,7 +1138,7 @@ function renderWorkspaceChrome() {
   const runs = state.chatData?.runs || [];
   const events = state.chatData?.events || [];
   $('btn-plan-history').hidden = !chat;
-  $('btn-coordination').hidden = !chat;
+  renderCoordinationBar(state.chatData, codeWorkflowOverview());
   $('btn-find-message').hidden = !chat || state.workspaceMode !== 'chat';
 
   $('crumb-project').textContent = proj ? proj.name : '未选择项目';
@@ -1142,6 +1179,7 @@ function renderWorkspaceChrome() {
   const waitingRuns = runs.filter((r) => r.status === 'waiting_user');
   const paused = state.stageActions?.workflow_status === 'waiting_human';
   const reason = paused && state.stageActions.wait_reason;
+  const ignoredStop = reason && reason.label === listed?.ignored_attention;
   let pInfo = PHASES[chat.phase] || { label: chat.phase, tone: '', tip: '随时可插话或对单个成员下令' };
   if (approvals.length) {
     pInfo = {label:'待授权', tone:'violet', tip:'点击输入框上方的成员名称，查看原生权限请求'};
@@ -1177,7 +1215,9 @@ function renderWorkspaceChrome() {
     if (state.workspaceMode !== 'workflow') {
       if (state.workspaceMode === 'chat') btns.push(workflowPlaybackHtml(workflow));
       if ((workflow?.status || stageState?.workflow_status) === 'waiting_human') {
-        btns.push('<button type="button" class="btn btn-primary btn-sm" data-open-workflow-view>处理当前步骤</button>');
+        btns.push(ignoredStop
+          ? '<button type="button" class="btn btn-ghost btn-sm" data-open-workflow-view>查看当前步骤</button>'
+          : '<button type="button" class="btn btn-primary btn-sm" data-open-workflow-view>处理当前步骤</button>');
       }
     }
   } else if (handoffBusy) {
@@ -1272,7 +1312,14 @@ function renderWorkspaceChrome() {
     );
   }
 
-  controls.innerHTML = btns.join('');
+  controls.innerHTML = btns.join('') + attentionButton(listed);
+  const reminder = controls.querySelector('[data-toggle-attention]');
+  if (reminder) reminder.onclick = async () => {
+    reminder.disabled = true;
+    try { await toggleAttention(listed); }
+    catch (err) { toast(err.message); }
+    finally { reminder.disabled = false; }
+  };
   controls.querySelectorAll('[data-align-token]').forEach((b) => {
     b.onclick = () => {
       const action = state.stageActions?.alignment;
@@ -1323,7 +1370,7 @@ function renderWorkspaceChrome() {
       return qEv ? { run: r, seq: qEv.seq || qEv.id, seat: r.participant_id || r.actor } : null;
     })
     .filter(Boolean);
-  if (reason || active.length || waitingQuestions.length || approvals.length || handoffBusy || statusText || (pendingSupps.length && chat.phase !== 'done')) {
+  if ((reason && !ignoredStop) || active.length || waitingQuestions.length || approvals.length || handoffBusy || statusText || (pendingSupps.length && chat.phase !== 'done')) {
     runBar.hidden = false;
     const questionBadges = waitingQuestions
       .map((item) => {
@@ -1347,8 +1394,9 @@ function renderWorkspaceChrome() {
     const keepOpen = waitKey && runBar.dataset.waitKey === waitKey && runBar.querySelector('.wait-reason details[open]');
     runBar.dataset.waitKey = waitKey;
     runBar.innerHTML = `
-      ${reason ? waitReasonHtml(reason) : ''}
+      ${reason && !ignoredStop ? waitReasonHtml(reason) : ''}
       <div class="running-bar-left">
+        ${workflowTimeHtml(stageState?.timing)}
         ${reason && !active.length && !waitingQuestions.length && !approvals.length ? '' :
           `<span class="status-dot ${waitingQuestions.length || approvals.length ? 'violet' : handoffBusy || statusText || paused ? 'amber' : 'ok'} pulse"></span>`}
         ${paused && !reason && pendingSupps.length ? `<strong>${canResume ? '工作流已暂停' : '等待处理当前步骤'}</strong>` : ''}
@@ -1483,19 +1531,25 @@ $('ask-progress').onclick = () => {
   updateComposerState();
 };
 
-$('contact-seat').onchange = async (e) => {
+$('contact-seat').onchange = e => updateContact(e.target.value);
+$('contact-edit').onclick = () => {
+  const chat = state.chatData?.chat;
+  if (chat?.liaison) updateContact(chat.liaison, !chat.liaison_edit);
+};
+
+async function updateContact(seat, enabled) {
   const cid = state.activeChatId;
-  const seat = e.target.value;
   if (!cid || changingContact) return;
   const before = audienceVersion;
   changingContact = cid;
-  e.target.disabled = true;
+  $('contact-seat').disabled = true;
   updateSendButton();
   try {
-    await api.coordination(cid, {action:'liaison', seat});
+    await api.coordination(cid, enabled === undefined ?
+      {action:'liaison', seat} : {action:'liaison_edit', seat, enabled});
     if (cid !== state.activeChatId) return;
     await refreshChat();
-    if (cid === state.activeChatId && before === audienceVersion &&
+    if (enabled === undefined && cid === state.activeChatId && before === audienceVersion &&
         (!seat || state.chatData?.chat.liaison === seat)) chooseAudience(false);
   } catch (err) {
     if (cid === state.activeChatId) toast(err.message);
@@ -1503,7 +1557,7 @@ $('contact-seat').onchange = async (e) => {
     changingContact = null;
     renderComposerControls();
   }
-};
+}
 
 function renderContactProgress() {
   if ($('contact-bar').hidden) return;
@@ -1519,7 +1573,19 @@ function renderContactProgress() {
   }
   menu.hidden = mode !== 'all' || state.composerMode !== 'soft' || !choices.length ||
     (choices.length === 1 && Boolean(state.stageActions?.resume_task_id));
-  const info = mode === 'contact' ? '群内可见 · 只发给对接人' : resumeOnSend() ? '发给全群 · 只带本条继续' :
+  const chat = state.chatData?.chat;
+  const edit = $('contact-edit');
+  const canEdit = Boolean(chat?.liaison_edit);
+  edit.hidden = mode !== 'contact' || !chat?.liaison;
+  edit.disabled = Boolean(changingContact);
+  if (edit.getAttribute('aria-pressed') !== String(canEdit)) {
+    edit.setAttribute('aria-pressed', String(canEdit));
+    edit.textContent = canEdit ? '直改已开' : '允许直改';
+  }
+  edit.title = canEdit ? '仅本群当前对接人可直接改小问题，沿用客户端权限。点击关闭，已开始的请求不受影响。' :
+    '允许本群当前对接人在对话里直接改代码，跳过工作流。更换对接人后自动关闭。';
+  const contactInfo = canEdit ? '群内可见 · 小改动可直接处理' : '群内可见 · 对接人可代你派发';
+  const info = mode === 'contact' ? contactInfo : resumeOnSend() ? '发给全群 · 只带本条继续' :
     mode === 'all' ? '本条发往全群' : mode === 'seats' ? '已点名成员' : '按输入的指令发送';
   const revision = groupStartRevision();
   const label = revision ? `全群 · 启动工作流 v${revision}` : progress || info;
@@ -1634,7 +1700,8 @@ function renderComposerControls() {
   } else if (hasTargets) {
     draftEl.placeholder = `向 ${state.composerTargets.map((id) => '@' + id).join(' ')} 公开提问…`;
   } else if (contact) {
-    draftEl.placeholder = chat?.liaison ? `和 @${chat.liaison} 商量或问进度，选「全群」派发任务…` : '先和对接人聊聊…';
+    draftEl.placeholder = chat?.liaison_edit ? `让 @${chat.liaison} 直接改个小问题，或安排团队任务…` :
+      chat?.liaison ? `和 @${chat.liaison} 商量、问进度或安排任务…` : '先和对接人聊聊…';
   } else if (state.composerMode === 'interrupt') {
     draftEl.placeholder = composerInWorkflow() ? '保存补充并暂停，稍后手动继续…' : '中断当前流程，立即按你的新意见重新讨论…';
   } else if (state.composerMode === 'note') {
@@ -1829,7 +1896,7 @@ function renderEmptyState() {
       .join('')}${seats.length > 5 ? ' +' + (seats.length - 5) : ''}</div>
     <h2>${escapeHtml(proj?.name || '项目')}</h2>
     <p>${!state.activeChatId ? '发送第一条消息，将用默认配置创建群聊。' : seats.length
-      ? '先和对接人商量，选「全群」后发送任务。' : '还没有成员参与讨论，先选择成员或在下方点名。'}</p>
+      ? '可以请对接人安排任务，也可以直接发给全群。' : '还没有成员参与讨论，先选择成员或在下方点名。'}</p>
     <div id="empty-native-notice" class="empty-sync-alert" hidden>
       <div><strong></strong>
         <div data-native-detail style="margin-top:4px;color:var(--text-secondary);white-space:pre-line"></div></div>
@@ -2203,6 +2270,10 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
     details.className = 'activity-card exec-report-card';
     const firstLine = String(event.text || '').split('\n')[0].slice(0, 92);
     const isReport = event.event_type === 'exec_report';
+    const directEdit = isReport && event.visibility === 'directed' && event.run_id;
+    const body = directEdit ? event.text.split('\n').map(path =>
+      `<a href="#" class="file-ref-link mono" data-file-path="${escapeHtml(path)}" data-run-id="${event.run_id}">${escapeHtml(path)}</a>`
+    ).join('<br>') : escapeHtml(event.text || '');
     details.innerHTML = `
       <summary>
         <span class="activity-summary-left">
@@ -2210,11 +2281,11 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
           <span class="activity-summary-text"><strong style="color:var(--text)">${isReport ? '代码变更报告' : '执行进度'}</strong> · ${escapeHtml(firstLine)}</span>
         </span>
         <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
-          ${isReport ? `<button type="button" class="link-btn" data-open-code-view>代码实现视图 →</button>` : ''}
+          ${isReport && !directEdit ? `<button type="button" class="link-btn" data-open-code-view>代码实现视图 →</button>` : ''}
           <span class="mono" style="font-size:11px;color:var(--text-muted)">${escapeHtml(time)}</span>
         </span>
       </summary>
-      <div class="activity-body">${escapeHtml(event.text || '')}</div>
+      <div class="activity-body">${body}</div>
     `;
     return details;
   }
@@ -2461,6 +2532,7 @@ function renderLiveStreams() {
     if (card._signature !== signature) {
       card._signature = signature;
       card.dataset.status = b.status;
+      card.dataset.streamSeat = b.actor;
       const label = {approval:'待授权', queued:'排队中', stopping:'停止中'}[b.status] || '当前想法';
       card.innerHTML = `
         <div class="stream-card-head">
@@ -3226,6 +3298,19 @@ document.addEventListener('click', (e) => {
     setWorkspaceMode('workflow');
     return;
   }
+  const stopSelection = e.target.closest('[data-stop-selection]');
+  if (stopSelection) {
+    e.preventDefault();
+    const cid = state.activeChatId;
+    stopSelection.disabled = true;
+    api.participantAction(cid, stopSelection.dataset.seat, 'stop', {run_id:Number(stopSelection.dataset.stopSelection)})
+      .catch(err => toast(err.message))
+      .finally(() => {
+        stopSelection.disabled = false;
+        if (cid === state.activeChatId) void refreshWorkflowRun(cid);
+      });
+    return;
+  }
   const playback = e.target.closest('[data-wf-play]');
   if (playback) {
     e.preventDefault();
@@ -3950,6 +4035,8 @@ $('composer').onsubmit = async (e) => {
       updateNotices();
       if (sent?.resumed) {
         toast(sent.status_text || '已发送本条，继续当前步骤');
+      } else if (sent?.selection_run_id) {
+        toast(`已交给 @${sent.liaison} 选择接续步骤`);
       } else if (sent?.workflow_run_id && sent.node_name) {
         toast(`已接续「${sent.node_name}」`);
       } else if (sent?.status_text) {
@@ -4017,7 +4104,7 @@ function openProjectModal(existing) {
         <h2 class="modal-title">${isEdit ? '编辑项目设置' : '新建 / 打开项目'}</h2>
         <p class="modal-sub">${
           isEdit
-            ? '修改名称、共享说明（AGENTS.md）或 MCP 清单'
+            ? '修改名称、编码公约或 MCP 清单'
             : '创建共享工作目录并同步 AGENTS.md / CLAUDE.md / .gemini/settings.json'
         }</p>
       </div>
@@ -4051,12 +4138,7 @@ function openProjectModal(existing) {
               </div>
             </div>`
       }
-      <div class="field-group">
-        <label class="ins-label" for="pm-instructions">共享说明（AGENTS.md）</label>
-        <textarea id="pm-instructions" class="textarea" rows="4" placeholder="项目背景、架构规范与测试要求…">${escapeHtml(
-          existing?.instructions ?? '',
-        )}</textarea>
-      </div>
+      ${rulesField(existing)}
       <div class="field-group">
         <div class="field-head">
           <span class="ins-label">项目 MCP 服务器</span>
@@ -4085,6 +4167,7 @@ function openProjectModal(existing) {
       const browse = dialog.querySelector('#pm-browse');
       const submit = dialog.querySelector('#pm-submit');
       const errBox = dialog.querySelector('#proj-err');
+      const ruleChanges = bindRulesField(dialog, existing);
       const purpose = () => locMode === 'path' ? 'project' : 'parent';
       const paths = { project: '', parent: '' };
       async function pickFolder() {
@@ -4105,6 +4188,7 @@ function openProjectModal(existing) {
       }
       if (browse) browse.onclick = pickFolder;
       const rows = [...mcpRows];
+      const originalRows = JSON.stringify(rows);
       const renderMcp = () => {
         const list = dialog.querySelector('#pm-mcp-list');
         if (!rows.length) {
@@ -4180,8 +4264,8 @@ function openProjectModal(existing) {
           if (isEdit) {
             const payload = {};
             if (name && name !== existing.name) payload.name = name;
-            if (instructions !== (existing.instructions ?? '')) payload.instructions = instructions;
-            if (JSON.stringify(mcpObj) !== JSON.stringify(existing.mcp_servers || {})) payload.mcp_servers = mcpObj;
+            Object.assign(payload, ruleChanges());
+            if (JSON.stringify(rows) !== originalRows) payload.mcp_servers = mcpObj;
             if (Object.keys(payload).length) {
               const updated = await api.updateProject(existing.id, payload);
               state.projectDetails.set(existing.id, updated);
@@ -4322,11 +4406,14 @@ async function openNewChatModal(pid, title = '') {
 // ==================== DATA REFRESH & BOOTSTRAP ====================
 async function refreshProjectDetail(pid) {
   if (!pid) return;
+  const original = state.projectDetails.get(pid);
   try {
     const detail = await api.getProject(pid);
+    if (state.projectDetails.get(pid) !== original) return;
     state.projectDetails.set(pid, detail);
     renderSidebarTree();
     if (pid === state.activeProjectId) {
+      renderRulesButton();
       renderInspector();
       renderEmptyState();
     }
@@ -4340,6 +4427,8 @@ async function refreshProjectsList() {
   const serial = ++sidebarSerial;
   const {projects, folders, chats} = await api.sidebar();
   if (serial !== sidebarSerial) return;
+  const selected = () => state.projectChats.get(state.activeProjectId)?.find(c => c.id === state.activeChatId);
+  const previous = selected();
   checkCompletions(chats);
   state.projects = projects;
   state.projectChats = new Map(projects.map(p => [p.id, []]));
@@ -4354,6 +4443,9 @@ async function refreshProjectsList() {
     }
   }
   renderSidebarTree();
+  const current = selected();
+  if (state.chatData && (current?.attention_key !== previous?.attention_key ||
+      current?.ignored_attention !== previous?.ignored_attention)) renderWorkspaceChrome();
 }
 
 // Coalesce concurrent requests. A refresh requested after a write must still see that write.
@@ -4383,6 +4475,11 @@ async function readChat(cid, serial) {
     if (state.activeChatId !== cid || state.readSerial !== serial) return;
     const {discussion:disc, stage_actions:stageActions, execution_trace:trace} = chatData;
     const previous = state.chatData;
+    // A send response can refresh the chat before its SSE receipt arrives. Only
+    // animate newly observed receipts, never older messages or a full reload.
+    const seen = Math.max(after, previous?.events?.at(-1)?.id || 0);
+    const receipts = chatData.after ? chatData.events.filter(e => e.id > seen &&
+      ['liaison_accepted', 'supplement_delivered', 'agent_request', 'agent_reply'].includes(e.event_type)) : [];
     if (chatData.after) chatData.history_before = previous?.history_before;
     olderMessages.hidden = !chatData.history_before;
     chatData.events = mergeChatEvents(previous?.events || [], chatData, after);
@@ -4396,18 +4493,6 @@ async function readChat(cid, serial) {
     state.executionTrace = trace;
     state.pauseState = chatData.chat?.pause_state || trace?.pause_state || 'idle';
     const chat = chatData.chat;
-    if (chat.native_index_title === chat.title) nativeAttempts.delete(cid);
-    if (chat.native_index_title !== chat.title && nativeAttempts.get(cid) !== chat.title
-        && !getActiveRuns(chatData.runs || []).length) {
-      nativeAttempts.set(cid, chat.title);
-      void api.syncNativeChat(cid, true).then((report) => {
-        const error = nativeErrors(report, nextSeats());
-        if (error && state.activeChatId === cid) toast('部分原生会话待同步：' + error);
-      }).catch((err) => {
-        if (err.status === 409) nativeAttempts.delete(cid);
-        else if (state.activeChatId === cid) toast(err.message);
-      });
-    }
     state.discussion = disc;
     if (!state.chatStream) connectChatStream(cid, chatData.cursor);
     else state.chatStream.updateCursor(chatData.cursor);
@@ -4437,6 +4522,7 @@ async function readChat(cid, serial) {
     renderCodeWorkspace();
     renderInspector();
     if (state.workspaceMode === 'workflow') renderWorkflowWorkspace({ fromPoll: true });
+    receipts.forEach(activityEvent);
     if (
       (chat.phase === 'workflow' || stageActions?.phase === 'workflow') &&
       (!getActiveWorkflowRun() || state.sseStatus !== 'live')
@@ -4478,6 +4564,7 @@ async function reconnect() {
 
 async function bootstrap() {
   syncThemeIcon();
+  initActivityMotion();
   if (storage('workbench.sidebar-collapsed') === '1' && window.innerWidth > 840) {
     document.body.classList.add('sidebar-collapsed');
   }
@@ -4510,7 +4597,7 @@ async function bootstrap() {
       if (state.view === 'hub') renderHub();
     },
     onRefreshProject: () => refreshProjectsList(),
-    onEditProject: (proj) => openProjectModal(proj),
+    onEditProject: () => editCurrentProject(),
     onEditAgent: openRegisteredAgent,
     onOpenHub: (tab) => setView('hub', tab),
     onOpenSkills: () => void openSkillsModal(),
@@ -4544,6 +4631,7 @@ async function bootstrap() {
     onJumpToMessage: jumpToMessage,
     onLeaveChat: timelineNav.remember,
     onModeChanged: (mode) => {
+      clearMotion();
       if (mode !== 'chat') timelineNav.close();
       renderWorkspaceChrome();
       if (mode === 'chat') refreshReadingPosition();

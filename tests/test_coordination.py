@@ -53,6 +53,9 @@ class CoordinationTests(FrameworkFixture, unittest.TestCase):
         self.send("找人确认", targets=["gpt"])
         self.wait(lambda snap: len(self.calls) >= 3 and snap["runs"][-1]["status"] == "completed")
         self.assertEqual([a for a, _ in self.calls], ["gpt","claude","gpt"])
+        self.assertIn("仅受阻时用 wait=true", self.calls[0][1])
+        self.assertIn("正文将自动回传", self.calls[1][1])
+        self.assertNotIn("wait=true", self.calls[1][1])
         self.assertIn("单测覆盖 8 个用例", self.calls[2][1])
         self.assertEqual(self.api("GET", "/coordination")["requests"][0]["status"], "answered")
 

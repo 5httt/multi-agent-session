@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 
 from backend.agents import drivers, model_providers as api
 from backend.agents.native_turns import AcpSession, JsonLines, RpcError, RpcProcess
-from backend.agents import skill_reader
+from backend.agents import native_modes, skill_reader
 from backend.room_context import WRITE_ROLES
 
 
@@ -181,7 +181,8 @@ def cli_event(adapter, event, turn):
         elif event["type"] == "tool_use":
             state = part.get("state", {})
             metadata = state.get("metadata") or {}
-            turn.tool(part.get("tool"), state.get("status", "pending"), call_id=part.get("callID"),
+            turn.tool(part.get("tool"), state.get("status", "pending"),
+                      call_id=part.get("callID") or part.get("id") or part.get("partID"),
                       inputs=state.get("input"), output=state.get("output") or state.get("error"),
                       exit_code=metadata.get("exit"), local_read=drivers.file_read_tool(part.get("tool")))
         elif event["type"] == "error":
@@ -252,29 +253,49 @@ def _pi_rpc(command, cwd, env, turn, native, prompt, notify, cancel):
                 return turn.text, native
 
 
+def _pi_flags(permissions):
+    flags = []
+    if mode := permissions.get("mode"):
+        if mode not in native_modes.PI_TOOLS:
+            raise ValueError("Pi 工具权限无效，请重新选择")
+        tools = native_modes.PI_TOOLS[mode][1]
+        # Pi keeps MCP tools even with a built-in allowlist. Extensions may
+        # also register their own tools after the session has started.
+        flags.extend(["--no-extensions", "--no-mcp"])
+        flags.extend(["--tools", tools] if tools else ["--no-tools"])
+    if trust := permissions.get("trust"):
+        flags.append({"ignore": "--no-approve", "trust": "--approve"}[trust])
+    if permissions.get("skills") == "off":
+        flags.append("--no-skills")
+    if permissions.get("context_files") == "off":
+        flags.append("--no-context-files")
+    return flags
+
+
 def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_env=None):
     command = list(source["command"])
+    env = pi_env if pi_env is not None else {**os.environ, **options.get("process_env", {})}
     prompt, native = packet["prompt"], packet["session_id"]
     adapter = source.get("adapter", "json")
+    permissions = options.get("native_permissions") or {}
     structured = adapter in ("opencode", "qwen", "pi")
     turn = drivers.Turn("claude" if adapter == "qwen" else adapter, role, cwd, callback,
                         workflow=bool(options.get("workflow_step"))) if structured else None
     if adapter == "opencode":
-        command += [
-            "run",
-            "--format",
-            "json",
-            *(["--session", native] if native else []),
-            *(["--model", options["model"]] if options.get("model") else []),
-            *(["--variant", options["effort"]] if options.get("effort") not in (None, "auto") else []),
-            prompt,
-        ]
+        from backend.agents import opencode
+        command = opencode.command(command, env, options, native)
     elif adapter == "aider":
+        editable = role in WRITE_ROLES or (role == "direct" and options.get("liaison_edit"))
+        if directory := options.get("session_dir"):
+            env.update(AIDER_CHAT_HISTORY_FILE=os.path.join(directory, "chat.history.md"),
+                       AIDER_INPUT_HISTORY_FILE=os.path.join(directory, "input.history"))
         command += [
             "--no-auto-commits",
             "--no-gitignore",
             "--chat-mode",
-            "code" if role in WRITE_ROLES else "ask",
+            "code" if editable and permissions.get("mode") != "ask" else "ask",
+            *(["--no-auto-lint"] if permissions.get("lint") == "off" else []),
+            *(["--no-suggest-shell-commands"] if permissions.get("shell_suggestions") == "off" else []),
             *(["--model", options["model"]] if options.get("model") else []),
             "--message",
             prompt,
@@ -283,8 +304,11 @@ def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_en
         native = str(uuid.UUID(native)) if native else str(uuid.uuid4())
         rpc = bool(getattr(callback, "steering", None))
         command += (["--mode", "rpc"] if rpc else ["--print", "--mode", "json"]) + ["--session-id", native]
+        command += _pi_flags(permissions)
         if pi_env is not None:
             command += ["--provider", "workbench"]
+        elif options.get("session_dir"):
+            env["PI_CODING_AGENT_SESSION_DIR"] = options["session_dir"]
         if model := options.get("model"):
             if os.name == "nt" and command[0].lower().endswith((".cmd", ".bat")) and not re.fullmatch(r"[\w./:@+-]+", model):
                 raise ValueError("Pi 的 Windows 批处理入口无法传递该模型名")
@@ -292,9 +316,14 @@ def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_en
         if options.get("effort") in ("off", "minimal", "low", "medium", "high", "xhigh", "max"):
             command += ["--thinking", options["effort"]]
         if rpc:
-            env = pi_env if pi_env is not None else {**os.environ, **options.get("process_env", {})}
             return _pi_rpc(command, cwd, env, turn, native, prompt, callback, cancel)
     elif adapter == "qwen":
+        if directory := options.get("session_dir"):
+            env["QWEN_RUNTIME_DIR"] = directory
+        if mode := permissions.get("mode"):
+            if mode not in native_modes.MODES["qwen"]:
+                raise ValueError("Qwen Code 审批模式无效，请重新选择")
+            command += ["--approval-mode", mode]
         command += [
             "--output-format",
             "stream-json",
@@ -306,7 +335,7 @@ def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_en
     proc = subprocess.Popen(
         command,
         cwd=cwd,
-        env=pi_env if pi_env is not None else {**os.environ, **options.get("process_env", {})},
+        env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -351,7 +380,7 @@ def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_en
         callback("process_started", {"pid": proc.pid, "tree": tree})
         threading.Thread(target=reader, daemon=True).start()
         try:
-            if adapter in ("json", "text", "pi"):
+            if adapter in ("json", "text", "pi", "opencode"):
                 if adapter == "json":
                     send(packet)
                 else:

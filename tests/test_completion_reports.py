@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime
 
 from backend.workbench import ApiError
 from tests import test_workflows as canvas
@@ -20,9 +21,47 @@ class CompletionReports(FrameworkFixture, unittest.TestCase):
 
     def run_turn(self, actor, role, prompt, native, cwd, callback, cancel, **options):
         self.calls.append((actor, role, prompt))
+        if role == "direct":
+            return '[[WORKFLOW_RESULT {"edge_id":"write","reason":"继续修改实现"}]]', native or actor
         if role == "single":
             return '实现了订单查询\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', native or "build"
         return approved(actor + " 已核对接口", remaining=["低优先级样式调整"]), native or actor
+
+    def test_workflow_clock_uses_the_trigger_message_and_stops_at_each_delivery(self):
+        self.use_http()
+        self.api("PATCH", "/discussion", dict(manual_approval=True))
+        self.save(canvas.graph())
+        first = self.send("订单列表增加 CSV 导出")
+        run = {"id": first["workflow_run_id"]}
+        delivery = self.done(run)["completion"]
+        # Older reports have no embedded timing. Use stable event timestamps, not
+        # the chat creation time, a referenced document or a worker's first tool.
+        with self.service.tx() as db:
+            db.execute("UPDATE events SET created_at='2026-12-25T07:53:35.193Z' WHERE id=?", (first["seq"],))
+            db.execute("UPDATE events SET created_at='2026-12-25T08:19:16.193Z' WHERE id=?", (delivery["id"],))
+        timing = self.state(run)["completion"]["timing"]
+        self.assertEqual(timing["finished_ms"] - timing["started_ms"], 1541000)
+        followup = self.send("继续修改")
+        # The previous delivery remains completed until the liaison chooses a step.
+        self.wait(lambda s: any(r["id"] == followup["selection_run_id"] and r["status"] == "completed"
+                                for r in s["runs"]))
+        again = self.done(run)
+        self.assertNotEqual(again["completion"]["id"], delivery["id"])
+        self.assertEqual(again["timing"], again["completion"]["timing"])
+        events = {e["id"]: e for e in self.api("GET", "/view")["events"]}
+        sent = datetime.fromisoformat(events[followup["seq"]]["created_at"].replace("Z", "+00:00"))
+        self.assertEqual(again["timing"]["started_ms"], round(sent.timestamp() * 1000))
+        self.assertEqual(events[delivery["id"]]["timing"], timing)
+        self.assertEqual(events[again["completion"]["id"]]["timing"], again["timing"])
+        self.assertEqual(self.api("GET", "/completion-reports/" + str(delivery["id"]))["report"]["timing"], timing)
+        self.assertEqual(followup["workflow_run_id"], run["id"])
+        reports = self.api("GET", "/completion-reports")["reports"]
+        self.assertEqual([r["timing"] for r in reports], [again["timing"], timing])
+        restart = self.api("POST", "/workflow/runs", dict(request_id="fresh-clock", restart_from=run["id"],
+                                                           entry_id=again["current_entry_id"]))
+        created = datetime.fromisoformat(restart["created_at"] + "+00:00")
+        self.assertEqual(restart["timing"], {"started_ms": round(created.timestamp() * 1000)})
+        self.assertEqual(self.done(restart)["timing"]["started_ms"], restart["timing"]["started_ms"])
 
     def test_every_completion_has_attributed_report_and_idempotent_history(self):
         self.use_http()

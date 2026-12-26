@@ -231,7 +231,7 @@ class WorkflowAssets:
             raise ApiError(409, "已保存工作流版本已经变化")
         prior = self.w.draft(db, room["id"])
         if revision(data.get("revision")) != prior["revision"]:
-            raise ApiError(409, "草稿已被修改，请刷新后载入")
+            raise ApiError(409, "本群默认流程已被修改，请刷新后载入")
         graph = value["graph"]
         graph["source_workflow_id"] = value["id"]
         valid = [row[0] for row in db.execute(

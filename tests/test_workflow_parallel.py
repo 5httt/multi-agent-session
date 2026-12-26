@@ -43,13 +43,46 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         return self.api("POST", f"/workflow/runs/{wid}/actions",
                         dict(action=action, request_id=uuid.uuid4().hex, entry_id=self.state(wid)["current_entry_id"], **options))
 
+    def test_worktree_prompts_split_unassigned_files_in_active_seat_order(self):
+        self.node.update(agents=["gemini", "gpt", "claude"], agent_overrides={"gpt": {"task": " "}},
+                         task="遵守上游约定的 A/B 分工")
+        prompts = {}
+
+        def run(actor, role, prompt, native, cwd, *args, **opts):
+            prompts[actor] = prompt
+            (cwd / actor).write_text(actor)
+            return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+
+        self.service.runner = run
+        self.until(self.start(), "completed")
+        for index, seat in enumerate(self.node["agents"], 1):
+            prompt = prompts[seat]
+            self.assertIn(f"你是第 {index}/3 席 @{seat}", prompt)
+            self.assertIn("1. @gemini · 主实现与共享接口", prompt)
+            self.assertIn("2. @gpt · 独立验收用例和复测", prompt)
+            self.assertIn("3. @claude · 文档", prompt)
+            self.assertIn("遵守上游约定的 A/B 分工", prompt)
+            self.assertIn("仅在没有明确分工时", prompt)
+            self.assertIn("看不到其他席位的改动", prompt)
+            self.assertIn("不要修改同一文件", prompt)
+            self.assertIn("合并后联调", prompt)
+
+    def test_worktree_role_cards_do_not_leak_or_trigger_default_assignments(self):
+        self.node["agent_overrides"] = {"gpt": {"role_card": "仅本人可见"}}
+        brief = self.service.workflows.worktree_brief(self.node, {"gpt": {}, "claude": {}}, "claude")
+        self.assertIn("你是第 2/2 席 @claude", brief)
+        self.assertNotIn("仅本人可见", brief)
+        self.assertNotIn("默认分工", brief)
+
     def test_merge_only_waits_for_actual_workers_after_exclusion(self):
         self.node.update(agents=["gpt", "claude", "gemini"], exclude_previous_writer=True)
         self.graph["nodes"].append(dict(id="first", module="implement", agents=["gpt"]))
         self.graph["edges"][0]["target"] = "first"
         self.graph["edges"].append(dict(id="assign", source="first", target="build", outcome="completed"))
 
+        prompts = {}
         def turn(actor, role, prompt, native, cwd, *args, **opts):
+            prompts[actor] = prompt
             if role == "worktree":
                 (cwd / f"{actor}.txt").write_text(actor, "utf8")
             return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
@@ -59,6 +92,11 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.wait(lambda _: len(self.state(wid)["entries"][-1]["votes"]) == 2)
         run = self.state(wid)
         self.assertEqual(run["entries"][-1]["members"], ["claude", "gemini"])
+        self.assertIn("你是第 1/2 席 @claude", prompts["claude"])
+        self.assertIn("1. @claude · 实现页面", prompts["gemini"])
+        self.assertNotIn("实现服务", prompts["gemini"])
+        self.assertNotIn("默认分工", prompts["gemini"])
+        self.assertNotIn("并行分工", prompts["gpt"])
         self.assertEqual(run["status"], "completed")
         self.assertTrue(run["entries"][-1]["merge_commit"])
 
@@ -154,6 +192,8 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
             self.assertEqual((self.project / actor).read_text(), actor)
 
     def test_two_native_workers_overlap_and_publish_one_combined_result(self):
+        self.node["agent_overrides"]["gpt"]["role_card"] = "仅服务席可见"
+        self.node["agent_overrides"]["claude"]["role_card"] = "仅页面席可见"
         self.graph["nodes"].insert(-1, dict(id="review", module="review", agents=["claude", "gemini", "gpt"],
                                             route_agent="gemini", exclude_previous_writer=True, pause_outputs=["changes_requested"]))
         self.graph["edges"][1]["target"] = "review"
@@ -166,7 +206,8 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         def run(actor, role, prompt, native, cwd, callback, cancel, **opts):
             if role == "review":
                 reviews.append((actor, cwd, prompt))
-                vote = json.dumps(dict(outcome="approved", completion=review_details()))
+                vote = json.dumps(dict(outcome="completed") if "本次只交回执" in prompt
+                                  else dict(outcome="approved", completion=review_details()))
                 return f'核对完成\n[[WORKFLOW_RESULT {vote}]]', str(uuid.uuid4())
             dirs[actor], prompts[actor] = cwd, prompt
             self.assertNotIn("workflow_policy", opts["settings"])
@@ -189,14 +230,26 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(len(repeated["entries"][0]["tasks"]), 2)
         self.assertIn("实现服务", prompts["gpt"])
         self.assertIn("实现页面", prompts["claude"])
+        self.assertIn("2. @claude · 实现页面", prompts["gpt"])
+        self.assertIn("1. @gpt · 实现服务", prompts["claude"])
+        self.assertIn("仅服务席可见", prompts["gpt"])
+        self.assertNotIn("仅页面席可见", prompts["gpt"])
+        self.assertNotIn("仅服务席可见", prompts["claude"])
+        self.assertNotIn("默认分工", prompts["gpt"])
         release.set()
         state = self.until(wid, "completed")
         entry, review = state["entries"]
-        self.assertEqual(review["members"], ["gemini"])
-        self.assertEqual(len(reviews), 1)
-        self.assertEqual(reviews[0][:2], ("gemini", self.project))
-        self.assertIn("gpt 已完成", reviews[0][2])
-        self.assertIn("claude 已完成", reviews[0][2])
+        self.assertEqual(review["members"], ["claude", "gpt", "gemini"])
+        self.assertEqual([r[:2] for r in reviews], [(pid, self.project) for pid in review["members"]])
+        for actor, _, prompt in reviews:
+            self.assertIn("优先交叉审查", prompt)
+            self.assertIn("@gpt · 实现服务", prompt)
+            self.assertIn("@claude · 实现页面", prompt)
+            self.assertNotIn("仅页面席可见", prompt)
+            self.assertNotIn("仅服务席可见", prompt)
+            self.assertNotIn("并行分工", prompt)
+        self.assertIn("gpt 已完成", reviews[-1][2])
+        self.assertIn("claude 已完成", reviews[-1][2])
         self.assertEqual(entry["merge_commit"], worktree_runs.head(Path(entry["merge_worktree"])))
         self.assertEqual(worktree_runs.head(self.project), self.baseline)
         self.assertEqual([v["agent"] for v in entry["votes"]], ["gpt", "claude"])
@@ -215,6 +268,9 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
             if actor == "gemini":
                 self.assertEqual((cwd / "partial.txt").read_text(), "preserve")
                 self.assertIn("实现服务", prompt)
+                self.assertIn("你是第 1/2 席 @gemini", prompt)
+                self.assertIn("接替 @gpt", prompt)
+                self.assertIn("2. @claude · 实现页面", prompt)
             (cwd / (actor + ".txt")).write_text(actor)
             return actor + '\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
         self.service.runner = run
@@ -280,6 +336,32 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertIn("席位", reason["message"])
         self.assertEqual(reason["task_id"], self.api("GET", "/stage-actions")["resume_task_id"])
 
+    def test_merge_only_requires_resolution_and_keeps_the_step_paused(self):
+        def run(actor, role, prompt, native, cwd, *args, **opts):
+            self.calls.append(actor)
+            (cwd / "base.txt").write_text(actor)
+            return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+        self.service.runner = run
+        wid = self.start()
+        entry, = self.until(wid, "waiting_human")["entries"]
+        with self.assertRaisesRegex(ApiError, "base.txt"):
+            self.action(wid, "merge_only")
+        self.assertIsNone(self.state(wid)["entries"][0]["merge_commit"])
+        staging = Path(entry["merge_worktree"])
+        (staging / "base.txt").write_text("resolved")
+        worktree_runs.commit(staging)
+        self.action(wid, "merge_only")
+        paused = self.state(wid)
+        self.assertEqual(paused["status"], "waiting_human")
+        self.assertEqual(paused["wait_reason"]["code"], "merged_paused")
+        self.assertEqual(paused["entries"][0]["merge_commit"], worktree_runs.head(staging))
+        self.assertEqual((self.project / "base.txt").read_text(), "resolved")
+        with self.assertRaisesRegex(ApiError, "已合并"):
+            self.action(wid, "merge_only")
+        self.action(wid, "resume")
+        self.until(wid, "completed")
+        self.assertCountEqual(self.calls, ["gpt", "claude"])
+
     def test_merge_conflict_survives_restart_and_retries_only_the_merge(self):
         self.node.pop("agent_overrides")
         def run(actor, role, prompt, native, cwd, callback, cancel, **opts):
@@ -291,8 +373,13 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         before = self.until(wid, "waiting_human")
         self.assertIn("合并", before["error"])
         self.assertEqual(before["wait_reason"]["code"], "merge_failed")
+        for expected in ("@gpt", "@claude", "base.txt"):
+            self.assertIn(expected, before["error"])
+        self.assertNotIn("工作树已保留，可处理后重试合并", before["error"])
         self.assertEqual(worktree_runs.head(self.project), self.baseline)
         entry, = before["entries"]
+        self.action(wid, "retry")
+        self.assertEqual(self.until(wid, "waiting_human")["error"], before["error"])
         staging = Path(entry["merge_worktree"])
         (staging / "base.txt").write_text("resolved")
         worktree_runs.commit(staging)

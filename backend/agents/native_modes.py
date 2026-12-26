@@ -2,7 +2,7 @@
 
 import json
 
-from backend.agents import antigravity
+from backend.agents import antigravity, opencode
 from backend.workbench import ApiError, fields
 
 
@@ -16,10 +16,58 @@ MODES = {
 }
 APPROVALS = {"untrusted": "仅信任已知命令", "on-request": "按需询问", "never": "不申请提升权限"}
 REVIEWERS = {"user": "由我审批", "auto_review": "由 Codex 自动审查"}
-LABELS = {"codex": "Codex", "claude": "Claude Code", "gemini": "Gemini CLI", "antigravity": "Antigravity"}
+LABELS = {"codex": "Codex", "claude": "Claude Code", "gemini": "Gemini CLI", "antigravity": "Antigravity",
+          "pi": "Pi", "opencode": "OpenCode", "aider": "Aider", "qwen": "Qwen Code"}
+TERMINALS = ("pi", "opencode", "qwen", "aider")
+TOGGLE = {"off": "关闭", "default": "按客户端设置"}
+PI_TOOLS = {
+    "no-tools": ("纯对话 · 关闭工具", ""),
+    "read-only": ("只读 · 读取和搜索", "read,grep,find,ls"),
+    "edit": ("可编辑 · 关闭终端", "read,grep,find,ls,edit,write"),
+    "edit-shell": ("可编辑并执行终端命令", "read,grep,find,ls,edit,write,bash,powershell"),
+}
+MODES.update({
+    "pi": {key: value[0] for key, value in PI_TOOLS.items()},
+    "opencode": opencode.MODES,
+    "qwen": {"plan": "计划 · 仅分析", "default": "常规确认", "auto-edit": "自动接受编辑",
+             "auto": "由客户端评估操作风险"},
+    "aider": {"ask": "问答 · 不编辑", "code": "编码 · 写入步骤或已授权的对接人可编辑"},
+})
+
+
+def terminal_options(client):
+    if client in ("codex", "claude"):
+        hint = ("Fast 可能消耗更多额度或产生额外费用，实际速度取决于账号和模型支持。"
+                "未确认模型支持时按标准速度运行。推理档位不变。" if client == "codex" else
+                "开启 Fast 可能切换模型并产生额外费用，实际是否生效取决于 Claude Code 版本、账号和模型支持。")
+        return dict(controls=[dict(key="service_tier", label="Fast 模式",
+                                   choices={"fast": "Fast · 快速", "standard": "标准 · 关闭 Fast"}, hint=hint)])
+    if client == "pi":
+        return dict(mode_label="工具权限", mode_hint="指定工具范围时关闭自动加载的扩展和 MCP。只读仍可读取项目外文件。",
+                    controls=[
+                        dict(key="trust", label="项目文件信任", choices={"ignore": "忽略项目配置", "trust": "信任项目配置"},
+                             hint="对应 --no-approve / --approve。只影响本次 Pi 进程，信任前请核对项目来源。"),
+                        dict(key="skills", label="Pi 技能发现", choices=TOGGLE, hint="关闭后传入 --no-skills。"),
+                        dict(key="context_files", label="Pi 自动读取项目公约", choices=TOGGLE,
+                             hint="--no-context-files 只影响 Pi 自行加载的文件，工作台附带的公约仍按原设置发送。"),
+                    ])
+    if client == "opencode":
+        return dict(mode_label="工具权限", mode_hint="仅调节原生编辑与终端工具。扩展与 MCP 遵循各自配置。单独指定权限时默认使用 Build。",
+                    controls=[dict(key="agent", label="运行角色", choices=opencode.AGENTS,
+                                   hint="对应 --agent。Plan 禁用编辑工具，需要修改文件时使用 Build。")])
+    if client == "qwen":
+        return dict(mode_label="工具审批模式", mode_hint="对应 --approval-mode。非交互执行时，需要确认的操作可能被客户端拒绝。", controls=[])
+    if client == "aider":
+        return dict(mode_label="对话模式", mode_hint="对应 --chat-mode。讨论和审查使用问答模式，始终关闭自动提交。",
+                    controls=[dict(key="lint", label="自动代码检查", choices=TOGGLE, hint="关闭后传入 --no-auto-lint。"),
+                              dict(key="shell_suggestions", label="终端命令建议", choices=TOGGLE,
+                                   hint="关闭后传入 --no-suggest-shell-commands。")])
+    return {}
 
 
 def client_id(src):
+    if src["kind"] == "custom_cli" and src.get("adapter") in TERMINALS:
+        return src["adapter"]
     if src["kind"] == "acp":
         return "acp:" + src["agent_id"]
     if src["kind"] not in ("cli", "local_profile") and not src.get("borrow_runner"):
@@ -42,7 +90,10 @@ def effective(db, room, pid, src):
     if not client:
         return {}
     project, seat = layers(db, room, pid, src, client)
-    return {**project, **seat}
+    values = {**project, **seat}
+    if src.get("borrow_runner"):
+        values.pop("service_tier", None)
+    return values
 
 
 def settings(db, room, pid, src, patch=None):
@@ -53,16 +104,19 @@ def settings(db, room, pid, src, patch=None):
         modes = json.loads(row[0]) if row else {}
     approvals = APPROVALS if client == "codex" else {}
     reviewers = REVIEWERS if client == "codex" else {}
+    terminal = terminal_options(client) if not src.get("borrow_runner") else {}
+    options = dict(mode=modes, approval=approvals, reviewer=reviewers)
+    options.update({control["key"]: control["choices"] for control in terminal.get("controls", ())})
     project, seat = layers(db, room, pid, src, client)
     if patch is not None:
-        fields(patch, ("client", "agent_id", "scope", "mode", "approval", "reviewer"))
+        fields(patch, ("client", "agent_id", "scope", *options))
         if not client or client != patch.get("client") or patch.get("agent_id", aid) != aid:
             raise ApiError(409, "原生客户端已变化或不支持调节权限，请刷新席位")
         scope = patch.get("scope")
-        if scope not in ("project", "seat") or not (patch.keys() & {"mode", "approval", "reviewer"}):
+        if scope not in ("project", "seat") or not (patch.keys() & options.keys()):
             raise ApiError(400, "请选择修改范围和原生权限选项")
         override = project if scope == "project" else seat
-        for key, choices in (("mode", modes), ("approval", approvals), ("reviewer", reviewers)):
+        for key, choices in options.items():
             if key not in patch:
                 continue
             value = patch[key]
@@ -78,5 +132,8 @@ def settings(db, room, pid, src, patch=None):
         else:
             db.execute("INSERT OR REPLACE INTO seat_native_permissions VALUES(?,?,?,?)",
                        (room["id"], pid, client, json.dumps(override)))
+    if src.get("borrow_runner"):
+        for layer in (project, seat):
+            layer.pop("service_tier", None)
     return dict(client=client, agent_id=aid, label=LABELS.get(client, aid), modes=modes, approvals=approvals, reviewers=reviewers,
-                project=project, seat=seat, effective={**project, **seat})
+                project=project, seat=seat, effective={**project, **seat}, **terminal)

@@ -45,7 +45,45 @@ class CodexThread(RpcProcess):
         if info.get("model"):
             notify("model", info["model"])
         self.effort = settings.get("native_effort")
+        self.service_tier = None
+        speed = None if settings.get("borrow_url") else permissions.get("service_tier")
+        if speed == "standard":
+            self.service_tier = "default"
+        elif speed == "fast":
+            model = info.get("model") or settings.get("model")
+            self.service_tier = self.fast_tier(model, info.get("modelProvider"))
+            if not self.service_tier:
+                self.service_tier = "default"
+                notify("progress", "Codex 未确认当前模型支持 Fast，本轮使用标准速度。")
         self.token_total = None
+
+    def fast_tier(self, model, provider):
+        """Use this account's resolved model, never infer Fast support from its name."""
+        if not model:
+            return None
+        params = {"includeHidden": True}
+        if provider:
+            params["modelProvider"] = provider
+        seen = set()
+        while True:
+            try:
+                page = self.call("model/list", params)
+            except RpcError:
+                return None
+            for entry in page.get("data") or ():
+                if model not in (entry.get("model"), entry.get("id")):
+                    continue
+                for tier in entry.get("serviceTiers") or ():
+                    if tier.get("id") in ("priority", "fast"):
+                        return tier["id"]
+                if "fast" in (entry.get("additionalSpeedTiers") or ()):
+                    return "priority"
+                return None
+            cursor = page.get("nextCursor")
+            if not cursor or cursor in seen:
+                return None
+            seen.add(cursor)
+            params["cursor"] = cursor
 
     def resume(self, params):
         # Only retry an explicit refusal to open this thread, before turn/start.
@@ -122,6 +160,9 @@ class CodexThread(RpcProcess):
         self.items.clear()
         if self.effort:
             params["effort"] = self.effort
+        # serviceTier would persist on the thread after the user clears the override.
+        if self.service_tier:
+            params["serviceTierForTurn"] = self.service_tier
         early = []
         turn_id = self.call("turn/start", params, event=early.append, sent=notify)["turn"]["id"]
         self.turn_id = turn_id

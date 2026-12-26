@@ -1,6 +1,9 @@
 'use strict';
 
 import { api } from './api.js';
+import { nodeActivity, observeWorkflow, paintWorkflowMotion } from './activity_motion.js';
+import { bindStartRules } from './project_rules.js';
+import { workflowTimeHtml } from './completion.js';
 import { openNativePermissions } from './native_permissions.js';
 import { bindRoundLimit, roundLimitField } from './round_limit.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
@@ -564,6 +567,15 @@ export function autoLayoutGraph(graph, { clearWaypoints = false } = {}) {
     }
   }
 
+  // A step reached only via a return branch belongs below the main path.
+  // Its exit goes back upstream and must not move that upstream column.
+  const branches = new Set();
+  for (const e of edges) {
+    if (isLoopEdge(e) && col.has(e.source) && byId.has(e.target) && !col.has(e.target)) {
+      branches.add(e.target);
+      col.set(e.target, col.get(e.source) + 1);
+    }
+  }
   // Place any disconnected nodes neatly after existing columns
   let maxCol = Math.max(0, ...col.values());
   for (const n of nodes) {
@@ -591,16 +603,17 @@ export function autoLayoutGraph(graph, { clearWaypoints = false } = {}) {
   let curX = 56;
   const centerY = 200;
   for (const c of sortedCols) {
-    const list = columns.get(c);
+    const list = columns.get(c).sort((a,b) => Number(branches.has(a.id)) - Number(branches.has(b.id)));
     const colW = list.some((n) => (n.kind || 'step') === 'step') ? STEP_W : TERM_SIZE;
     const totalH =
       list.reduce((sum, n) => sum + ((n.kind || 'step') === 'step' ? STEP_H : TERM_SIZE), 0) +
       Math.max(0, list.length - 1) * ROW_GAP;
-    let curY = Math.round((centerY - totalH / 2) / 10) * 10;
+    let curY = Math.max(40, Math.round((centerY - totalH / 2) / 10) * 10);
     for (const n of list) {
       const isStep = (n.kind || 'step') === 'step';
       const nw = isStep ? STEP_W : TERM_SIZE;
       const nh = isStep ? STEP_H : TERM_SIZE;
+      if (branches.has(n.id)) curY = Math.max(curY, centerY + 155);
       n.position = {
         x: Math.round((curX + (colW - nw) / 2) / 10) * 10,
         y: Math.max(40, Math.round(curY / 10) * 10),
@@ -616,9 +629,14 @@ export function autoLayoutGraph(graph, { clearWaypoints = false } = {}) {
       const src = byId.get(e.source);
       const dst = e.target ? byId.get(e.target) : null;
       if (src && dst) {
-        const isLoop = isLoopEdge(e) || (dst.position?.x ?? 0) < (src.position?.x ?? 0);
-        e.source_handle = isLoop ? 'bottom' : 'right';
-        e.target_handle = isLoop ? 'bottom' : 'left';
+        const returning = dst.position.x < src.position.x || isLoopEdge(e);
+        const side = e.outcome === 'stage_passed' ? 'top' : 'bottom';
+        e.source_handle = branches.has(src.id) ? 'left' : returning ? side : 'right';
+        e.target_handle = returning ? side : 'left';
+        if (branches.has(dst.id)) {
+          e.source_handle = e.outcome === 'stage_passed' ? 'right' : 'bottom';
+          e.target_handle = 'left';
+        }
       }
     }
   }
@@ -661,7 +679,6 @@ export function buildStarterGraph(template = 'implement_review', participants = 
               name: '代码审查',
               agents: uniq([s2]),
               inputs: ['implement'],
-              exclude_previous_writer: true,
             },
             { id: 'end', kind: 'end', name: '结束' },
           ],
@@ -737,18 +754,41 @@ function chooseDefaultHandles(s, t, isLoop) {
   return dx >= 0 ? { sh: 'right', th: 'left' } : { sh: 'left', th: 'right' };
 }
 
-export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = [], loopIndex) {
+// Keep arrowheads normal to their cards and labels on the longest straight segment.
+function elbowPath(points, isLoop) {
+  const first = points[0];
+  let d = `M ${first.x} ${first.y}`, longest = -1, mx, my;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i-1], b = points[i], c = points[i+1];
+    const length = Math.hypot(b.x-a.x,b.y-a.y);
+    if (length > longest) {
+      longest = length;
+      mx = (a.x + b.x) / 2;
+      my = (a.y + b.y) / 2;
+    }
+    if (!c || !length) {
+      d += ` L ${b.x} ${b.y}`;
+      continue;
+    }
+    const r = Math.min(14, length/2, Math.hypot(c.x-b.x,c.y-b.y)/2);
+    d += ` L ${b.x+Math.sign(a.x-b.x)*r} ${b.y+Math.sign(a.y-b.y)*r}` +
+         ` Q ${b.x} ${b.y} ${b.x+Math.sign(c.x-b.x)*r} ${b.y+Math.sign(c.y-b.y)*r}`;
+  }
+  return {d, mx, my, isLoop, isPause:false, points};
+}
+
+export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = [], loopIndex, ports = {}) {
   const s = nodeBoxMetrics(srcNode);
 
   if (!dstNode) {
     const sh = edge.source_handle || 'bottom';
-    const p1 = s.handles[sh] || s.handles.bottom;
+    const p1 = ports.start || s.handles[sh] || s.handles.bottom;
     const x2 = p1.x + p1.nx * 74;
     const y2 = p1.y + p1.ny * 54;
     return {
       d: `M ${p1.x} ${p1.y} L ${x2} ${y2}`,
-      mx: (p1.x + x2) / 2,
-      my: (p1.y + y2) / 2 - (p1.ny === 0 ? 12 : 0),
+      mx: x2 + p1.nx * 28,
+      my: y2,
       isLoop: false,
       isPause: true,
       points: [p1, { x: x2, y: y2 }],
@@ -759,9 +799,9 @@ export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = [], loopI
   const isLoop = isLoopEdge(edge) || srcNode.id === dstNode.id;
   const defaults = chooseDefaultHandles(s, t, isLoop);
   const sh = edge.source_handle || defaults.sh;
-  const th = edge.target_handle || defaults.th;
-  const p1 = s.handles[sh] || s.handles.right;
-  const p2 = t.handles[th] || t.handles.left;
+  const th = ports.th || edge.target_handle || defaults.th;
+  const p1 = ports.start || s.handles[sh] || s.handles.right;
+  const p2 = ports.end || t.handles[th] || t.handles.left;
 
   const wps = Array.isArray(edge.waypoints) ? edge.waypoints : [];
   if (wps.length > 0) {
@@ -780,15 +820,24 @@ export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = [], loopI
     };
   }
 
-  if (isLoop && sh === th && (sh === 'bottom' || sh === 'top')) {
+  if (sh === th && (sh === 'bottom' || sh === 'top')) {
     const loopIdx = loopIndex ?? Math.max(0, allEdges.filter(e => isLoopEdge(e) && e.target != null).indexOf(edge));
     const dir = sh === 'top' ? -1 : 1;
     const baseY = dir > 0 ? Math.max(s.y + s.h, t.y + t.h) : Math.min(s.y, t.y);
-    const archY = baseY + dir * (62 + loopIdx * 34);
-    const d = `M ${p1.x} ${p1.y} C ${p1.x} ${archY}, ${p2.x} ${archY}, ${p2.x} ${p2.y}`;
-    // Cubic Bezier midpoint at t=0.5 for (p1, c1, c2, p2)
-    const my = 0.125 * p1.y + 0.75 * archY + 0.125 * p2.y;
-    return { d, mx: (p1.x + p2.x) / 2, my, isLoop: true, isPause: false, points: [p1, p2] };
+    const y = baseY + dir * (54 + loopIdx * 34);
+    if (p1.x !== p2.x) return elbowPath([p1, {x:p1.x,y}, {x:p2.x,y}, p2], isLoop);
+  }
+
+  const dx = p2.x-p1.x, dy = p2.y-p1.y;
+  if (p1.nx*dx > 24 && -p2.ny*dy > 24) {
+    return elbowPath([p1, {x:p2.x, y:p1.y}, p2], isLoop);
+  }
+  if (p1.ny*dy > 24 && -p2.nx*dx > 24) {
+    return elbowPath([p1, {x:p1.x, y:p2.y}, p2], isLoop);
+  }
+  if (p1.nx*dx > 90 && p2.nx === -p1.nx && Math.abs(dy) > 110 && Math.abs(dy) > Math.abs(dx)/2) {
+    const x = (p1.x+p2.x)/2;
+    return elbowPath([p1, {x,y:p1.y}, {x,y:p2.y}, p2], isLoop);
   }
 
   // Smooth Feishu-style cubic Bezier aligned with anchor normals (separating parallel edges cleanly)
@@ -821,22 +870,70 @@ export function computeEdgeGeometry(srcNode, dstNode, edge, allEdges = [], loopI
   return { d, mx, my, isLoop, isPause: false, points: [p1, p2] };
 }
 
-// Limit parallel-curve comparisons to the same pair of nodes. Loop height
-// still follows the order of all return edges in the graph.
-function edgeLayout(nodes, edges) {
+// Spread shared ports in visual order. Waypoints and the underlying routing
+// graph are left untouched, including when displaying an older run.
+export function edgeLayout(nodes, edges) {
   const byId = new Map(nodes.map(n => [n.id, n]));
-  const pairs = new Map(), geometry = new Map();
+  const pairs = new Map(), geometry = new Map(), ports = new Map(), sides = new Map();
   const pair = e => e.source + '>' + e.target;
   for (const edge of edges) {
     const key = pair(edge);
     if (!pairs.has(key)) pairs.set(key, []);
     pairs.get(key).push(edge);
   }
-  let loop = 0;
+  function attach(node, side, other, slot, key) {
+    const box = nodeBoxMetrics(node);
+    const anchor = box.handles[side];
+    if (!anchor || (node.kind && node.kind !== 'step')) return;
+    const id = node.id + ':' + side;
+    if (!sides.has(id)) sides.set(id, []);
+    const order = !other ? Infinity : anchor.ny ? other.cx : other.cy;
+    sides.get(id).push({anchor,box,order,slot,key});
+  }
   for (const edge of edges) {
-    const index = isLoopEdge(edge) && edge.target != null ? loop++ : 0;
+    if (edge.waypoints?.length) continue;
+    const src = byId.get(edge.source), dst = byId.get(edge.target);
+    if (!src) continue;
+    const s = nodeBoxMetrics(src), t = dst && nodeBoxMetrics(dst);
+    const defaults = t ? chooseDefaultHandles(s,t,isLoopEdge(edge)) : {sh:'bottom'};
+    const sh = edge.source_handle || defaults.sh;
+    let th = edge.target_handle || defaults.th;
+    // Two returns to a lower branch used to wrap under its outgoing wire.
+    // Approach the near side instead of crossing the wire back to the main row.
+    if (t && sh === 'bottom' && th === 'bottom' && t.y > s.y+s.h+64 && t.x > s.x+s.w+64 &&
+        pairs.get(pair(edge)).some(e => e.source_handle === 'right' && e.target_handle === 'left')) th = 'left';
+    const slot = {sh,th};
+    ports.set(edge,slot);
+    attach(src,sh,t,slot,'start');
+    if (dst) attach(dst,th,s,slot,'end');
+  }
+  for (const group of sides.values()) {
+    const {anchor,box} = group[0];
+    const step = Math.min(anchor.ny ? 64 : 26, Math.max(0,(anchor.ny ? box.w : box.h)-24)/Math.max(1,group.length-1));
+    group.sort((a,b) => {
+      if (anchor.ny && Number.isFinite(a.order+b.order) &&
+          (a.order-box.cx)*(b.order-box.cx) > 0) return b.order-a.order;
+      return a.order-b.order || (a.key === 'start')-(b.key === 'start') ||
+        (a.slot.sh === 'bottom')-(b.slot.sh === 'bottom');
+    });
+    group.forEach(({slot,key},i) => {
+      const offset = (i-(group.length-1)/2)*step;
+      slot[key] = {...anchor, x:anchor.x+Math.abs(anchor.ny)*offset, y:anchor.y+Math.abs(anchor.nx)*offset};
+    });
+  }
+  const lanes = {top:[], bottom:[]};
+  for (const edge of edges) {
     const src = byId.get(edge.source);
-    if (src) geometry.set(edge, computeEdgeGeometry(src, byId.get(edge.target), edge, pairs.get(pair(edge)), index));
+    if (!src) continue;
+    const slot = ports.get(edge);
+    let lane = 0;
+    if (slot?.start && slot.end && slot.sh === slot.th && lanes[slot.sh]) {
+      const x1 = Math.min(slot.start.x,slot.end.x), x2 = Math.max(slot.start.x,slot.end.x);
+      const tracks = lanes[slot.sh];
+      while (tracks[lane]?.some(range => x1 < range[1] && x2 > range[0])) lane++;
+      (tracks[lane] ||= []).push([x1,x2]);
+    }
+    geometry.set(edge, computeEdgeGeometry(src, byId.get(edge.target), edge, pairs.get(pair(edge)), lane, slot));
   }
   return {byId, geometry};
 }
@@ -1010,9 +1107,6 @@ export function buildModulePayloadFromNode(rawNode, modulesById, customName, { i
       body.agent_overrides = cleanedOv;
     }
   }
-  if (mode === 'review_panel') {
-    body.exclude_previous_writer = Boolean(disp.exclude_previous_writer);
-  }
   if (rawNode.parameters && Object.keys(rawNode.parameters).length) {
     body.parameters = structuredClone(rawNode.parameters);
   }
@@ -1054,6 +1148,7 @@ export function resetWorkflowForChat(cid) {
   wf.validationStale = true;
   wf.runs = [];
   wf.selectedRunId = null;
+  wf.runView = null;
   wf.runState = null;
   wf.overviewRun = null;
   wf.savedGraph = null;
@@ -1107,7 +1202,7 @@ export async function loadWorkflowForChat(cid = state.activeChatId, { quiet = fa
     const revision = draftRes?.revision ?? 0;
     const discard = !keepDraft && draftGraph === wf.draftGraph && editSerial === wf.editSerial;
     if (!draftRes) {
-      wf.conflictMsg = '草稿读取失败，请重试';
+      wf.conflictMsg = '本群流程读取失败，请重试';
     } else if (wf.dirty && !discard) {
       if (revision > wf.draftRevision) wf.conflictMsg = `已有新版 v${revision}，本地修改已保留`;
       if (revision === wf.draftRevision) {
@@ -1172,6 +1267,7 @@ export async function refreshWorkflowRun(cid = state.activeChatId, wid = wf.sele
       ]);
       if (state.activeChatId !== cid || serial !== wf.refreshSerial || wf.selectedRunId !== targetWid) return;
       wf.runState = detail;
+      observeWorkflow(wf.overviewRun, overview || detail);
       wf.overviewRun = overview || detail;
     } else {
       wf.runState = null;
@@ -1206,12 +1302,25 @@ function scheduleQuietValidate() {
   }, 360);
 }
 
+function startRunLabel(temporary) {
+  return temporary ? '▶ 仅本次运行' : '▶ 运行';
+}
+
+function applyRunLabel(dirty) {
+  return dirty ? '设为默认并应用' : '应用到本次运行';
+}
+
 function markDraftDirty({ validateSoon = true } = {}) {
   if (!wf.dirty) {
     const tag = $('workflow-workspace')?.querySelector('.wf-ver-tag');
-    if (tag) tag.textContent = `草稿 v${wf.draftRevision} · 未保存`;
+    if (tag) tag.textContent = '当前修改 · 未设为默认';
+    const start = $('workflow-workspace')?.querySelector('#wf-btn-start');
+    if (start) start.textContent = startRunLabel(true);
     const apply = $('workflow-workspace')?.querySelector('#wf-btn-apply');
-    if (apply && !wf.conflictMsg && !wf.busyAction && !wf.applyingDraft) apply.disabled = false;
+    if (apply) {
+      apply.textContent = applyRunLabel(true);
+      apply.disabled = Boolean(wf.conflictMsg || wf.busyAction || wf.applyingDraft);
+    }
   }
   ++wf.editSerial;
   wf.dirty = true;
@@ -1250,7 +1359,7 @@ async function validateDraft({ silent = false } = {}) {
 }
 
 function showDraftConflict() {
-  wf.conflictMsg = '草稿版本有冲突，可先另存工作流';
+  wf.conflictMsg = '本群流程已更新，可先另存到工作流库';
   toast(wf.conflictMsg);
   renderWorkflowWorkspace();
 }
@@ -1286,9 +1395,10 @@ async function saveDraft({ silent = false } = {}) {
     if (!silent && wf.draftGraph === draftGraph && !wf.dirty && wf.draftRevision === res.revision) {
       const live = getActiveWorkflowRun();
       const hint = check && !check.valid ? '请修正画布中的错误后再启动' :
+        live?.temporary ? '本次运行保留原设置，可在暂停时手动应用' :
         live?.status === 'running' || live?.status === 'stopping' ? '手动暂停后应用' :
         live ? '可应用到本次运行' : '全群新任务将使用此版本';
-      toast(`已保存草稿 v${res.revision}，${hint}`);
+      toast(`已设为本群默认流程 v${res.revision}，${hint}`);
     }
     return wf.draftGraph === draftGraph && !wf.dirty;
   } catch (err) {
@@ -1296,7 +1406,7 @@ async function saveDraft({ silent = false } = {}) {
     if (err.status === 409) {
       showDraftConflict();
     } else {
-      toast('保存草稿失败：' + err.message);
+      toast('设置本群默认流程失败：' + err.message);
     }
     return false;
   }
@@ -1376,22 +1486,21 @@ async function applySavedWorkflow(tplSummary) {
   }
 }
 
-function fitCanvasToGraph() {
+function fitCanvasToGraph(graph = activeDisplayGraph().graph) {
   const stage = document.querySelector('#wf-stage');
-  const display = activeDisplayGraph();
-  const nodes = display.graph.nodes || [];
+  const nodes = graph.nodes || [];
   if (!nodes.length) return;
   const sw = stage?.clientWidth || 780;
   const sh = stage?.clientHeight || 420;
-  const {minX, minY, maxX, maxY} = graphBounds(nodes, edgeLayout(nodes, display.graph.edges));
+  const {minX, minY, maxX, maxY} = graphBounds(nodes, edgeLayout(nodes, graph.edges));
   const pad = 32;
   const gw = Math.max(200, maxX - minX + pad * 2);
   const gh = Math.max(160, maxY - minY + pad * 2);
-  const zoom = Math.min(1.02, Math.max(0.55, Math.min(sw / gw, sh / gh)));
-  const z = Math.round(zoom * 100) / 100;
+  const zoom = Math.min(1.02, Math.max(0.45, Math.min(sw / gw, sh / gh)));
+  const z = Math.floor(zoom * 100) / 100;
   const x = Math.round((sw - (maxX - minX) * z) / 2 - minX * z);
   const y = Math.round((sh - (maxY - minY) * z) / 2 - minY * z);
-  display.graph.viewport = { x, y, zoom: z };
+  graph.viewport = { x, y, zoom: z };
 }
 
 export function nextTempDraftName(workflows = []) {
@@ -1479,15 +1588,20 @@ function openWorkflowLibraryModal() {
   const projId = state.activeProjectId;
   const projNameById = new Map(state.projects.map((p) => [p.id, p.name]));
   let scopeFilter = 'all';
+  let category = '', search = '';
+  const categories = [...new Set(wf.workflows.map(w => w.category).filter(Boolean))];
 
   const renderBody = () => {
     const list = wf.workflows.filter((w) => {
+      if (category && w.category !== category) return false;
+      if (search && ![w.name,w.description,w.category].join(' ').toLowerCase().includes(search)) return false;
       if (scopeFilter === 'global') return w.scope === 'global';
       if (scopeFilter === 'project') return w.scope === 'project';
       return true;
     });
     if (!list.length) {
-      return `<div class="ins-empty">暂无已保存工作流，画好后可点击顶栏「保存工作流」沉淀复用。</div>`;
+      if (search || category) return '<div class="ins-empty">没找到匹配的工作流，试试其他关键词或分类。</div>';
+      return `<div class="ins-empty">工作流库为空。编辑后点击「存入工作流库」，其他群聊也能复用。</div>`;
     }
     return list
       .map((w) => {
@@ -1525,7 +1639,7 @@ function openWorkflowLibraryModal() {
     <div class="modal-head">
       <div>
         <h2 class="modal-title">工作流库</h2>
-        <p class="modal-sub">载入到当前群聊仅更新草稿，不影响正在运行的任务；失效席位会自动提示重新指定</p>
+        <p class="modal-sub">载入后更新本群默认流程，正在运行的任务保持原样。</p>
       </div>
       <button type="button" class="icon-btn" data-close-modal>✕</button>
     </div>
@@ -1540,6 +1654,13 @@ function openWorkflowLibraryModal() {
           <button type="button" class="btn btn-primary btn-xs" id="wf-lib-new">＋ 新建工作流</button>
           <button type="button" class="btn btn-secondary btn-xs" id="wf-lib-save-cur">将当前画布保存入库</button>
         </div>
+      </div>
+      <div class="wf-lib-filters">
+        <input type="search" class="input" id="wf-lib-search" aria-label="搜索工作流" placeholder="搜索工作流，例如辩论、改代码、论文、资料">
+        <select class="select" id="wf-lib-category" aria-label="工作流分类">
+          <option value="">全部分类</option>
+          ${categories.map(c=>`<option>${escapeHtml(c)}</option>`).join('')}
+        </select>
       </div>
       <div id="wf-lib-list" class="wf-lib-list">${renderBody()}</div>
     </div>
@@ -1595,6 +1716,15 @@ function openWorkflowLibraryModal() {
       };
 
       dialog.querySelectorAll('[data-close-modal]').forEach((b) => (b.onclick = closeModal));
+      const refilter = () => {
+        category = dialog.querySelector('#wf-lib-category').value;
+        const query = dialog.querySelector('#wf-lib-search').value.trim().toLowerCase();
+        search = new Map([['找资料','资料检索'],['修论文','论文修订'],['改论文','论文修订']]).get(query) || query;
+        listEl.innerHTML = renderBody();
+        bindRows();
+      };
+      dialog.querySelector('#wf-lib-category').onchange = refilter;
+      dialog.querySelector('#wf-lib-search').oninput = refilter;
       dialog.querySelector('#wf-lib-new').onclick = () => void createNewWorkflow();
       dialog.querySelector('#wf-lib-save-cur').onclick = () => openSaveWorkflowModal();
       dialog.querySelectorAll('[data-lib-scope]').forEach((b) => {
@@ -1620,6 +1750,12 @@ function openWorkflowLibraryModal() {
 
 function openSaveWorkflowModal({ forceNew = false, initialName = '', initialDesc = '', graphOverride = null } = {}) {
   const { draftGraph, editSerial } = wf;
+  // When the canvas shows a run, copy its snapshot without relinking the editable graph.
+  if (!graphOverride && wf.canvasMode === 'run' && wf.runState?.graph) {
+    graphOverride = wf.runState.graph;
+    forceNew = true;
+    initialName = graphOverride.name;
+  }
   const linked = !forceNew && wf.activeTemplateMeta && !wf.activeTemplateMeta.builtin ? wf.activeTemplateMeta : null;
   const proj = state.projectDetails.get(state.activeProjectId);
   const initName = initialName || linked?.name || wf.draftGraph.name || '未命名工作流';
@@ -1630,11 +1766,11 @@ function openSaveWorkflowModal({ forceNew = false, initialName = '', initialDesc
     `
     <div class="modal-head">
       <div>
-        <h2 class="modal-title">${linked ? '保存 / 另存工作流' : '保存到工作流库'}</h2>
+        <h2 class="modal-title">存入工作流库</h2>
         <p class="modal-sub">${
           wf.activeTemplateMeta?.builtin && !forceNew
             ? '系统推荐工作流为只读，保存后将另存为你自己的可复用工作流'
-            : '保存后可在任意群聊载入复用；不影响已启动运行中的快照'
+            : '按下方范围保存供其他群复用，当前运行保持原样。'
         }</p>
       </div>
       <button type="button" class="icon-btn" data-close-modal>✕</button>
@@ -1674,10 +1810,10 @@ function openSaveWorkflowModal({ forceNew = false, initialName = '', initialDesc
       </div>
     </form>
     <div class="modal-foot">
-      <span class="card-actor-role">未绑定席位的草稿也能保存</span>
+      <span class="card-actor-role">只保存到库，不更改本群默认流程。</span>
       <div style="display:flex;gap:8px">
         <button type="button" class="btn btn-secondary" data-close-modal>取消</button>
-        <button type="submit" form="wfsave-form" class="btn btn-primary" id="wfsave-btn">保存</button>
+        <button type="submit" form="wfsave-form" class="btn btn-primary" id="wfsave-btn">存入工作流库</button>
       </div>
     </div>
     `,
@@ -1694,7 +1830,7 @@ function openSaveWorkflowModal({ forceNew = false, initialName = '', initialDesc
         e.preventDefault();
         if (wf.draftGraph !== draftGraph || wf.editSerial !== editSerial) {
           closeModal();
-          return toast('草稿已变化，请重新打开保存窗口');
+          return toast('工作流已变化，请重新打开保存窗口');
         }
         const errBox = dialog.querySelector('#wfsave-err');
         const btn = dialog.querySelector('#wfsave-btn');
@@ -1730,17 +1866,16 @@ function openSaveWorkflowModal({ forceNew = false, initialName = '', initialDesc
             });
           }
           if (wf.draftGraph !== draftGraph || wf.editSerial !== editSerial) return;
-          if (!graphOverride) {
+          if (!graphOverride && (draftGraph.name !== saved.name || draftGraph.source_workflow_id !== saved.id)) {
             wf.draftGraph.name = saved.name;
             wf.draftGraph.source_workflow_id = saved.id;
-            if (wf.dirty && !wf.conflictMsg) await saveDraft({ silent: true });
+            markDraftDirty();
           }
-          if (draftGraph !== wf.draftGraph) return;
           await refreshWorkflowAssets();
           if (draftGraph !== wf.draftGraph) return;
           if (!graphOverride) wf.activeTemplateMeta = wf.workflows.find((w) => w.id === saved.id) || saved;
           if (btn.isConnected) closeModal();
-          toast(saveMode === 'update' ? `已更新工作流「${saved.name}」(v${saved.revision})` : `已保存新工作流「${saved.name}」`);
+          toast(`${saveMode === 'update' ? '已更新库中工作流' : '已存入工作流库'}「${saved.name}」，本群默认流程未更改`);
           renderWorkflowWorkspace();
         } catch (err) {
           if (err.status === 409) {
@@ -1835,6 +1970,7 @@ function routeEditorHtml(node, {graph, readonly = false, prefix = 'wfi'} = {}) {
   const routes = node.outputs.filter(out => node.mode !== 'round_robin' || out !== 'round_limit')
     .reduce((n, out) => n + Math.max(1, outputEdges(graph, node.id, out).length), 0);
   return `<div class="wf-ins-section wf-route-editor">
+    ${node.mode === 'review_panel' ? '<div class="card-actor-role">多人审查时，若无特别分工，提示各席优先交叉审查他人负责的分区。参与实现的成员也可以审查。</div>' : ''}
     <div class="ins-row"><strong>出口与去向</strong>
       ${readonly ? '' : `<button type="button" class="link-btn" id="${prefix}-add-output">＋ 新建出口</button>`}
     </div>
@@ -1994,7 +2130,6 @@ function openModuleEditorModal(existingMod) {
     outputs: ['completed'],
     output_labels: { completed: '完成后' },
     pause_outputs: [],
-    exclude_previous_writer: false,
   };
 
   openModal(
@@ -2046,15 +2181,6 @@ function openModuleEditorModal(existingMod) {
         )}</textarea>
       </div>
       <div id="wfm-routes"></div>
-      <details class="clean-fold">
-        <summary>审查选项</summary>
-        <div class="clean-fold-body">
-          <label class="clean-check">
-            <input id="wfm-excl" type="checkbox" ${mod.exclude_previous_writer ? 'checked' : ''} />
-            <span>审查时排除最近成功写入者</span>
-          </label>
-        </div>
-      </details>
     </form>
     <div class="modal-foot">
       <div>
@@ -2138,7 +2264,6 @@ function openModuleEditorModal(existingMod) {
           const body = buildModulePayloadFromNode(working, null, name, {includeSeats:true});
           body.prompt = dialog.querySelector('#wfm-prompt').value;
           body.default_task = dialog.querySelector('#wfm-task').value;
-          if (body.mode === 'review_panel') body.exclude_previous_writer = dialog.querySelector('#wfm-excl').checked;
 
           if (isNew) {
             await api.createWorkflowModule({ name, module: body });
@@ -2182,17 +2307,17 @@ async function openStartRunModal() {
     }
     return;
   }
-  if (wf.dirty) {
-    const saved = await saveDraft({ silent: true });
-    if (!saved) return;
-  }
-  const { draftGraph, draftRevision } = wf;
+  const { draftGraph, draftRevision, editSerial, dirty: temporary } = wf;
+  const current = () => state.activeChatId === cid && wf.draftGraph === draftGraph &&
+    wf.draftRevision === draftRevision && wf.editSerial === editSerial && wf.dirty === temporary;
+  clearTimeout(validateTimer);
   const check = await validateDraft({ silent: true });
-  if (wf.draftGraph !== draftGraph || state.activeChatId !== cid || wf.dirty) return;
+  if (!current()) return;
   if (!check || !check.valid) {
     toast('启动前请先处理画布下方标记的问题');
     return;
   }
+  const version = temporary ? '当前修改' : `本群流程 v${draftRevision}`;
   const chat = state.chatData?.chat;
   const defaultDesc = chat?.contract_id
     ? `默认引用当前冻结定稿 #${chat.contract_id}`
@@ -2206,7 +2331,9 @@ async function openStartRunModal() {
     <div class="modal-head">
       <div>
         <h2 class="modal-title">启动「${escapeHtml(wf.draftGraph.name)}」</h2>
-        <p class="modal-sub">使用草稿 v${wf.draftRevision}。后续修改可在暂停后应用。</p>
+        <p class="modal-sub">${temporary
+          ? '修改仅用于本次运行，保留运行记录，不更改本群默认流程或工作流库。'
+          : '使用本群默认流程。后续修改可在暂停后应用。'}</p>
       </div>
       <button type="button" class="icon-btn" data-close-modal>✕</button>
     </div>
@@ -2226,6 +2353,7 @@ async function openStartRunModal() {
         <label class="ins-label" for="wfs-input">本次任务输入（可选）</label>
         <textarea id="wfs-input" class="textarea" rows="3" placeholder="填写本次运行的具体需求或验收重点…"></textarea>
       </div>
+      <details id="wfs-rules" hidden></details>
       <div class="field-group">
         <label class="ins-label" for="wfs-ref-mode">引用公开消息（附带资料按席位资料库授权下发）</label>
         <select id="wfs-ref-mode" class="select">
@@ -2255,15 +2383,16 @@ async function openStartRunModal() {
       </div>
     </form>
     <div class="modal-foot">
-      <span class="mono" style="font-size:11px;color:var(--text-muted)">草稿 v${wf.draftRevision}</span>
+      <span class="mono" style="font-size:11px;color:var(--text-muted)">${version}</span>
       <div style="display:flex;gap:8px">
         <button type="button" class="btn btn-secondary" data-close-modal>取消</button>
-        <button type="submit" form="wfs-form" class="btn btn-ok" id="wfs-submit">▶ 锁定并启动</button>
+        <button type="submit" form="wfs-form" class="btn btn-ok" id="wfs-submit">${startRunLabel(temporary)}</button>
       </div>
     </div>
     `,
     (dialog) => {
       dialog.querySelectorAll('[data-close-modal]').forEach((b) => (b.onclick = closeModal));
+      bindStartRules(dialog, state.projectDetails.get(state.activeProjectId));
       const modeSel = dialog.querySelector('#wfs-ref-mode');
       const refsWrap = dialog.querySelector('#wfs-refs-wrap');
       const refsInp = dialog.querySelector('#wfs-refs');
@@ -2282,15 +2411,15 @@ async function openStartRunModal() {
         e.preventDefault();
         const errBox = dialog.querySelector('#wfs-err');
         const btn = dialog.querySelector('#wfs-submit');
+        if (btn.disabled) return;
         errBox.hidden = true;
         try {
-          if (state.activeChatId !== cid || draftGraph !== wf.draftGraph || draftRevision !== wf.draftRevision || wf.dirty) {
-            throw new Error('草稿已变化，请核对后重新运行');
-          }
+          if (!current()) throw new Error('工作流已变化，请核对后重新运行');
           const payload = {
             revision: draftRevision,
             input: dialog.querySelector('#wfs-input').value.trim(),
           };
+          if (temporary) payload.graph = sanitizeGraphForApi(draftGraph);
           if (modeSel.value === 'none') {
             payload.refs = [];
           } else if (modeSel.value === 'custom') {
@@ -2313,6 +2442,8 @@ async function openStartRunModal() {
           ++wf.refreshSerial;
           wf.selectedRunId = started.id;
           wf.runState = started;
+          observeWorkflow(null, started, true);
+          wf.overviewRun = started;
           wf.canvasMode = 'run';
           wf.runDockCollapsed = false;
           if (btn.isConnected) closeModal();
@@ -2332,7 +2463,7 @@ async function openStartRunModal() {
           errBox.textContent = err.message;
           errBox.hidden = false;
           btn.disabled = false;
-          btn.textContent = '▶ 锁定并启动';
+          btn.textContent = startRunLabel(temporary);
         }
       };
     },
@@ -2364,6 +2495,7 @@ export async function submitWorkflowAction(actionPayload, run = wf.runState) {
     wf.actionRetries.delete(retryKey);
     if (actionPayload.action === 'select') wf.actionNote = null;
     if (restarting) {
+      observeWorkflow(null, result, true);
       wf.runState = wf.overviewRun = result;
       wf.selectedRunId = result.id;
       wf.canvasMode = 'run';
@@ -2377,12 +2509,13 @@ export async function submitWorkflowAction(actionPayload, run = wf.runState) {
     if (wf.busyAction !== reqId) return;
     const labels = {
       pause: '已请求暂停当前步骤',
-      apply_draft: `已应用草稿 v${result.revision}，仍处于暂停状态`,
+      apply_draft: `已应用本群流程 v${result.revision}，仍处于暂停状态`,
       resume: '已继续当前步骤',
-      followup: `已接续「${result.node_name}」`,
+      followup: result.selection_run_id ? `已交给 @${result.liaison} 选择接续步骤` : `已接续「${result.node_name}」`,
       restart: '已从第一个步骤重新开始',
       select: '已提交人工出口选择',
-      retry: '已重新派发当前步骤',
+      retry: '已提交重试',
+      merge_only: '已合并到本地，工作流保持暂停',
       reconnect: '已接回当前步骤',
       cancel: '已结束当前工作流运行',
     };
@@ -2439,7 +2572,7 @@ export function handleWorkflowFollowup(button) {
         <label class="ins-label" for="wf-followup-node">从哪个块继续</label>
         <select class="input" id="wf-followup-node">${nodes.map(n => `<option value="${escapeHtml(n.id)}"
           ${n.id === last?.node_id ? 'selected' : ''}>${escapeHtml(n.name)} · ${escapeHtml(n.id)}</option>`).join('')}</select>
-      </div>` : '<p class="modal-sub">按要求匹配已执行的讨论、实现或审查块，无法匹配时继续当前块。</p>'}
+      </div>` : '<p class="modal-sub">本群对接人会根据你的要求、上次交付和流程图，从本次已完成的步骤中选一个，在群里说明理由后自动继续。选块失败会保留原交付。</p>'}
       <div class="field-group">
         <label class="ins-label" for="wf-followup-text">公开接续要求${selected ? '（可选）' : ''}</label>
         <textarea class="textarea" id="wf-followup-text" rows="4" maxlength="12000" ${selected ? '' : 'required'}
@@ -2469,8 +2602,14 @@ function positionedGraph(graph) {
 
 function activeDisplayGraph() {
   if (wf.canvasMode === 'run' && wf.runState?.graph) {
+    const graph = positionedGraph(wf.runState.graph);
+    // The server sends the original viewport on every update. Keep local zoom
+    // and pan until the run or its applied graph changes.
+    if (wf.runView && wf.runView.id === wf.runState.id && wf.runView.revision === wf.runState.revision) {
+      graph.viewport = wf.runView.graph.viewport;
+    }
     return {
-      graph: positionedGraph(wf.runState.graph),
+      graph,
       readonly: true,
       effective: wf.runState.effective || {},
       warnings: wf.runState.warnings || [],
@@ -2519,7 +2658,8 @@ function renderEdgesSvgHtml(displayNodes, edges, { errors, loopCounts, selectedE
       const warnLoop = geom.isLoop && edge.outcome !== 'stage_passed';
       const cls = `wf-edge${warnLoop ? ' is-loop' : ''}${isSel ? ' selected' : ''}${isErr ? ' is-error' : ''}`;
       const isTaken = taken.get(edge.source) === edge.id;
-      const suffix = isErr ? '-err' : isSel ? '-sel' : isTaken ? '-taken' : warnLoop ? '-warn' : '';
+      const isReturn = isTaken && (warnLoop || ['changes_requested','design_conflict'].includes(edge.outcome));
+      const suffix = isErr ? '-err' : isSel ? '-sel' : isReturn ? '-warn' : isTaken ? '-taken' : warnLoop ? '-warn' : '';
       const marker = `url(#${markerId}${suffix})`;
 
       const wps = Array.isArray(edge.waypoints) ? edge.waypoints : [];
@@ -2541,10 +2681,10 @@ function renderEdgesSvgHtml(displayNodes, edges, { errors, loopCounts, selectedE
           : '';
 
       return `
-        <g class="${cls}" data-wf-edge="${escapeHtml(edge.id)}" ${isTaken ? `data-wf-taken="${escapeHtml(edge.id)}"` : ''}>
+        <g class="${cls}" data-wf-edge="${escapeHtml(edge.id)}" ${isTaken ? `data-wf-taken="${escapeHtml(edge.id)}"` : ''}${isReturn ? ' data-return' : ''}${geom.isPause ? ' data-pause' : ''}>
           ${edge.condition ? `<title>${escapeHtml(edge.condition)}</title>` : ''}
           <path class="wf-edge-hit" d="${geom.d}" fill="none" />
-          <path class="wf-edge-path" d="${geom.d}" fill="none" marker-end="${marker}" />
+          <path class="wf-edge-path" d="${geom.d}" fill="none" marker-end="${geom.isPause ? 'none' : marker}" />
           ${
             labelText
               ? `<rect class="wf-edge-pill" x="${geom.mx - pillW / 2}" y="${geom.my - 11}" width="${pillW}" height="22" rx="11" />
@@ -2606,7 +2746,7 @@ export function workflowRouteRecommendations(entry, choices) {
 }
 
 function requiresRouteSelection(entry, node) {
-  if (entry?.route_state === 'limited' || entry?.reviewing) return false;
+  if (entry?.route_state === 'limited' || entry?.reviewing || entry?.resume_members?.length) return false;
   return entry?.route_state === 'awaiting_choice' || node?.mode === 'human' ||
     (Array.isArray(entry?.members) && (entry.cursor || 0) >= entry.members.length) ||
     (node?.mode === 'worktree' && Boolean(entry?.merge_commit));
@@ -2631,7 +2771,7 @@ function renderRunPanelHtml() {
     currentNode &&
       !requiresRouteSelection(currentEntry, currentNode) &&
       currentEntry?.route_state !== 'limited' &&
-      currentEntry?.members?.length,
+      (currentEntry?.resume_members || currentEntry?.members)?.length,
   );
   const canProceed = isWaiting && !wf.busyAction;
   const retryBtnLabel = currentEntry?.reviewing ? '重试审查选线' : hasMergeConflict
@@ -2679,17 +2819,22 @@ function renderRunPanelHtml() {
               <strong>等待人工处理 · ${escapeHtml(curTitle)}</strong>
               <span class="card-actor-role">${escapeHtml(run.error || currentEntry.error || '')}</span>
             </div>`}
+            ${reason?.code === 'no_reviewer' ? `<div class="ins-row">
+              <button type="button" class="btn btn-primary btn-xs" id="wf-fix-reviewer" ${canProceed ? '' : 'disabled'}>调整审查席位</button>
+              <span class="card-actor-role">${reason.writers?.length
+                ? '上次参与写入：' + reason.writers.map(s => '@' + escapeHtml(s)).join('、') + '。' : ''}已完成的实现和合并会保留。</span>
+            </div>` : ''}
             ${
               hasMergeConflict
                 ? `<div class="wf-merge-box">
                     <div class="ins-row">
-                      <strong style="color:var(--warn)">本地合并未完成</strong>
+                      <strong>合并暂存目录</strong>
                       <button type="button" class="btn btn-ghost btn-xs" data-wf-copy-path="${escapeHtml(
                         currentEntry.merge_worktree,
                       )}">复制暂存目录</button>
                     </div>
                     <div class="mono wf-eff-meta">${escapeHtml(currentEntry.merge_worktree)}</div>
-                    <div class="card-actor-role">席位间有冲突时，在暂存工作树解决并提交。若本地文件也有改动，请保留双方修改，让冲突文件与暂存工作树的提交一致，再重试合并。</div>
+                    ${reason ? '' : '<div class="card-actor-role">在暂存工作树解决冲突并提交后重试。主目录有改动时，先核对两边的修改。</div>'}
                   </div>`
                 : ''
             }
@@ -2698,11 +2843,11 @@ function renderRunPanelHtml() {
                 blockSelectUntilMerged
                   ? `<div class="fwd-share-warn" style="font-size:11.5px;padding:6px 9px">${
                       hasMergeConflict
-                        ? '重试合并会保留已完成席位的成果。'
+                        ? '重试合并成功后会自动交接。只合并会停在这里，两者都保留已完成的成果。'
                         : hasFailedTask ? '仅重试未成功的席位，保留已完成席位的成果。' : '从当前项目创建本地快照，无需上传。'
                     }</div>`
                   : !reason && currentNode && currentNode.mode !== 'human' && !hasRetryableMember && !currentEntry.route_state
-                    ? `<div class="fwd-share-warn" style="font-size:11.5px;padding:6px 9px">当前步骤无可用重试席位（如已排除最近写入者）；可直接选择出口推进，或点击「结束流程」调整草稿席位后重新启动。</div>`
+                    ? `<div class="fwd-share-warn" style="font-size:11.5px;padding:6px 9px">当前步骤没有可重试的席位。可在「编辑流程」调整席位并应用到本次运行，或手动选择去向。</div>`
                     : ''
               }
               ${currentEntry.route_state === 'awaiting_choice' ? workflowRouteRecommendations(currentEntry, choices) : ''}
@@ -2725,6 +2870,8 @@ function renderRunPanelHtml() {
                       }>${escapeHtml(retryBtnLabel)}</button>`
                     : ''
                 }
+                ${hasMergeConflict && !hasFailedTask && hasRetryableMember
+                  ? `<button type="button" class="btn btn-secondary btn-xs" id="wf-act-merge-only" ${!canProceed ? 'disabled' : ''}>只合并，保持暂停</button>` : ''}
                 <button type="button" class="btn btn-danger btn-xs" id="wf-act-cancel" ${!canProceed ? 'disabled' : ''}>结束流程</button>
               </div>
             </div>
@@ -2868,7 +3015,7 @@ function renderRunPanelHtml() {
             : ent.route_actor ? `<div class="card-actor-role">选线人 · ${ent.route_actor === 'user' ? '你' : escapeHtml(ent.route_actor)}</div>` : ''}
           ${ent.route_reason ? `<div class="wf-route-note"><strong>选线理由</strong> ${escapeHtml(ent.route_reason)}</div>` : ''}
           ${ent.handoff && ent.handoff !== ent.route_reason ? `<div class="wf-route-note"><strong>交接说明</strong> ${escapeHtml(ent.handoff)}</div>` : ''}
-          <div class="card-actor-role">成员：${(ent.members || []).map((m) => '@' + escapeHtml(m)).join('、') || (entNode?.mode === 'human' ? '人工确认' : '无可用席位')}${
+          <div class="card-actor-role">${ent.resume_members ? '继续后审查' : '成员'}：${(ent.resume_members || ent.members || []).map((m) => '@' + escapeHtml(m)).join('、') || (entNode?.mode === 'human' ? '人工确认' : '无可用席位')}${
             ent.corrections ? ` · 纠偏 ×${ent.corrections}` : ''
           }</div>
           ${
@@ -2904,7 +3051,8 @@ function renderRunPanelHtml() {
       <div class="wf-run-dock-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <strong>工作流 #${run.workflow_id ?? wf.runs.at(-1)?.id ?? run.id}</strong>
-          <span class="pill">本次运行 v${run.revision}</span>
+          ${workflowTimeHtml(run.timing)}
+          <span class="pill">${run.temporary ? '仅本次运行' : `本次运行 v${run.revision}`}</span>
           <span class="sync-badge ${stCls}">${escapeHtml(reason?.label || RUN_STATUS_LABELS[run.status] || run.status)}</span>
           <span class="card-actor-role">${entries.length} 条执行记录</span>
           ${
@@ -3115,6 +3263,12 @@ function renderRightDrawerHtml(display) {
               : `<div class="wf-ins-section"><div class="card-actor-role">人工确认步骤不调用模型或读写文件，到达本步后会暂停等待你选择出口。</div></div>`
           }
 
+          ${node.mode === 'review_panel' && wf.runState?.wait_reason?.code === 'no_reviewer' && wf.runState.entries?.some(e =>
+              e.id === wf.runState.current_entry_id && e.node_id === node.id)
+              ? readonly
+                ? '<button type="button" class="btn btn-secondary btn-xs" data-edit-reviewer>编辑流程并调整审查席位</button>'
+                : '<div class="wf-wt-hint">上方席位负责评审，下方审查人负责选线。修改后点「设为默认并应用」，再点「继续」。</div>'
+              : ''}
           ${routeEditorHtml(node, {graph, readonly})}
 
           ${
@@ -3160,14 +3314,6 @@ function renderRightDrawerHtml(display) {
                   raw.prompt ?? '',
                 )}</textarea>
               </div>
-              ${
-                node.mode === 'review_panel'
-                  ? `<label class="clean-check">
-                      <input id="wfi-excl-writer" type="checkbox" ${node.exclude_previous_writer ? 'checked' : ''} ${readonly ? 'disabled' : ''} />
-                      <span>审查时排除最近成功写入者</span>
-                    </label>`
-                  : ''
-              }
               ${
                 otherNodes.length
                   ? `<div class="field-group">
@@ -3379,7 +3525,7 @@ function renderFloatingMenuHtml() {
 export function workflowNodes(graph, run) {
   const members = new Map((run?.entries || [])
     .filter(e => e.revision == null || e.revision === run.revision)
-    .map(e => [e.node_id, e.members]));
+    .map(e => [e.node_id, e.resume_members || e.members]));
   return graph.nodes.map(raw => {
     const node = resolveDisplayNode(
       run?.nodes ? { ...raw, ...run.nodes[raw.id], position: raw.position, size: raw.size } : raw, run?.nodes ? null : wf.modulesById,
@@ -3452,6 +3598,14 @@ export function workflowPlaybackHtml(run) {
     return button('resume', current.route_state === 'limited' ? resumeLabel : '继续', 'btn-primary') + restart;
   }
   if (run.status === 'completed' && run.current_entry_id) {
+    const selection = run.smart_followup;
+    if (selection) {
+      const seat = escapeHtml(selection.participant_id);
+      const stopping = selection.status === 'stopping';
+      const label = stopping ? '正在停止选块…' : selection.status === 'queued' ? '等待选块…' : '正在选择接续步骤…';
+      return `<span class="pill" role="status">@${seat} · ${label}</span>` + (stopping ? '' :
+        `<button type="button" class="btn btn-secondary btn-xs" data-stop-selection="${selection.id}" data-seat="${seat}">停止选块</button>`);
+    }
     return button('smart', '智能接续', 'btn-primary', 'followup')
       + button('current', '继续当前块', 'btn-secondary', 'followup')
       + button('node', '指定块继续 ▾', 'btn-secondary', 'followup') + restart;
@@ -3511,6 +3665,8 @@ function workflowNodeCards(displayNodes, { readonly, selectedNode, errNodes = ne
       const visibleSeats = node.agents.slice(0, 2).map(id =>
         seatIdentity(participantsById.get(id) || {id}, node.parameters?.model));
       const sameClient = visibleSeats[0]?.client === visibleSeats[1]?.client;
+      const motionSeats = ids => readonly && node.mode === 'worktree'
+        ? ` data-motion-seats="${escapeHtml(JSON.stringify(ids))}"` : '';
       const seatChips =
         node.mode === 'human'
           ? `<span class="wf-card-chip human">人工确认</span>`
@@ -3520,16 +3676,16 @@ function workflowNodeCards(displayNodes, { readonly, selectedNode, errNodes = ne
                   const sid = node.agents[i];
                   const seat = participantsById.get(sid);
                   const caption = node.agents.length === 1 ? identity.title : sameClient || !identity.client ? '@' + sid : identity.client;
-                  return `<span class="wf-card-chip" title="${escapeHtml(identity.title + ' · ' + identity.modelName)}">${actorBadgeHtml(seat || sid, 'xs')}<span class="wf-chip-label">${escapeHtml(caption)}</span></span>`;
+                  return `<span class="wf-card-chip"${motionSeats([sid])} title="${escapeHtml(identity.title + ' · ' + identity.modelName)}">${actorBadgeHtml(seat || sid, 'xs')}<span class="wf-chip-label">${escapeHtml(caption)}</span></span>`;
                 })
                 .join('') + (node.agents.length > 2
-                  ? `<span class="wf-card-chip" title="${escapeHtml(node.agents.slice(2).map(id => seatIdentity(participantsById.get(id) || {id}).title).join('、'))}">+${node.agents.length - 2}</span>` : '')
+                  ? `<span class="wf-card-chip"${motionSeats(node.agents.slice(2))} title="${escapeHtml(node.agents.slice(2).map(id => seatIdentity(participantsById.get(id) || {id}).title).join('、'))}">+${node.agents.length - 2}</span>` : '')
             : `<span class="wf-card-chip missing">待选席位</span>`;
 
       return `
         <div class="wf-node wf-node-step${isSel ? ' selected' : ''}${isErr ? ' is-error' : ''}${isWarn ? ' is-warn' : ''}${
           isCurrent ? ' is-active-run' : ''
-        }${isDone ? ' is-done-run' : ''}" data-wf-node="${escapeHtml(node.id)}" style="left:${pos.x}px;top:${pos.y}px;width:${
+        }${isDone ? ' is-done-run' : ''}" data-wf-node="${escapeHtml(node.id)}"${isCurrent ? ` data-activity="${nodeActivity(run)}"` : ''} style="left:${pos.x}px;top:${pos.y}px;width:${
           node.size?.w || STEP_W
         }px">
           <div class="wf-card-top">
@@ -3579,8 +3735,8 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
   const paused = wf.runState?.status === 'waiting_human' ? wf.runState : null;
   const showApply = paused && (!readonly || (!wf.dirty && wf.draftRevision > paused.revision));
   const versionLabel = readonly && wf.runState
-    ? `运行 v${wf.runState.revision}${wf.draftRevision > wf.runState.revision ? ' · 草稿 v' + wf.draftRevision : ''}`
-    : `草稿 v${wf.draftRevision}${wf.dirty ? ' · 未保存' : ''}`;
+    ? wf.runState.temporary ? '仅本次运行' : `运行 v${wf.runState.revision}${wf.draftRevision > wf.runState.revision ? ' · 本群默认 v' + wf.draftRevision : ''}`
+    : wf.dirty ? '当前修改 · 未设为默认' : wf.draftRevision ? `本群默认 v${wf.draftRevision}` : '未设置';
   const displayNodes = workflowNodes(graph, readonly ? wf.runState : null);
   const errNodes = new Set(errors.filter((e) => e.node_id).map((e) => e.node_id));
   const warnNodes = new Set(warnings.filter((w) => w.node_id).map((w) => w.node_id));
@@ -3646,15 +3802,15 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
           wf.leftCollapsed ? '» 步骤' : '«'
         }</button>
         <button type="button" class="wf-title-btn" id="wf-btn-library" title="打开工作流库（切换 / 管理已保存工作流）">
-          <span>${escapeHtml(graph.name || '未命名工作流')}</span>
+          <span>工作流库</span><span>${escapeHtml(graph.name || '未命名工作流')}</span>
           <span class="wf-ver-tag">${escapeHtml(versionLabel)}</span>
           <span style="color:var(--text-muted)">▾</span>
         </button>
-        <button type="button" class="btn btn-ghost btn-xs" id="wf-btn-new" title="自动将当前草稿保存为临时草稿（n），并新建空白工作流">＋ 新建</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="wf-btn-new" title="自动备份当前流程到工作流库，并新建空白工作流">＋ 新建</button>
         ${
           wf.runState
             ? `<div class="segmented">
-                <button type="button" class="seg-btn${wf.canvasMode === 'draft' ? ' active' : ''}" data-wf-mode="draft">编辑草稿</button>
+                <button type="button" class="seg-btn${wf.canvasMode === 'draft' ? ' active' : ''}" data-wf-mode="draft">编辑流程</button>
                 <button type="button" class="seg-btn${wf.canvasMode === 'run' ? ' active' : ''}" data-wf-mode="run">运行记录</button>
               </div>`
             : ''
@@ -3666,7 +3822,7 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
                   .map(
                     (r, index) =>
                       `<option value="${r.id}" ${r.id === wf.selectedRunId ? 'selected' : ''}>${index === 0 ? '最近' : '历史'} · ${escapeHtml(r.created_at || '')} · ${escapeHtml(
-                        r.wait_reason?.label || RUN_STATUS_LABELS[r.status] || r.status,
+                        (r.temporary ? '仅本次 · ' : '') + (r.wait_reason?.label || RUN_STATUS_LABELS[r.status] || r.status),
                       )}</option>`,
                   )
                   .join('')}
@@ -3682,13 +3838,13 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
 
       <div class="wf-topbar-right">
         <button type="button" class="btn btn-ghost btn-xs" id="wf-btn-layout" ${readonly ? 'disabled' : ''} title="自动整理节点间距并居中">整理布局</button>
-        <button type="button" class="btn btn-secondary btn-xs" id="wf-btn-save" ${readonly ? 'disabled' : ''} title="保存为本群全群新任务的默认工作流">保存草稿</button>
-        <button type="button" class="btn btn-secondary btn-xs" id="wf-btn-save-lib">保存工作流</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="wf-btn-save" ${readonly ? 'disabled' : ''} title="以后发给全群的新任务将使用这套流程">设为本群默认</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="wf-btn-save-lib" title="保存供复用，不更改本群默认流程">存入工作流库</button>
         ${showApply ? `<button type="button" class="btn btn-primary btn-xs" id="wf-btn-apply"
-          title="保存并更新当前及后续步骤，保留历史，等待你点继续"
-          ${wf.busyAction || wf.applyingDraft || wf.conflictMsg || (!wf.dirty && wf.draftRevision === paused.revision) ? 'disabled' : ''}>应用到本次运行</button>` : ''}
+          title="将本群默认流程应用到当前及后续步骤。有修改时先更新本群默认流程，应用后仍暂停"
+          ${wf.busyAction || wf.applyingDraft || wf.conflictMsg || (!wf.dirty && wf.draftRevision === paused.revision) ? 'disabled' : ''}>${applyRunLabel(wf.dirty)}</button>` : ''}
         ${workflowPlaybackHtml(getActiveWorkflowRun() || (wf.runState?.id === wf.runs[0]?.id ? wf.runState : null))}
-        ${readonly || getActiveWorkflowRun() ? '' : `<button type="button" class="btn btn-ok btn-xs" id="wf-btn-start">${wf.runs.length ? '运行草稿' : '▶ 运行'}</button>`}
+        ${readonly || getActiveWorkflowRun() ? '' : `<button type="button" class="btn btn-ok btn-xs" id="wf-btn-start">${startRunLabel(wf.dirty)}</button>`}
       </div>
     </div>
 
@@ -3803,7 +3959,20 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
     const detail = root.querySelector('.wf-human-box .wait-reason details');
     if (detail?.textContent === openDetail) detail.open = true;
   }
+  const stage = root.querySelector('#wf-stage');
+  if (readonly && wf.runState && stage?.clientWidth && stage.clientHeight && graph.nodes.length) {
+    const {id,revision} = wf.runState;
+    const size = [stage.clientWidth,stage.clientHeight].join('x');
+    if (!wf.runView || wf.runView.id !== id || wf.runView.revision !== revision || wf.runView.size !== size) {
+      fitCanvasToGraph(graph);
+      const {x,y,zoom} = graph.viewport;
+      root.querySelector('#wf-world').style.transform = `translate(${x}px,${y}px) scale(${zoom})`;
+      stage.querySelector('.wf-zoom-bar .mono').textContent = Math.round(zoom*100) + '%';
+    }
+    wf.runView = {id,revision,size,graph};
+  }
   bindWorkflowEvents(root, display);
+  if (readonly && wf.runState) paintWorkflowMotion(root, wf.runState);
 }
 
 // ==================== WIRE CONNECTION & NODE CREATION HELPERS ====================
@@ -3991,16 +4160,25 @@ function bindWorkflowEvents(root, display) {
   root.querySelector('#wf-btn-library')?.addEventListener('click', () => openWorkflowLibraryModal());
   root.querySelector('#wf-btn-new')?.addEventListener('click', () => void createNewWorkflow());
   root.querySelector('#wf-btn-save-lib')?.addEventListener('click', () => openSaveWorkflowModal());
-  root.querySelector('#wf-btn-save')?.addEventListener('click', () => {
-    const paused = wf.runState?.status === 'waiting_human' ? wf.runState : null;
-    if (paused && ['user_pause', 'draft_applied', 'draft_conflict'].includes(paused.wait_reason?.code) &&
-        (wf.dirty || wf.draftRevision > paused.revision)) {
-      void applyDraftToPausedRun(paused);
-    } else {
-      void saveDraft();
-    }
-  });
+  root.querySelector('#wf-btn-save')?.addEventListener('click', () => void saveDraft());
   const displayedRun = wf.runState;
+  root.querySelectorAll('#wf-fix-reviewer, [data-edit-reviewer]').forEach(button => {
+    button.onclick = () => {
+      if (!displayedRun || wf.runState?.id !== displayedRun.id ||
+          wf.runState.current_entry_id !== displayedRun.current_entry_id ||
+          wf.runState.wait_reason?.code !== 'no_reviewer' || wf.busyAction || wf.applyingDraft) return;
+      const entry = displayedRun.entries.find(e => e.id === displayedRun.current_entry_id);
+      if (!entry || !wf.draftGraph?.nodes.some(n => n.id === entry.node_id)) {
+        toast('当前流程缺少本次审查块，请先在「编辑流程」中恢复该步骤。');
+        return;
+      }
+      wf.canvasMode = 'draft';
+      wf.selection = {type:'node', id:entry.node_id};
+      wf.floatingMenu = null;
+      renderWorkflowWorkspace();
+      root.querySelector('#wfi-route-agent')?.focus();
+    };
+  });
   root.querySelector('#wf-btn-apply')?.addEventListener('click', () => void applyDraftToPausedRun(displayedRun));
   root.querySelector('#wf-btn-reload')?.addEventListener('click', () => {
     void loadWorkflowForChat(state.activeChatId, { keepDraft: false });
@@ -4131,7 +4309,7 @@ function bindWorkflowEvents(root, display) {
   root.querySelector('#wf-zoom-in')?.addEventListener('click', () => setZoom((graph.viewport?.zoom || 1) + 0.12));
   root.querySelector('#wf-zoom-out')?.addEventListener('click', () => setZoom((graph.viewport?.zoom || 1) - 0.12));
   root.querySelector('#wf-zoom-fit')?.addEventListener('click', () => {
-    fitCanvasToGraph();
+    fitCanvasToGraph(graph);
     renderWorkflowWorkspace();
   });
   stage?.addEventListener(
@@ -4698,10 +4876,6 @@ function bindInspectorEvents(root, display) {
       else delete raw.prompt;
       markDraftDirty({ validateSoon: false });
     });
-    ins.querySelector('#wfi-excl-writer')?.addEventListener('change', (e) => {
-      raw.exclude_previous_writer = e.currentTarget.checked;
-      markDraftDirty();
-    });
     if (ins.querySelector('#wfi-route-policy')) bindRouteEditor(ins, raw, {
       graph:wf.draftGraph, modules:wf.modulesById,
       redraw() { markDraftDirty(); renderWorkflowWorkspace(); },
@@ -4842,6 +5016,7 @@ function bindRunPanelEvents(root) {
     });
   }
   root.querySelector('#wf-act-retry')?.addEventListener('click', () => void submitWorkflowAction({ action: 'retry' }));
+  root.querySelector('#wf-act-merge-only')?.addEventListener('click', () => void submitWorkflowAction({ action: 'merge_only' }));
   root.querySelector('#wf-act-cancel')?.addEventListener('click', () => void submitWorkflowAction({ action: 'cancel' }));
   root.querySelectorAll('[data-wf-select]').forEach((b) => {
     b.onclick = () => {

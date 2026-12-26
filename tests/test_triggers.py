@@ -5,10 +5,11 @@ import sqlite3
 import time
 import unittest
 import uuid
+from contextlib import closing
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from backend import framework, triggers
+from backend import framework, room_app, triggers
 from tests.test_framework import FrameworkFixture
 from tests.test_workflows import graph
 
@@ -25,6 +26,190 @@ class TriggerTests(FrameworkFixture, unittest.TestCase):
 
     def log(self):
         return self.api("GET", "/triggers")["log"]
+
+    def test_builtin_activity_is_local_opt_out_and_never_replays(self):
+        other = "/api/chats/" + self.service.create()["id"]
+        original = self.api("GET", "/triggers")
+        self.assertEqual({p["id"] for p in original["presets"] if p["enabled"]},
+                         {"external","failure","stalled","rework_repeated","task_completed","implementation_supplement"})
+        self.assertIn(original["effective_coordinator"], original["seats"])
+        self.assertFalse(original["rules"] or original["activity"] or original["log"])
+        path = "/triggers/presets/external"
+        for suffix, data, code in [(path, {"enabled":1}, 400), (path, {"enabled":True,"action":"retry"}, 400),
+                                   (path+"x", {"enabled":False}, 404)]:
+            with self.assertRaises(HTTPError) as exc:
+                self.api("PATCH", suffix, data)
+            self.assertEqual(exc.exception.code, code)
+        signal = dict(request_id="first", name="build.finished", text="sensitive signal")
+        self.api("POST", "/signals", signal)
+        self.api("PATCH", path, dict(enabled=False))
+        self.api("POST", "/signals", dict(signal, request_id="disabled"))
+        self.api("POST", other+"/signals", signal)
+        self.assertEqual(self.api("GET","/view")["coordination_summary"]["enabled_count"], 5)
+        self.api("PATCH", path, dict(enabled=True))
+        triggers.tick(self.service)
+        self.assertIsNone(self.api("GET","/view")["latest_activity"])
+        self.assertEqual(len(self.api("GET",other+"/triggers")["activity"]), 1)
+        for _ in range(2):
+            self.api("POST", "/signals", dict(signal, request_id="new"))
+        triggers.tick(self.service)
+        triggers.tick(self.service)
+        activity = self.api("GET","/triggers")["activity"]
+        self.assertEqual(activity, [self.api("GET","/view")["latest_activity"]])
+        self.assertIn("build.finished", activity[0]["source"])
+        self.assertNotIn(signal["text"], str(activity))
+        self.assertFalse(self.log() or self.calls)
+        server = self.enterContext(room_app.make_server(self.service, port=0))
+        reply = Mock()
+        reply.wfile.write.side_effect = [None, BrokenPipeError]
+        with self.assertRaises(BrokenPipeError):
+            server.RequestHandlerClass.events(reply, self.rid, 0, None, 0)
+        frame = reply.wfile.write.call_args.args[0]
+        self.assertIn(b"event: coordination_activity", frame)
+        self.assertNotIn(b"id:", frame)
+
+    def test_builtin_upgrade_does_not_replay_preexisting_queue_or_stream_fragments(self):
+        self.add("external")
+        self.api("POST", "/signals", dict(request_id="old", text="old signal"))
+        with closing(sqlite3.connect(":memory:")) as old:
+            old.row_factory = sqlite3.Row
+            with self.service.condition:
+                self.service.db.backup(old)
+            old.executescript("ALTER TABLE trigger_queue DROP COLUMN preset; "
+                              "DROP TABLE trigger_preferences; DROP TABLE trigger_activity;")
+            triggers.install(old)
+            with patch.object(self.service,"tx",return_value=old):
+                triggers.tick(self.service)
+                self.assertEqual(old.execute("SELECT count(*) FROM trigger_log").fetchone()[0],1)
+                self.assertFalse(old.execute("SELECT 1 FROM trigger_activity").fetchone())
+                for kind in ("delta","tool","reasoning_delta","review_read","message","progress"):
+                    framework.tagged(old,self.rid,kind,"gpt","fragment")
+                self.assertFalse(old.execute("SELECT 1 FROM trigger_queue").fetchone())
+                triggers.route(self.service,"POST",self.rid,"signals",None,dict(request_id="new",text="new"))
+                triggers.tick(self.service)
+                self.assertEqual(old.execute("SELECT count(*) FROM trigger_activity").fetchone()[0],1)
+
+    def test_builtin_completion_failure_is_safe_and_bounded(self):
+        task = self.api("POST","/coordination",dict(action="create_task", owner="gpt", title="work"))["tasks"][0]
+        self.assertEqual(self.api("GET","/view")["coordination_summary"]["open_tasks"], 1)
+        self.api("POST","/coordination",dict(action="update_task", id=task["id"], status="completed"))
+        with self.service.tx() as db:
+            for visibility in ("public","private"):
+                task_id = db.execute("INSERT INTO runs(room_id,actor,role,visibility,status,source_id) "
+                                     "VALUES(?, 'gpt','direct',?,'running',1)",(self.rid,visibility)).lastrowid
+                db.execute("UPDATE runs SET status='failed',error='429 secret' WHERE id=?", (task_id,))
+            triggers.tick(self.service)
+        activity = self.api("GET","/triggers")["activity"]
+        self.assertEqual([a["preset"] for a in activity], ["failure","task_completed"])
+        self.assertIn("限流", str(activity[0]))
+        self.assertNotIn("secret", str(activity))
+        self.assertIn(f"T{task['id']}", activity[1]["source"])
+        self.assertIn("@gpt", activity[1]["source"])
+        self.assertEqual(self.api("GET","/view")["coordination_summary"]["open_tasks"], 0)
+        with self.service.tx() as db:
+            for n in range(90):
+                framework.tagged(db,self.rid,"system","user",f"T{n} done",event_type="task_completed")
+            triggers.tick(self.service)
+            self.assertEqual(db.execute("SELECT count(*) FROM trigger_activity").fetchone()[0],80)
+        self.assertFalse(self.log() or self.calls)
+
+    def test_builtin_implementation_supplement_captures_original_phase_and_routes_one_reference(self):
+        self.api("POST","/coordination",dict(action="settings", enabled=False, coordinator="gpt"))
+        self.assertEqual(self.api("GET","/triggers")["effective_coordinator"],"gpt")
+        self.add("implementation_supplement", action=dict(type="dispatch_message"))
+        with self.service.tx() as db:
+            db.execute("UPDATE rooms SET phase='backend' WHERE id=?", (self.rid,))
+        source = self.send("secret body")["seq"]
+        with self.service.tx() as db:
+            for visibility in ("private", "directed"):
+                framework.tagged(db,self.rid,"user","user","private",event_type="user_interjection",
+                                 visibility=visibility, targets=["gpt"])
+            db.execute("UPDATE rooms SET phase='review' WHERE id=?", (self.rid,))
+            framework.tagged(db,self.rid,"user","user","review",event_type="user_interjection")
+            triggers.tick(self.service)
+            triggers.tick(self.service)
+            pending = db.execute("SELECT i.target,e.text FROM peer_inbox i JOIN events e USING(id)").fetchall()
+        self.assertEqual([p["target"] for p in pending],["gpt"])
+        self.assertIn(f"#{source}",pending[0]["text"])
+        self.assertNotIn("secret body",pending[0]["text"])
+        data = self.api("GET","/triggers")
+        self.assertEqual([a["preset"] for a in data["activity"]], ["implementation_supplement"])
+        self.assertEqual([a["status"] for a in data["log"]], ["done"])
+        self.assertNotIn("secret body", str(data))
+        self.assertFalse(self.calls)
+
+    def test_builtin_stalled_only_after_ten_minutes_without_progress_or_native_confirmation(self):
+        now = int(time.time())
+        with self.service.tx() as db:
+            for vis in ("private","public"):
+                run = db.execute("INSERT INTO runs(room_id,actor,participant_id,role,visibility,status,source_id,invoked_ms) "
+                                 "VALUES(?, 'gpt','gpt','direct',?,'running',1,?)",(self.rid,vis,(now-900)*1000)).lastrowid
+            approval = framework.tagged(db,self.rid,"message","gpt","confirm",event_type="native_approval",run_id=run)
+            self.service.framework.native_approvals[approval] = {}
+            try:
+                triggers.tick(self.service,now+650)
+            finally:
+                self.service.framework.native_approvals.pop(approval)
+            triggers.tick(self.service,now+590)
+            self.assertFalse(db.execute("SELECT 1 FROM trigger_activity").fetchone())
+            triggers.tick(self.service,now+650)
+            triggers.tick(self.service,now+700)
+            db.execute("UPDATE runs SET status='completed' WHERE room_id=?", (self.rid,))
+        self.assertEqual([a["preset"] for a in self.api("GET","/triggers")["activity"]], ["stalled"])
+        self.assertFalse(self.calls)
+
+    def test_builtin_workflow_supplement_review_rework_and_completion(self):
+        draft = graph()
+        draft["edges"][-1]["max_loops"] = 3
+        self.api("PUT", "/workflow", dict(graph=draft, revision=self.api("GET", "/workflow")["revision"]))
+        self.add("implementation_supplement", action=dict(type="dispatch_message", prompt="请核对补充编号"))
+        def run(actor, role, prompt, native, *args, **kwargs):
+            self.calls.append((actor,prompt))
+            if len(self.calls) <= 2:
+                self.send("implementation-note" if role=="single" else "review-note")
+                triggers.tick(self.service)
+            if role == "single":
+                vote = dict(outcome="completed")
+            elif len(self.calls)<6:
+                vote = dict(edge_id="d")
+            else:
+                vote = dict(edge_id="c",completion=dict(reason="已核对",evidence=["ok"],remaining=[],unverified=[]))
+            return "ok\n[[WORKFLOW_RESULT " + json.dumps(vote) + "]]", native or str(uuid.uuid4())
+        self.service.runner = run
+        flow = self.api("POST", "/workflow/runs", dict(request_id=uuid.uuid4().hex))
+        self.wait(lambda _: self.api("GET", f"/workflow/runs/{flow['id']}")["status"] == "completed")
+        triggers.tick(self.service)
+        data = self.api("GET","/triggers")
+        self.assertEqual([a["preset"] for a in data["activity"]],
+                         ["task_completed", "rework_repeated", "implementation_supplement"])
+        self.assertEqual([a["status"] for a in data["log"]],["done"])
+        self.assertEqual(len(self.calls),6)
+        self.assertEqual(self.calls[1][1].count("请核对补充编号"),1)
+        self.assertLessEqual(self.calls[1][1].count("implementation-note"),1)
+
+    def test_builtin_discussion_warns_once_for_the_same_repeated_revision(self):
+        draft = dict(nodes=[dict(id="start", kind="start"),
+                            dict(id="talk", module="discussion", agents=["gpt","claude"], task="discuss"),
+                            dict(id="end", kind="end")],
+                     edges=[dict(id="a", source="start", outcome="next", target="talk"),
+                            dict(id="b", source="talk", outcome="consensus", target="end")])
+        self.api("PUT", "/workflow", dict(graph=draft, revision=self.api("GET", "/workflow")["revision"]))
+        self.add("discussion_repeated")
+        def run(actor, role, prompt, native, *args, **kwargs):
+            version = 1+len(self.calls)//2
+            self.calls.append(actor)
+            vote = dict(outcome="agree", proposal_version=version)
+            if version <= 4 and actor == "gpt":
+                vote.update(outcome="refine",proposal="repeated secret")
+            return "ok\n[[WORKFLOW_RESULT " + json.dumps(vote) + "]]", native or str(uuid.uuid4())
+        self.service.runner = run
+        flow = self.api("POST", "/workflow/runs", dict(request_id=uuid.uuid4().hex))
+        self.wait(lambda _: self.api("GET", f"/workflow/runs/{flow['id']}")["status"] == "completed")
+        triggers.tick(self.service)
+        data = self.api("GET","/triggers")
+        self.assertEqual([a["event"] for a in data["log"]], ["discussion_repeated"]*2)
+        self.assertEqual([a["event"] for a in data["activity"]], ["workflow_completed", "discussion_repeated"])
+        self.assertNotIn("repeated secret",str(data["activity"]))
 
     def test_background_notifies_once(self):
         self.add("user_message", action={"type": "notify_user", "prompt": "请检查新要求"})
@@ -284,6 +469,33 @@ class TriggerTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(data["requests"][0]["status"],"answered")
         self.assertFalse(data["tasks"])
         self.assertEqual([row["status"] for row in self.log()],["done"])
+
+    def test_actions_deduplicate_by_effective_seat_but_preserve_other_requests(self):
+        self.api("POST","/coordination",dict(action="settings", enabled=False, coordinator="gpt"))
+        for kind in ("request_review","invoke_agent","dispatch_message"):
+            self.add("task_completed", scope="project", action=dict(type=kind, target="gpt", prompt="check"))
+            self.add("task_completed", action=dict(type=kind, prompt="check"))
+        self.add("task_completed", action=dict(type="request_review",target="claude",prompt="check"))
+        self.add("task_completed", action=dict(type="request_review",prompt="verify"))
+        task = self.api("POST","/coordination",dict(action="create_task", title="work"))["tasks"][0]
+        self.api("POST","/coordination",dict(action="update_task", id=task["id"], status="completed"))
+        triggers.tick(self.service)
+        self.wait(lambda s: s["runs"] and all(r["status"]=="completed" for r in s["runs"]))
+        triggers.tick(self.service)
+        self.assertCountEqual([c[0] for c in self.calls], ["gpt","gpt","claude","gpt"])
+        with self.service.tx() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM peer_inbox").fetchone()[0],1)
+        self.assertCountEqual([r["status"] for r in self.log()], ["done"]*5+["skipped"]*3)
+        self.assertEqual(sum("target" not in r["action"] for r in self.api("GET","/triggers")["rules"]),4)
+
+    def test_coordinator_resolution_error_does_not_block_other_actions(self):
+        self.add("external", action=dict(type="request_review"))
+        self.add("external")
+        self.api("POST","/signals",dict(request_id="review",text="check"))
+        with patch("backend.coordination.default_seat",side_effect=ValueError("missing seat")):
+            triggers.tick(self.service)
+        self.assertCountEqual([r["status"] for r in self.log()],["error","done"])
+        self.assertFalse(self.calls)
 
     def test_task_ready_assigns_only_when_the_prerequisite_is_done(self):
         self.add("task_ready",action=dict(type="assign_task",target="gpt"))

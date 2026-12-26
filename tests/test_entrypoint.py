@@ -29,6 +29,20 @@ class EntrypointTests(unittest.TestCase):
             self.assertIn(text, result.stdout)
         self.assertFalse(list(self.folder.iterdir()))
 
+    def test_short_launcher_forwards_arguments_without_touching_caller(self):
+        launcher = ROOT / ("workbench.cmd" if os.name == "nt" else "workbench")
+        env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+        for args, code, message in [
+            (["--help"], 0, "--no-open"),
+            (["--no-open", "--data", "临时 目录", "--port", "bad"], 2, "invalid int value"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run([str(launcher), *args], cwd=self.folder, env=env, timeout=15,
+                                        capture_output=True, encoding="utf8")
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stdout + result.stderr)
+        self.assertFalse(list(self.folder.iterdir()))
+
     @unittest.skipUnless(os.name == "nt", "Windows retries refused loopback connections")
     def test_open_free_port_does_not_wait_for_a_refused_connection(self):
         with socket.socket() as sock:

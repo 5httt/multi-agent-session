@@ -116,9 +116,20 @@ module.exports = async (page, cfg, shot) => {
   await dest.selectOption({index:1});
   await send('暂停插话验收');
   await page.getByText('等待写入中插话',{exact:false}).first().waitFor();
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await page.evaluate(() => {
+    window.insertionReceipts = [];
+    window.insertionObserver = new MutationObserver(records => {
+      for (const record of records) for (const el of record.addedNodes) {
+        if (el.matches?.('svg.activity-trail[fill="var(--gemini)"]')) window.insertionReceipts.push(Number(el.dataset.receipt));
+      }
+    });
+    window.insertionObserver.observe(document.body,{childList:true});
+  });
   await send('再加个排序');
   assert.equal(messages.at(-1).continuation,undefined);
   await page.getByText('收到排序要求',{exact:false}).first().waitFor();
+  await page.waitForFunction(() => window.insertionReceipts.length > 0);
   await page.fill('#draft','分页限制改成十行');
   await page.click('[data-pause-all]');
   await page.press('#draft','Enter');
@@ -133,6 +144,14 @@ module.exports = async (page, cfg, shot) => {
   assert.deepEqual(fresh.map(r=>r.role),['backend','backend','review']);
   assert.equal(fresh[1].retry_of, fresh[0].id);
   assert.equal(resumed.chat.contract_id, before.chat.contract_id);
+  const insertion = resumed.events.find(e=>e.event_type==='user_interjection' && e.text==='再加个排序');
+  const receipt = resumed.events.find(e=>e.event_type==='supplement_delivered' && e.refs.includes(insertion.id));
+  const flights = await page.evaluate(() => {
+    window.insertionObserver.disconnect();
+    return window.insertionReceipts;
+  });
+  assert.equal(flights.filter(id=>id===receipt.id).length,1,'本轮插话应显示一次实际投递');
+  assert.equal(new Set(flights).size,flights.length,'同一回执只显示一次动效');
   assert.equal(messages.filter(m=>m.text==='分页限制改成十行').length,1);
 
   // Saving a graph in a serial writer must not interrupt it. The user can
@@ -238,6 +257,36 @@ module.exports = async (page, cfg, shot) => {
   await page.waitForFunction(() => document.querySelector('#crumb-chat').textContent === '新题目' &&
     document.querySelectorAll('[data-comp-target]').length === 2);
   const room = await page.getAttribute('[data-open-chat].active','data-open-chat');
+  const edit = page.locator('#contact-edit');
+  await edit.waitFor();
+  assert.equal(await edit.getAttribute('aria-pressed'), 'false');
+  await page.fill('#draft', '保留待发送的草稿');
+  await edit.click();
+  await page.waitForSelector('#contact-edit[aria-pressed=true]:enabled');
+  assert.equal(await page.inputValue('#draft'), '保留待发送的草稿');
+  await page.reload();
+  await page.waitForSelector('#contact-edit[aria-pressed=true]');
+  await page.click('[data-comp-all]');
+  assert.equal(await edit.isVisible(), false);
+  await page.click('#contact-target');
+  await send('模拟对接直改验收');
+  await page.locator('[data-contact-delivery]').filter({hasText:'本轮变更 1 个文件'}).waitFor();
+  const editReport = page.locator('.exec-report-card').filter({hasText:'inline-edit.py'});
+  await editReport.locator('summary').click();
+  assert.equal(await editReport.locator('[data-open-code-view]').count(), 0);
+  await shot('liaison-edit');
+  await editReport.locator('[data-file-path="inline-edit.py"]').click();
+  await page.locator('#file-preview-pane .fp-line').filter({hasText:'新标题'}).waitFor();
+  await page.click('#fp-close');
+  const edited = await page.evaluate(async id => (await import('/js/api.js')).api.chatView(id), room);
+  assert.equal(edited.chat.phase, first.chat.phase);
+  assert.deepEqual(edited.runs.map(r => r.role), ['direct']);
+  assert.equal(await page.evaluate(async id => (await (await import('/js/api.js')).api.listWorkflowRuns(id)).runs.length, room), 0);
+  await page.selectOption('#contact-seat', 'gemini');
+  await page.waitForSelector('#contact-edit[aria-pressed=false]:enabled');
+  await page.selectOption('#contact-seat', 'gpt');
+  await page.waitForFunction(() => !document.querySelector('#contact-seat').disabled &&
+    document.querySelector('#contact-target').textContent.toLowerCase().includes('gpt'));
   await page.evaluate(async id => {
     const {api} = await import('/js/api.js');
     const {revision} = await api.getWorkflowDraft(id);
@@ -246,8 +295,15 @@ module.exports = async (page, cfg, shot) => {
       edges:[{id:'a',source:'start',outcome:'next',target:'talk'}, {id:'b',source:'talk',outcome:'consensus',target:'end'}],
     };
     await api.saveWorkflowDraft(id,{revision,graph});
-    await api.startWorkflowRun(id,{request_id:'busy-verify'});
   }, room);
+  assert.equal(await page.getAttribute('#contact-target','aria-pressed'), 'true');
+  await send('模拟对接派发验收');
+  assert.equal(messages.at(-1).task, 'liaison');
+  const dispatch = page.locator('[data-contact-delivery]').filter({hasText:'已派发 · 工作流 #'});
+  await dispatch.waitFor();
+  await page.reload();
+  await dispatch.waitFor();
+  assert.equal(await page.evaluate(async id => (await (await import('/js/api.js')).api.listWorkflowRuns(id)).runs.length, room), 1);
   const reason = page.locator('#running-bar [data-wait-code="codex_busy"]');
   await reason.waitFor();
   for (const target of ['#phase-badge', '#workflow-mode-badge', '.chat-link.active .chat-status']) {

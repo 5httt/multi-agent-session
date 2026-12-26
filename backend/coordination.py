@@ -157,7 +157,16 @@ def configure(service, db, room, data):
     if action == "liaison":
         fields(data, ("action", "seat"))
         chosen = seat(db, rid, data.get("seat"), optional=True)
-        db.execute("UPDATE rooms SET liaison_id=? WHERE id=?", (chosen or None, rid))
+        db.execute("UPDATE rooms SET liaison_id=?,liaison_edit_seat=NULL WHERE id=?", (chosen or None, rid))
+    elif action == "liaison_edit":
+        from backend.framework import seats
+        fields(data, ("action", "enabled", "seat"))
+        if type(data.get("enabled")) is not bool:
+            raise ApiError(400, "请指定是否允许对接人直接改代码")
+        chosen = seat(db, rid, data.get("seat"))
+        if chosen != liaison(room, seats(db, rid)):
+            raise ApiError(409, "对接人已变更，请刷新后重试")
+        db.execute("UPDATE rooms SET liaison_edit_seat=? WHERE id=?", (chosen if data["enabled"] else None, rid))
     elif action == "settings":
         fields(data, ("action", "enabled", "coordinator"))
         if type(data.get("enabled")) is not bool:
@@ -180,7 +189,15 @@ def configure(service, db, room, data):
         raise ApiError(400, "未知协作操作")
 
 
-def request(db, room, sender, target, message, *, origin=None, wait=False, review=False):
+def send_message(db, rid, sender, target, message):
+    from backend.framework import tagged
+    seq = tagged(db, rid, "command", sender, message, event_type="agent_request",
+                 visibility="directed", targets=[target])
+    db.execute("INSERT INTO peer_inbox(id,room_id,target) VALUES(?,?,?)", (seq, rid, target))
+    return seq
+
+
+def request(db, room, sender, target, message, *, origin=None, wait=False, review=False, assignment=False):
     from backend.framework import enqueue, tagged
     rid = room["id"]
     seat(db, rid, target)
@@ -193,7 +210,7 @@ def request(db, room, sender, target, message, *, origin=None, wait=False, revie
             raise ApiError(409, "对方已有任务，请使用异步请求，避免互相等待")
         if db.execute("SELECT count(*) FROM peer_requests WHERE status='pending' AND waiting=1").fetchone()[0] >= 6:
             raise ApiError(409, "等待答复的席位较多，请改为异步请求")
-    prefix = "请审查并说明依据" if review else "请答复"
+    prefix = "请审查并说明依据" if review else "请执行调查并提交结果与依据" if assignment else "请答复"
     seq = tagged(db, rid, "command", sender, f"@{target} {prefix} · {message}", event_type="agent_request",
                  targets=[target], visibility="directed")
     task = enqueue(db, rid, target, "direct", seq, seq, params={"_peer":seq}, visibility="directed")
@@ -215,23 +232,25 @@ def settle(db, task_id, answer=None):
                    "AND p.sender!='system'", (task_id,))
 
 
-def instructions(db, room, run):
+def instructions(db, room, run, *, service=None):
     if run["visibility"] == "private":
         return ""
     rid = room["id"]
     enabled, _ = settings(db, rid)
     params = json.loads(run["params"])
     if params.get("_liaison"):
-        return ""
+        from backend import liaison_dispatch
+        return liaison_dispatch.instructions(service, db, service.find(db, rid), run, run["source_id"])
     if params.get("_peer"):
-        return "\n公开协作请求。只提供答复或审查意见，禁止改动文件、转派或推进工作流；正文将自动回传。"
+        return "\n公开协作请求。直接回答所问，附证据位置和未核实项。禁止改动文件、转派或推进工作流。正文将自动回传。"
     if not enabled:
         return ""
     pid = run["participant_id"] or run["actor"]
     lines = ["本群已开启公开协作。可选用末行 [[COORDINATE {\"action\":\"list_tasks\"}]] 取得回执后继续。",
              "可用 list_tasks、get_proposal、create_task(title,owner,dependencies)、update_task(id,status,summary,artifacts)、"
-             "send_message(target,text)、ask_agent(target,text,wait布尔值)、request_review(target,text)。"
-             "普通 @ 不触发派发。仅在需要时使用，不可传递私聊或资料内容。"]
+             "send_message(target,text) 留言、ask_agent(target,text,wait) 提问、request_review(target,text) 请求复核。"
+             "交接时写明证据位置、待解决的问题，普通 @ 不触发派发。仅受阻时用 wait=true 等答复，否则继续本职。"
+             "不可传递私聊或资料内容。"]
     lines.append("调度席位 @" + default_seat(db, room) + "，本群席位 " + "、".join(members(db, rid)))
     own = [t for t in tasks(db, rid) if t["status"] not in ("completed","cancelled") and
            (not t["owner"] or t["owner"] == pid or run.get("review_can_finish") or pid == default_seat(db, room))]
@@ -245,12 +264,15 @@ def receipt(service, run, match, cancel, notify):
         result = exchange(service, run, match[1], cancel)
     except (ApiError, ValueError) as exc:
         result = {"error": str(exc)}
-    notify("tool", "协作请求未执行" if "error" in result else "群内协作请求")
+    if isinstance(result, dict) and "error" in result:
+        notify("tool", "协作请求未执行 · " + result["error"])
+    elif not isinstance(result, dict) or "question_id" not in result:
+        notify("tool", "群内协作请求")
     return json.dumps(result, ensure_ascii=False)
 
 
 def exchange(service, run, raw, cancel):
-    from backend.framework import tagged
+    from backend import liaison_dispatch
     rid, sender = run["room_id"], run["participant_id"] or run["actor"]
     data = json.loads(raw)
     if not isinstance(data, dict):
@@ -258,11 +280,15 @@ def exchange(service, run, raw, cancel):
     action = data.get("action")
     with service.tx() as db:
         params = json.loads(run["params"])
-        if (run["visibility"] == "private" or not settings(db, rid)[0] or params.get("_peer") or params.get("_liaison")
-                or cancel.is_set() or not db.execute("SELECT 1 FROM runs WHERE id=? AND room_id=? AND status='running'",
+        if (run["visibility"] == "private" or params.get("_peer") or cancel.is_set()
+                or not db.execute("SELECT 1 FROM runs WHERE id=? AND room_id=? AND status='running'",
                                                    (run["id"],rid)).fetchone()):
             raise ApiError(403, "本次请求不允许主动协作")
         room = service.find(db, rid)
+        if params.get("_liaison") or "question_id" in data:
+            return liaison_dispatch.exchange(service, db, room, run, data)
+        if not settings(db, rid)[0]:
+            raise ApiError(403, "本次请求不允许主动协作")
         if action == "list_tasks":
             return tasks(db, rid)
         if action == "get_proposal":
@@ -284,10 +310,7 @@ def exchange(service, run, raw, cancel):
         if target == sender:
             raise ApiError(409, "请选择其他席位")
         if action in ("send_message","dispatch_message"):
-            seq = tagged(db, rid, "command", sender, message, event_type="agent_request",
-                         visibility="directed", targets=[target])
-            db.execute("INSERT INTO peer_inbox(id,room_id,target) VALUES(?,?,?)", (seq, rid, target))
-            return {"id":seq, "delivery":"pending"}
+            return {"id":send_message(db, rid, sender, target, message), "delivery":"pending"}
         wait = data.get("wait", False)
         if type(wait) is not bool:
             raise ApiError(400, "wait 必须为布尔值")
@@ -367,6 +390,9 @@ def trigger_action(service, db, rid, action, event):
     target = seat(db, rid, target or default_seat(db, room))
     message = "\n".join(filter(None, (prompt, "事件 " + event["type"], source)))
     if kind == "dispatch_message":
+        # The ordinary supplement channel already carries the body and attachment permissions.
+        if event["type"] == "implementation_supplement":
+            message = f"实现期间收到全群补充，请核对原发言 #{event['message_id']}。" + prompt
         seq = tagged(db, rid, "command", "system", message, event_type="agent_request", targets=[target], visibility="directed")
         db.execute("INSERT INTO peer_inbox(id,room_id,target) VALUES(?,?,?)", (seq, rid, target))
         return f"消息 #{seq} 已排入 @{target} 的下一次请求"

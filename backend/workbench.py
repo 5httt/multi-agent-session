@@ -1,5 +1,6 @@
 """Projects own working directories. Existing rooms are their public group chats."""
 
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,11 @@ from backend.projects.folder_picker import choose_directory
 
 ACTIVE_LOGINS = ("pending", "reauthorizing")
 
+# Only a new public decision or stop should revive a dismissed reminder.
+ATTENTION_EVENT = """visibility!='private' AND (kind IN ('error','decision','contract')
+    OR event_type IN ('workflow_status','proposal','pause_requested','native_approval','native_approval_answer',
+                      'agent_question','question_answer'))"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runner_connections(runner TEXT PRIMARY KEY, mode TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runner_catalog_cache(
@@ -35,6 +41,8 @@ CREATE TABLE IF NOT EXISTS chat_settings(
  room_id TEXT REFERENCES rooms(id), runner TEXT NOT NULL, overrides TEXT NOT NULL,
  PRIMARY KEY(room_id,runner));
 CREATE TABLE IF NOT EXISTS new_chat_default(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ignored_attention(
+ room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE, stop_key TEXT NOT NULL);
 """
 
 PORTABLE_SEAT_OPTIONS = {"model", "effort", "temperature", "top_p", "max_tokens",
@@ -247,15 +255,7 @@ class Workbench:
             project = dict(self._project(pid))
             del project["writer_chat"]
             project["mcp_servers"] = json.loads(project["mcp_servers"])
-            try:
-                instructions_file = project_sync.local_file(Path(project["path"]), "AGENTS.md")
-                project["instructions"] = (
-                    instructions_file.read_text("utf-8-sig")
-                    if instructions_file.is_file()
-                    else ""
-                )
-            except (OSError, ValueError):
-                project["instructions"] = ""
+            project.update(project_sync.instruction_details(Path(project["path"]), project["name"]))
             project["members"] = []
             for member in self.db.execute(
                 "SELECT * FROM project_members WHERE project_id=? ORDER BY runner", (pid,)
@@ -368,7 +368,11 @@ class Workbench:
                 )
 
     def edit_project(self, pid, data):
-        fields(data, ("name", "instructions", "mcp_servers"))
+        fields(data, ("name", "instructions", "instructions_revision", "mcp_servers"))
+        if "instructions_revision" in data and (
+            "instructions" not in data or not isinstance(data["instructions_revision"], str)
+        ):
+            raise ApiError(400, "请同时提供公约正文和读取时的版本")
         if "instructions" in data and (
             not isinstance(data["instructions"], str) or len(data["instructions"]) > 32000
         ):
@@ -387,13 +391,19 @@ class Workbench:
                 if not work.is_dir():
                     raise ApiError(409, "项目工作目录缺失")
                 if "instructions" in data:
+                    if "instructions_revision" in data:
+                        current = project_sync.instruction_details(work, project["name"])
+                        if current["instructions_revision"] != data["instructions_revision"]:
+                            raise ApiError(409, "AGENTS.md 已变化或无法读取，请重新打开公约核对后再保存。")
                     project_sync.write_text(
                         project_sync.local_file(work, "AGENTS.md"), data["instructions"]
                     )
                 else:
                     project_sync.shared_instructions(work, name, None)
             db.execute("UPDATE projects SET name=?, mcp_servers=? WHERE id=?", (name, servers, pid))
-            if "instructions" in data or "mcp_servers" in data:
+            # Versioned edits only change AGENTS.md. Preserve the sync behaviour
+            # for older API clients and for explicit MCP changes.
+            if "mcp_servers" in data or ("instructions" in data and "instructions_revision" not in data):
                 self._sync(self._project(pid), chat_index.ACTORS)
             return self.project(pid)
 
@@ -523,7 +533,8 @@ class Workbench:
         if quota:
             try:
                 existed = antigravity._project_for_folder(work, preferred)
-                native_id = antigravity.ensure_project(work, preferred)
+                # Opening the sidebar must never start the interactive --new-project command.
+                native_id = existed if activate else antigravity.ensure_project(work, preferred)
             except (OSError, ValueError) as exc:
                 native_error = str(exc)
         with self.service.tx():
@@ -631,9 +642,8 @@ class Workbench:
                     self._insert_chat(pid, rid, data.get("name") or "新题目", name)
             # The index survives a failed setup so opening the same folder can retry it.
             project = self.sync(pid, {}, activate=True)
-            project["native_project_error"] = self.service.library.register_codex(project)
             if legacy:
-                return {"id": rid, "native_sync": self.service.library.sync(rid)}
+                return {"id": rid}
             return dict(project, created=True) if open_existing else project
 
     def _insert_chat(self, pid, rid, title, legacy_dir=None, seats=None):
@@ -778,7 +788,7 @@ class Workbench:
                     )
             if settings or "discussion" in data:
                 self.service.framework.settings(self.db, self.service.find(self.db, rid), settings)
-        return {"id": rid, "project_id": pid, "title": title, "native_sync": self.service.library.sync(rid)}
+        return {"id": rid, "project_id": pid, "title": title}
 
     def _canonical(self, runner, values):
         values = dict(values)
@@ -915,9 +925,6 @@ class Workbench:
                 )
                 if not rid:
                     self.validate_overrides(runner, pid)
-                if "agent_id" in patch:
-                    scope = "id" if rid else "project_id"
-                    db.execute(f"UPDATE rooms SET native_index_title=NULL WHERE {scope}=?", (key,))
             resolved, overrides = self.member_settings(pid, runner, rid)
             if patch is not None:
                 requested = patch.get("effort")
@@ -1200,8 +1207,6 @@ class Workbench:
                 old = self.service.framework.sources.one("auth_accounts", self.default_account_id("gemini"))
                 db.execute("UPDATE auth_accounts SET status=?,detail=?,models=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                            (old["status"], old["detail"], json.dumps(old["models"]), old["id"]))
-            if self.gemini_mode != mode:
-                self.db.execute("UPDATE rooms SET native_index_title=NULL")
             same_mode = self.gemini_mode == mode
             self.gemini_mode = mode
             self.service.framework.sources.ensure_account_agents()
@@ -1250,7 +1255,22 @@ class Workbench:
                 "models": runner_catalog.model_options(info["models"]) if ready or cached else [],
             }
 
-    def sidebar(self):
+    def set_attention(self, rid, data):
+        fields(data, ("key", "ignored"))
+        if not isinstance(data.get("key"), str) or not data["key"] or type(data.get("ignored")) is not bool:
+            raise ApiError(400, "请指定当前提醒和是否忽略")
+        with self.service.tx() as db:
+            self.service.find(db, rid)
+            chat = self.sidebar(room_id=rid)["chats"][0]
+            if data["key"] != chat.get("attention_key"):
+                raise ApiError(409, "待处理事项已变化，请查看最新提醒")
+            if data["ignored"]:
+                db.execute("INSERT OR REPLACE INTO ignored_attention VALUES(?,?)", (rid, data["key"]))
+            else:
+                db.execute("DELETE FROM ignored_attention WHERE room_id=?", (rid,))
+            return dict(ignored=data["ignored"])
+
+    def sidebar(self, *, room_id=None):
         """List all projects and chats without loading project files or resolving Agent settings."""
         with self.service.condition:
             projects = [dict(r) for r in self.db.execute(
@@ -1258,13 +1278,15 @@ class Workbench:
             folders = [dict(r) for r in self.db.execute(
                 "SELECT id,name,project_id FROM sidebar_folders ORDER BY name,id")]
             pending = self.service.framework.native_approvals
-            approvals = {row[0] for row in self.db.execute(
-                "SELECT room_id FROM events WHERE id IN (SELECT value FROM json_each(?)) AND visibility!='private'",
-                (json.dumps(list(pending)),))} if pending else set()
+            approvals = dict(self.db.execute(
+                "SELECT room_id,max(id) FROM events WHERE id IN (SELECT value FROM json_each(?)) "
+                "AND visibility!='private' GROUP BY room_id",
+                (json.dumps(list(pending)),))) if pending else {}
             chats = []
             for row in self.db.execute(f"""
                 SELECT c.id,c.title,c.phase,c.project_id,c.folder_id,c.library_deleting,
-                  w.status AS workflow_status,
+                  w.status AS workflow_status,w.current_entry_id,i.stop_key,
+                  (SELECT max(id) FROM events WHERE room_id=c.id AND {ATTENTION_EVENT}) AS stop_event,
                   (SELECT max(id) FROM completion_reports f WHERE f.room_id=c.id) AS completion_id,
                   EXISTS(SELECT 1 FROM runs r WHERE r.room_id=c.id AND r.visibility!='private'
                          AND r.status IN ('queued','running','stopping')) AS busy,
@@ -1273,8 +1295,9 @@ class Workbench:
                   {workflow_status.FIELDS},NULL AS node_name
                 FROM rooms c LEFT JOIN workflow_runs w ON w.room_id=c.id
                   AND w.status IN ('running','waiting_human','stopping')
-                {workflow_status.JOINS} ORDER BY c.rowid
-            """):
+                LEFT JOIN ignored_attention i ON i.room_id=c.id
+                {workflow_status.JOINS} {"WHERE c.id=?" if room_id else ""} ORDER BY c.rowid
+            """, (room_id,) if room_id else ()):
                 chat = {k:row[k] for k in ("id", "title", "phase", "project_id", "folder_id", "library_deleting",
                                            "workflow_status", "completion_id")}
                 attention = {"awaiting_approval": "待拍板", "paused": "已暂停",
@@ -1287,6 +1310,13 @@ class Workbench:
                 if row["id"] in approvals:
                     attention = "待授权"
                 chat["attention"] = "待清理" if row["library_deleting"] else attention
+                if attention and not row["library_deleting"]:
+                    stop = [row["id"], attention, row["phase"], row["current_entry_id"], row["task_id"],
+                            row["stop_event"], row["waiting"], approvals.get(row["id"])]
+                    key = hashlib.sha256(json.dumps(stop).encode()).hexdigest()
+                    chat["attention_key"] = key
+                    if row["stop_key"] == key:
+                        chat["ignored_attention"], chat["attention"] = attention, None
                 if reason and chat["attention"] == reason["label"]:
                     chat["attention_severity"] = reason["severity"]
                 chat["busy"] = bool(row["busy"] or row["workflow_status"] in ("running", "stopping"))
@@ -1303,7 +1333,9 @@ class Workbench:
             turn["binding_id"] = turn.pop("chat_id")
             turn["chat_id"] = rid
         participants, profiles = self.service.framework.participant_views(self.db, room)
-        snap["room"]["liaison"] = liaison(room, participants)
+        contact = liaison(room, participants)
+        snap["room"]["liaison"] = contact
+        snap["room"]["liaison_edit"] = bool(contact and room["liaison_edit_seat"] == contact)
         active = {row["actor"]: row for row in snap["chats"] if row["active"]}
         members = []
         for seat in participants:
@@ -1336,6 +1368,10 @@ class Workbench:
         match method, parts[1:]:
             case "GET", ["sidebar"]:
                 return 200, self.sidebar()
+            case "GET", ["coding-convention"]:
+                return 200, dict(instructions=project_sync.coding_convention())
+            case "POST", ["chats", rid, "attention"]:
+                return 200, self.set_attention(rid, data)
             case ("GET" | "POST" | "DELETE"), ["chat-defaults"]:
                 with self.service.condition if method == "GET" else self.service.tx():
                     if method == "POST":

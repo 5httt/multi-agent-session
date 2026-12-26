@@ -141,4 +141,45 @@ module.exports = async function verifyWorkflowRoutes(page, cid, shot) {
   await openCanvas();
   await checkSelected();
   await shot('workflow-route-taken');
+
+  // Even legacy drafts keep the writer and send the decision to the designated reviewer.
+  const crossReview = await page.evaluate(async ({cid,id,entry}) => {
+    const {api} = await import('/js/api.js');
+    await api.workflowRunAction(cid, id, {action:'cancel', entry_id:entry, request_id:'end-route-check'});
+    const {revision} = await api.getWorkflowDraft(cid);
+    await api.saveWorkflowDraft(cid, {revision, graph:{
+      nodes:[{id:'start',kind:'start'},
+        {id:'write',module:'implement',agents:['gpt'],task:'审查席位修复验收'},
+        {id:'review',module:'review',agents:['gpt'],route_policy:'reviewer',route_agent:'gemini',task:'交叉审查验收',
+          exclude_previous_writer:true,inputs:['write']},
+        {id:'end',kind:'end'}],
+      edges:[{id:'go',source:'start',target:'write',outcome:'next'},
+        {id:'done',source:'write',target:'review',outcome:'completed'},
+        {id:'ok',source:'review',target:'end',outcome:'approved'},
+        {id:'fix',source:'review',target:'write',outcome:'changes_requested',loop:true}],
+    }});
+    return api.startWorkflowRun(cid, {request_id:'reviewer-repair'});
+  }, {cid,id,entry:run.current_entry_id});
+  const finished = await page.evaluate(async ([cid, id]) => {
+    const {api} = await import('/js/api.js');
+    const deadline = Date.now() + 10000;
+    for (;;) {
+      const state = await api.getWorkflowRun(cid, id);
+      if (state.status !== 'running' || Date.now() >= deadline) return state;
+      await new Promise(resolve => setTimeout(resolve, 75));
+    }
+  }, [cid, crossReview.id]);
+  assert.equal(finished.status, 'completed', finished.error);
+  assert.deepEqual(finished.entries.map(e => e.node_id), ['write', 'review']);
+  const panel = finished.entries.at(-1);
+  assert.deepEqual(panel.receipts.map(r => r.agent), ['gpt']);
+  assert.deepEqual(panel.route_voters, ['gemini']);
+  await page.reload();
+  await page.waitForSelector('#sse-indicator.live', {state:'attached'});
+  await page.click('#tab-mode-workflow');
+  await page.click('[data-wf-mode="draft"]');
+  await page.click('[data-wf-node="review"]');
+  assert.equal(await page.inputValue('#wfi-route-agent'), 'gemini');
+  assert.equal(await page.locator('#wfi-excl-writer').count(), 0);
+  assert.match(await page.innerText('.wf-route-editor'), /优先交叉审查/);
 };

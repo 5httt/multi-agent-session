@@ -8,7 +8,9 @@ import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
+from backend.agents import drivers
 from backend.agents.codex_turns import CodexThread
 from backend.agents.native_turns import AcpSession, StreamTurns
 
@@ -110,6 +112,84 @@ for line in sys.stdin:
 
 
 class WorkflowPermissionTests(unittest.TestCase):
+    def test_claude_fast_is_process_local_on_new_and_resumed_sessions(self):
+        for tier, expected in (("fast", True), ("standard", False), (None, None)):
+            for persistent in (False, True):
+                with self.subTest(tier=tier, persistent=persistent), patch.object(drivers, "_launcher", return_value=["claude"]):
+                    native = dict(mode="plan")
+                    if tier:
+                        native["service_tier"] = tier
+                    cfg = dict(model="opus", native_effort="high", native_permissions=native)
+                    session = "00000000-1234-4000-a000-000000000012" if persistent else None
+                    args = drivers._args("claude", "review", session, None, cfg, persistent=persistent)
+                    self.assertEqual(args[args.index("--model") + 1], "opus")
+                    self.assertEqual(args[args.index("--effort") + 1], "high")
+                    self.assertEqual(args[args.index("--permission-mode") + 1], "plan")
+                    if expected is None:
+                        self.assertNotIn("--settings", args)
+                    else:
+                        self.assertEqual(args.count("--settings"), 1)
+                        self.assertEqual(json.loads(args[args.index("--settings") + 1]), dict(fastMode=expected))
+
+    def test_claude_fast_preserves_other_settings_and_skips_borrowed_connections(self):
+        cfg = dict(native_permissions={"service_tier": "fast"})
+        with patch.object(drivers, "_launcher", return_value=["claude", "--settings", '{"disableAllHooks":true}']):
+            args = drivers._args("claude", "review", None, None, cfg)
+            self.assertEqual(args.count("--settings"), 1)
+            self.assertEqual(json.loads(args[args.index("--settings") + 1]), dict(disableAllHooks=True, fastMode=True))
+        with patch.object(drivers, "_launcher", return_value=["claude"]):
+            cfg["borrow_url"] = "https://example.invalid"
+            self.assertNotIn("--settings", drivers._args("claude", "review", None, None, cfg))
+
+    def test_codex_fast_is_per_turn_checked_against_the_actual_model(self):
+        script = r'''
+import json, sys
+sid, catalog = sys.argv[1:]
+def emit(**msg): print(json.dumps(msg), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg: continue
+    method, params = msg['method'], msg['params']
+    assert 'serviceTier' not in params
+    if method.startswith('thread/'):
+        emit(id=msg['id'], result=dict(thread={'id':sid},model='selected'))
+    elif method == 'model/list':
+        assert catalog != 'unused'
+        if catalog == 'error':
+            emit(id=msg['id'], error=dict(code=-32601,message='unsupported'))
+        elif not params.get('cursor'):
+            emit(id=msg['id'], result=dict(data=[dict(id='other',serviceTiers=[dict(id='priority')])],nextCursor='page2'))
+        else:
+            model = dict(model='selected',serviceTiers=[dict(id='ultrafast')])
+            if catalog == 'fast': model['serviceTiers'].append(dict(id='priority',name='Fast'))
+            emit(id=msg['id'], result=dict(data=[model]))
+    elif method == 'turn/start':
+        emit(id=msg['id'],result={'turn':{'id':'t'}})
+        text = params.get('serviceTierForTurn','inherit') + '/' + params['effort']
+        emit(method='item/completed',params={'threadId':sid,'turnId':'t','item':{'type':'agentMessage','text':text}})
+        emit(method='turn/completed',params={'threadId':sid,'turn':{'id':'t','status':'completed'}})
+    else:
+        emit(id=msg['id'],result={})
+'''
+        sid = "00000000-1234-4000-a000-000000000012"
+        with tempfile.TemporaryDirectory() as tmp:
+            for tier, catalog, native, expected in [
+                (None, "unused", None, "inherit"), ("standard", "unused", sid, "default"),
+                ("fast", "fast", None, "priority"), ("fast", "fast", sid, "priority"),
+                ("fast", "unsupported", None, "default"), ("fast", "error", sid, "default"),
+            ]:
+                with self.subTest(tier=tier, catalog=catalog, native=native), ExitStack() as stack:
+                    events = []
+                    def notify(key, value):
+                        events.append((key, value))
+                    settings = dict(native_effort="high", native_permissions={"service_tier": tier} if tier else {})
+                    thread = CodexThread(stack, [sys.executable, "-u", "-c", script, sid, catalog], None, "direct",
+                                         native, Path(tmp), notify, threading.Event(), settings)
+                    for prompt in ("first", "followup"):
+                        self.assertEqual(thread.turn(prompt, thread.native, notify)[0], expected + "/high")
+                    self.assertEqual(any(k == "progress" and "标准" in v for k, v in events),
+                                     tier == "fast" and expected == "default")
+
     def test_explicit_mode_reaches_new_and_resumed_native_sessions(self):
         sid = "00000000-1234-4000-a000-000000000012"
         program = r'''

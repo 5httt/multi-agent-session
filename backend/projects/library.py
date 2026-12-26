@@ -1,4 +1,4 @@
-"""Sidebar organization and synchronization of native conversations owned by a room."""
+"""Sidebar organization and tracking of native conversations owned by a room."""
 
 import sqlite3
 import subprocess
@@ -9,7 +9,7 @@ from pathlib import Path
 from backend import media
 from backend.projects import library_storage
 
-from backend.agents.native_history import NativeStore, client_home, registered_history_dirs
+from backend.agents.native_history import NativeStore, client_home
 from backend.workbench import ApiError, fields, label
 
 SCHEMA = """
@@ -31,7 +31,6 @@ class Library:
         self.s = service
         self.store = NativeStore() if store is None else store
         self.lock = threading.RLock()
-        self.syncing = set()
 
     def folders(self, project=None):
         return [dict(r) for r in self.s.db.execute(
@@ -80,20 +79,6 @@ class Library:
         db.execute(f"UPDATE {table} SET folder_id=? WHERE id=?", (folder, key))
         return {"id": key, "folder_id": folder}
 
-    def register_codex(self, project):
-        if not self.store:
-            return
-        home = client_home("gpt").resolve()
-        with self.lock:
-            try:
-                with self.s.condition:
-                    self.s.workbench._project(project["id"])
-                self.store.ensure_codex_project(home, Path(project["path"]), project)
-                with self.s.tx() as db:
-                    self.track_project(db, project["id"], "gpt", home)
-            except ERRORS as exc:
-                return str(exc)
-
     @staticmethod
     def track_project(db, pid, client, home, folder=None):
         db.execute("INSERT INTO native_projects VALUES(?,?,?,?) ON CONFLICT(project_id,client,home) "
@@ -101,10 +86,14 @@ class Library:
                    (pid, client, str(home), str(folder) if folder else None))
 
     def remember(self, db, bid, src, sid, work, title=None):
-        if not self.store or not sid or src["runner"] not in ("gpt", "gemini", "claude"):
+        if not self.store or not sid:
             return
         client = "antigravity" if src["connection"] == "account" else src["runner"]
-        home = client_home(client, src.get("account", {}).get("config_dir")).resolve()
+        if client not in ("gpt", "gemini", "claude", "antigravity"):
+            if not src.get("_session_home"):
+                return
+            client = src["adapter"]
+        home = src.get("_session_home") or client_home(client, src.get("account", {}).get("config_dir")).resolve()
         db.execute("INSERT INTO native_mirrors VALUES(?,?,?,?,?,?,?) ON CONFLICT(binding_id,route,native) DO UPDATE "
                    "SET title=coalesce(excluded.title,native_mirrors.title)",
                    (bid, src["route"], client, str(home), sid, str(work), title))
@@ -113,79 +102,6 @@ class Library:
     def busy(db, rooms):
         return any(db.execute("SELECT 1 FROM runs WHERE room_id=? AND (exit_guard IS NOT NULL OR status IN ('queued','running','stopping'))",
                               (rid,)).fetchone() for rid in rooms)
-
-    def sync(self, rid, *, pending_only=False):
-        result = {"synced": [], "errors": {}}
-        if not self.store:
-            return result
-        with self.lock:
-            with self.s.condition:
-                db = self.s.db
-                room = self.s.find(db, rid)
-                project = dict(self.s.workbench._project(room["project_id"]))
-                if self.busy(db, [rid]):
-                    raise ApiError(409, "请等当前执行结束后再同步原生会话")
-                members = db.execute("SELECT * FROM chat_participants WHERE room_id=? AND removed=0", (rid,)).fetchall()
-                self.syncing.add(rid)
-            try:
-                for m in members:
-                    try:
-                        if self.sync_member(room, project, m, pending_only):
-                            result["synced"].append(m["id"])
-                    except ERRORS as exc:
-                        result["errors"][m["id"]] = str(exc)
-            finally:
-                with self.s.condition:
-                    self.syncing.discard(rid)
-            with self.s.tx() as db:
-                db.execute("UPDATE rooms SET native_index_title=? WHERE id=?",
-                           (None if result["errors"] else room["title"], rid))
-            return result
-
-    def sync_member(self, room, project, member, pending_only):
-        rid, seat = room["id"], member["id"]
-        with self.s.tx() as db:
-            agent = self.s.framework.sources.one("agents", member["agent_id"])
-            if agent["source_kind"] not in ("cli", "local_profile") and not agent["source_config"].get("borrow_runner"):
-                return False
-            _, src = self.s.framework.effective(db, room, member, {})
-            if src["kind"] not in ("cli", "local_profile") and not src.get("borrow_runner"):
-                return False
-            client = "antigravity" if src["connection"] == "account" else src["runner"]
-            if client not in ("gpt", "gemini", "claude", "antigravity"):
-                return False
-            home = client_home(client, src.get("account", {}).get("config_dir")).resolve()
-            bind = db.execute("SELECT * FROM chats WHERE room_id=? AND actor=? AND active=1", (rid, seat)).fetchone()
-            if not bind:
-                db.execute("INSERT INTO chats(room_id,actor,name,active) VALUES(?,?,'初始',1)", (rid, seat))
-                bind = db.execute("SELECT * FROM chats WHERE room_id=? AND actor=? AND active=1", (rid, seat)).fetchone()
-            bid, route = bind["id"], src["route"]
-            old = db.execute("SELECT native FROM session_routes WHERE binding_id=? AND route=?", (bid, route)).fetchone()
-            mirror = db.execute("SELECT * FROM native_mirrors WHERE binding_id=? AND route=? ORDER BY rowid DESC LIMIT 1",
-                                (bid, route)).fetchone()
-            native = old[0] if old and old[0] else None
-            if not native and src["legacy"]:
-                native = bind["account_native" if client == "antigravity" else "native"]
-            if not native and mirror:
-                native = mirror["native"]
-            title = room["title"] if bind["name"] == "初始" else f'{room["title"]} · {bind["name"]}'
-            if pending_only and old and mirror and old[0] == mirror["native"] and mirror["title"] == title:
-                return True
-
-        existing_dirs = registered_history_dirs(client, home) if client in ("claude", "gemini") and not native else None
-
-        def remember(sid, named=None, directory=None):
-            with self.s.tx() as db:
-                owned = directory if directory and existing_dirs is not None and directory.resolve() not in existing_dirs else None
-                self.track_project(db, project["id"], client, home, owned)
-                self.remember(db, bid, src, sid, work, named)
-
-        work = Path(bind["legacy_dir"] if bind["legacy_dir"] and client == "gemini" else project["path"])
-        sid = self.store.sync(client, home, work, project, title, native, remember)
-        with self.s.tx() as db:
-            self.s.framework.save_native(db, bid, src, sid, bind["since"])
-            remember(sid, title)
-        return True
 
     def references(self, db):
         # Count bindings even when inactive, private, removed, or attached to a different account now.
@@ -199,20 +115,21 @@ class Library:
                     default = b["legacy_dir"] if b["legacy_dir"] and client == "gemini" else b["path"]
                     refs.setdefault(key, {}).setdefault(b["room_id"], Path(work or default))
 
-            homes = {}
+            recorded = set()
             for m in db.execute("SELECT * FROM native_mirrors WHERE binding_id=?", (b["id"],)):
-                homes[m["route"], m["native"]] = m["home"]
+                recorded.add((m["client"], m["native"]))
                 add(m["client"], m["home"], m["native"], m["work"])
             for row in db.execute("SELECT route,native FROM session_routes WHERE binding_id=?", (b["id"],)):
                 parts = row["route"].split("|")
                 if len(parts) != 5 or parts[1] not in ("gpt", "gemini", "claude") or not row["native"]:
                     continue
                 client = "antigravity" if parts[4] == "account" else parts[1]
-                home = homes.get((row["route"], row["native"])) or client_home(client, profiles.get(parts[2]))
-                add(client, home, row["native"])
+                if (client, row["native"]) not in recorded:
+                    add(client, client_home(client, profiles.get(parts[2])), row["native"])
             if b["actor"] in ("gpt", "gemini", "claude"):
-                add(b["actor"], client_home(b["actor"]), b["native"])
-                if b["actor"] == "gemini":
+                if (b["actor"], b["native"]) not in recorded:
+                    add(b["actor"], client_home(b["actor"]), b["native"])
+                if b["actor"] == "gemini" and ("antigravity", b["account_native"]) not in recorded:
                     add("antigravity", client_home("antigravity"), b["account_native"])
         return refs
 
@@ -284,20 +201,12 @@ class Library:
                 pending = data.get("pending_only", False)
                 if type(pending) is not bool:
                     raise ApiError(400, "pending_only 需要布尔值")
-                return 200, self.sync(rid, pending_only=pending)
+                # Old tabs can still request title synchronization. Never create a native session here.
+                with self.s.condition:
+                    self.s.find(self.s.db, rid)
+                return 200, {"synced": [], "errors": {}}
             case "POST", ["projects", pid, "native-sync"]:
                 fields(data, ())
                 with self.s.condition:
-                    project = dict(self.s.workbench._project(pid))
-                    chats = self.s.db.execute("SELECT id,title FROM rooms WHERE project_id=?", (pid,)).fetchall()
-                errors = {}
-                if error := self.register_codex(project):
-                    errors["Codex 项目"] = error
-                for room in chats:
-                    try:
-                        report = self.sync(room["id"])
-                        errors.update({f"{room['title']} · {seat}": msg for seat, msg in report["errors"].items()})
-                    except ApiError as exc:
-                        errors[f"{room['title']} · {room['id'][:8]}"] = str(exc)
-                return 200, {"chats": len(chats), "errors": errors}
-
+                    self.s.workbench._project(pid)
+                return 200, {"chats": 0, "errors": {}}

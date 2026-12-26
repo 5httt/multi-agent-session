@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+build=3.13.18+20261215
+
+start() {
+    interpreter=$1
+    shift
+    exec "$interpreter" -E -X utf8 -B "$root/main.py" --open "$@"
+}
+
+for python in python3 python; do
+    if command -v "$python" >/dev/null 2>&1 &&
+       "$python" -E -B -c 'import sqlite3, sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+        start "$python" "$@"
+    fi
+done
+
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64) target=x86_64-unknown-linux-gnu; digest=ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7 ;;
+    Linux:aarch64|Linux:arm64) target=aarch64-unknown-linux-gnu; digest=6ba18019c976442543df14609e3c8d32943a85dff417900cea3fc9290a61748d ;;
+    Darwin:x86_64) target=x86_64-apple-darwin; digest=f42a1c210e73a27dcbecb5bafc0ef6733b5d9f2606c73fc714ecef3e3428cfc0 ;;
+    Darwin:arm64) target=aarch64-apple-darwin; digest=d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8 ;;
+    *) echo "请安装 Python 3.12+ 后重试，Windows 请使用 workbench.cmd。" >&2; exit 1 ;;
+esac
+runtime="$root/.runtime/cpython-$build-$target"
+python="$runtime/bin/python3"
+if [ ! -x "$python" ]; then
+    echo "首次启动，正在为当前工作台下载 Python $build …" >&2
+    mkdir -p "$root/.runtime"
+    stage=$(mktemp -d "$root/.runtime/setup-XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    url="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-$build-$target-install_only_stripped.tar.gz"
+    curl -fL --proto '=https' --retry 2 --connect-timeout 15 -o "$stage/runtime.tar.gz" "$url"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum < "$stage/runtime.tar.gz")
+    else
+        actual=$(shasum -a 256 < "$stage/runtime.tar.gz")
+    fi
+    if [ "${actual%% *}" != "$digest" ]; then
+        echo "Python 下载校验失败，未安装。请重试或安装 Python 3.12+。" >&2
+        exit 1
+    fi
+    tar -xzf "$stage/runtime.tar.gz" -C "$stage"
+    "$stage/python/bin/python3" -E -B -c 'import sqlite3, ssl'
+    if [ ! -x "$python" ]; then mv "$stage/python" "$runtime"; fi
+    rm -rf "$stage"
+    trap - EXIT
+fi
+start "$python" "$@"

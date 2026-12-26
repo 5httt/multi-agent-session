@@ -629,6 +629,50 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         with self.assertRaises(room_app.ApiError):
             self.api("PATCH", "/participants/claude/native-permissions", dict(scope="seat", client="claude", reviewer="user"))
 
+    def test_codex_speed_inherits_across_seats_without_changing_reasoning_or_other_clients(self):
+        path = "/participants/gpt/native-permissions"
+        self.api("POST", "/participants", {"id": "second", "agent_id": "gpt"})
+        other = "/participants/second/native-permissions"
+        options = self.api("GET", path)
+        self.assertNotIn("service_tier", options["effective"])
+        self.assertEqual(set(next(c for c in options["controls"] if c["key"] == "service_tier")["choices"]),
+                         {"fast", "standard"})
+        self.api("PATCH", path, dict(scope="project", client="codex", service_tier="fast", mode="read-only"))
+        self.assertEqual(self.api("GET", other)["effective"]["service_tier"], "fast")
+        self.api("PATCH", other, dict(scope="seat", client="codex", service_tier="standard"))
+        seen = []
+        def runner(*args, settings):
+            seen.append(settings["native_permissions"])
+            return self.run_turn(*args, settings=settings)
+        self.service.runner = runner
+        self.send("@second 处理这个问题")
+        self.wait(lambda s: any(e["event_type"] == "direct" for e in s["events"]))
+        self.assertEqual(seen, [dict(service_tier="standard", mode="read-only")])
+        self.api("PATCH", other, dict(scope="seat", client="codex", service_tier=None))
+        self.assertEqual(self.api("GET", other)["effective"]["service_tier"], "fast")
+        gemini_client = self.api("GET", "/participants/gemini/native-permissions")["client"]
+        for seat, client, tier in (("gpt", "codex", "invalid"), ("gpt", "codex", True), ("gemini", gemini_client, "fast")):
+            with self.assertRaises(room_app.ApiError):
+                self.api("PATCH", f"/participants/{seat}/native-permissions",
+                         dict(scope="seat", client=client, service_tier=tier))
+
+    def test_fast_setting_does_not_leak_into_borrowed_runners(self):
+        from backend.agents import native_modes
+        for actor, client in (("claude", "claude"), ("gpt", "codex")):
+            path = f"/participants/{actor}/native-permissions"
+            patch = dict(scope="seat", client=client, service_tier="fast")
+            self.assertEqual(self.api("PATCH", path, patch)["effective"]["service_tier"], "fast")
+            with self.service.tx() as db:
+                room = self.service.find(db, self.rid)
+                src = dict(kind="api", runner=actor, agent_id=actor, borrow_runner=actor)
+                self.assertNotIn("service_tier", native_modes.effective(db, room, actor, src))
+                options = native_modes.settings(db, room, actor, src)
+                self.assertNotIn("controls", options)
+                self.assertNotIn("service_tier", options["seat"])
+                with self.assertRaises(room_app.ApiError):
+                    native_modes.settings(db, room, actor, src, patch)
+            self.assertEqual(self.api("GET", path)["effective"]["service_tier"], "fast")
+
     def test_antigravity_permission_presets_inherit_without_reinterpreting_legacy_auto(self):
         self.service.workbench.gemini_mode = "account"
         path = "/participants/gemini/native-permissions"
@@ -1292,6 +1336,7 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         second = [x for x in self.calls if x[1] == "critique"]
         self.assertEqual(len(second), 2)
         for call in second:
+            self.assertIn("不复述已达成的共识", call[2])
             self.assertTrue(call[3], "本轮应沿用各自的原生会话")
             for sender in ("gemini", "claude"):
                 self.assertEqual(sender + "-evidence" in call[2], sender != call[0])
@@ -1304,6 +1349,8 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
         self.api("POST", "/proposals/2/approve", {"text": "user-edited contract"})
         self.wait(lambda s: s["room"]["phase"] == "done")
         self.assertEqual([(a, r) for a, r, *_ in self.calls[-2:]], [("claude", "backend"), ("gpt", "review")])
+        self.assertIn("改动位置", self.calls[-2][2])
+        self.assertIn("复现条件", self.calls[-1][2])
         self.assertIn("user-edited contract", self.calls[-1][2])
 
     def test_private_and_direct_do_not_start_discussion(self):
@@ -1616,7 +1663,11 @@ class FrameworkTests(FrameworkFixture, unittest.TestCase):
                 self.assertEqual((work / "gpt.txt").read_text(), "gpt")
                 clash = True
             else:
-                self.wait(lambda s: s["room"]["phase"] == "merge_conflict")
+                failed = self.wait(lambda s: s["room"]["phase"] == "merge_conflict")
+                notice = next(e["text"] for e in failed["events"] if e["event_type"] == "merge_conflict")
+                for token in ("@claude", "@gpt", "same.txt", "双方新增", "暂存目录"):
+                    self.assertIn(token, notice)
+                self.assertEqual(notice.count("重试合并"), 1)
                 self.assertEqual(worktree_runs.head(work), head)
                 self.assertFalse((work / "same.txt").exists())
 

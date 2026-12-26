@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from backend import ROOT, coordination, framework, liaison, media, skills, triggers, workbench, workflows
-from backend.agents import agent_sources, antigravity, drivers, runner_catalog, skill_reader
+from backend.agents import agent_sources, antigravity, drivers, runner_catalog, session_storage, skill_reader
 from backend.projects import chat_index, file_library, library, library_storage, workspace_files
 from backend.paths import DEFAULT_DATA, WEB_ROOT, resolved_folder
 from backend.workbench import ApiError
@@ -153,7 +153,7 @@ class RoomService:
                     {
                         "scope": "TEXT",
                         "liaison_id": "TEXT",
-                        "native_index_title": "TEXT",
+                        "liaison_edit_seat": "TEXT",
                         "folder_id": "TEXT REFERENCES sidebar_folders(id) ON DELETE SET NULL",
                         "library_deleting": "INTEGER DEFAULT 0",
                         "ready_role": "TEXT",
@@ -385,7 +385,7 @@ class RoomService:
             room.pop("skill_injections")
             if after is None:
                 events = [
-                    framework.event_data(r, self.framework.native_approvals)
+                    framework.event_data(r, self.framework.native_approvals, db=self.db)
                     for r in self.db.execute(
                         "SELECT * FROM events WHERE room_id=? AND visibility!='private' ORDER BY id",
                         (room_id,),
@@ -499,8 +499,6 @@ class RoomService:
                 self.workbench.turn_login("gemini")  # Recheck external CLI changes outside the transaction.
         with self.tx() as db:
             room = self.find(db, rid)
-            if rid in self.library.syncing:
-                raise ApiError(409, "原生会话正在同步，请稍后再试")
             fingerprint = framework.input_fingerprint(text, "soft", [], "public", {}, [], None, ids, forward)
             prior = db.execute(
                 "SELECT text,id,attachments,request_hash,forwarded_from FROM events WHERE room_id=? AND client_id=?", (rid, key)
@@ -748,7 +746,8 @@ class RoomService:
         )
 
     def guard_process_exit(self, db, run, error):
-        if run["role"] in framework.STAGES or run["role"] == "direct_review":
+        if (run["role"] in framework.STAGES or run["role"] == "direct_review"
+                or run["role"] == "direct" and json.loads(run["params"] or "{}").get("_liaison_edit")):
             db.execute("UPDATE runs SET exit_guard=coalesce(?,native_tree,?) WHERE id=?",
                        (json.dumps(error.tree) if error.tree else None,
                         json.dumps({"boot": drivers.boot_id()}), run["id"]))
@@ -781,7 +780,9 @@ class RoomService:
                     "AND a.status IN ('queued','running','stopping','waiting_user'))) "
                     "AND (r.role NOT IN ('backend','review','frontend','single','worktree','direct_review') OR NOT EXISTS "
                     "(SELECT 1 FROM runs uncertain JOIN rooms uc ON uc.id=uncertain.room_id WHERE uc.project_id=p.id "
-                    "AND (uncertain.exit_guard IS NOT NULL OR (uncertain.workflow_entry_id IS NOT NULL AND uncertain.status='needs_review')))) "
+                    "AND (uncertain.exit_guard IS NOT NULL OR (uncertain.workflow_entry_id IS NOT NULL AND uncertain.status='needs_review') "
+                    "OR (uncertain.role='direct' AND uncertain.status IN ('running','stopping','waiting_user') "
+                    "AND json_extract(uncertain.effective_params,'$.liaison_edit')=1)))) "
                     "AND (r.role NOT IN ('backend','review','frontend','single','worktree','direct_review') "
                     "OR (c.phase!='handoff' AND NOT EXISTS (SELECT 1 FROM rooms h JOIN runs old ON old.advance_id=h.stage_advance_id "
                     "WHERE h.project_id=p.id AND h.phase='handoff' AND old.status='needs_review'))) "
@@ -958,6 +959,9 @@ class RoomService:
             started = time.monotonic()
             rid, role, actor = run["room_id"], run["role"], run["actor"]
             native_col = "account_native" if run["native_client"] == "antigravity" else "native"
+            connection = "account" if native_col == "account_native" else "cli"
+            run["source"] = dict(agent_id=actor, runner=actor, kind="cli", connection=connection,
+                                 route=f"{actor}|{actor}|||{connection}")
             tick = self.run_clock(run["id"])
 
             def callback(kind, text):
@@ -982,6 +986,7 @@ class RoomService:
                     return
                 if kind == "session" and not native:
                     with self.tx() as db:
+                        self.library.remember(db, run["chat_id"], run["source"], text, cwd)
                         db.execute(
                             f"UPDATE chats SET {native_col}=? WHERE id=? AND {native_col} IS NULL",
                             (text, run["chat_id"]),
@@ -1005,6 +1010,7 @@ class RoomService:
                 session = native
                 settings = run["settings"]
                 options = {}
+                local_history = None
                 first_request = True
                 library_request = None
                 recent_parts = []
@@ -1031,6 +1037,9 @@ class RoomService:
                             raise RuntimeError(f"{NAME[actor]} 尚未确认登录，请在 Agent 中心完成登录。")
                         if first_request:
                             self.workbench.prepare_turn_model(actor, settings, cwd)
+                            if self.library.store and self.runner is drivers.run_agent:
+                                local_history = session_storage.prepare(self, run, native, settings)
+                                options["settings"] = settings
                             prompt = framework.skills.inject(prompt, run["skill_injections"], cwd, run, self.skill_library)
                             skill_dirs = run.get("_skill_read_dirs", [])
                             if skill_dirs:
@@ -1159,6 +1168,8 @@ class RoomService:
                         for k in before.keys() | after.keys()
                         if before.get(k) != after.get(k)
                     )
+                if local_history and not cancel.is_set():
+                    session_storage.record(self, local_history, run, public, callback)
                 with self.finish_task(run, started) as db:
                     db.execute(
                         "UPDATE runs SET model_used=coalesce(model_used,?), "
@@ -1179,6 +1190,7 @@ class RoomService:
                         )
                         continue
                     if session:
+                        self.library.remember(db, run["chat_id"], run["source"], session, cwd)
                         db.execute(
                             f"UPDATE chats SET {native_col}=? WHERE id=?",
                             (session, run["chat_id"]),
@@ -1569,7 +1581,11 @@ def make_server(service, port=8768):
             stream = re.fullmatch(r"/api/chats/([a-f0-9]{32})(?:/participants/([\w.-]+))?/events", path)
             if self.command == "GET" and stream:
                 after = framework.event_cursor(self.headers.get("Last-Event-ID") or query.get("after", "0"))
-                return self.events(stream[1], after, stream[2])
+                activity = framework.event_cursor(query["activity"]) if not stream[2] and "activity" in query else None
+                return self.events(stream[1], after, stream[2], activity)
+            preset = re.fullmatch(r"/api/chats/([a-f0-9]{32})/(triggers/presets)/([a-z_]+)", path)
+            if preset:
+                return self.send_payload(*triggers.route(service, self.command, *preset.groups(), data))
             rule = re.fullmatch(r"/api/chats/([a-f0-9]{32})/(triggers|signals)(?:/([0-9]{1,18}))?", path)
             if rule:
                 return self.send_payload(*triggers.route(service, self.command, *rule.groups(), data))
@@ -1622,7 +1638,7 @@ def make_server(service, port=8768):
                     return self.send_payload(200, body, mime, headers, cache="no-cache")
             raise ApiError(404, "未找到")
 
-        def events(self, rid, after, participant):
+        def events(self, rid, after, participant, activity=None):
             with service.condition:
                 room = service.find(service.db, rid)
                 if participant:
@@ -1643,8 +1659,9 @@ def make_server(service, port=8768):
             while not service.stop.is_set():
                 with service.condition:
                     room = service.db.execute(
-                        "SELECT (SELECT max(id) FROM events WHERE room_id=rooms.id) "
-                        "FROM rooms WHERE id=? AND library_deleting=0", (rid,)
+                        "SELECT (SELECT max(id) FROM events WHERE room_id=rooms.id), "
+                        "CASE WHEN ? IS NOT NULL THEN (SELECT max(id) FROM trigger_activity WHERE room_id=rooms.id) END "
+                        "FROM rooms WHERE id=? AND library_deleting=0", (activity,rid)
                     ).fetchone()
                     if not room:
                         return
@@ -1653,17 +1670,25 @@ def make_server(service, port=8768):
                         "SELECT * FROM events WHERE room_id=? AND id>? AND " + visible + " ORDER BY id LIMIT 100",
                         (rid, after, participant) if participant else (rid, after),
                     ).fetchall()
-                    if not batch:
+                    deliveries = {r["id"]: framework.event_data(r, service.framework.native_approvals, db=service.db)
+                                  for r in batch if r["event_type"] == "workflow_completed"}
+                    # Activity notifications have no SSE id and never advance the chat cursor.
+                    latest = room[1]
+                    changed = latest is not None and latest > activity
+                    if not batch and not changed:
                         # Advance only this reader past invisible rows. Never send their IDs to the client.
                         after = max(after, newest)
                         # Other rooms share this condition. Their traffic must not postpone this heartbeat.
                         remaining = heartbeat - time.monotonic()
                         if remaining > 0 and service.condition.wait(timeout=remaining):
                             continue
-                if not batch:
+                if changed:
+                    self.wfile.write(f'event: coordination_activity\ndata: {{"activity_id":{latest}}}\n\n'.encode())
+                    activity = latest
+                elif not batch:
                     self.wfile.write(b": heartbeat\n\n")
                 for row in batch:
-                    obj = framework.event_data(row, service.framework.native_approvals)
+                    obj = deliveries.get(row["id"]) or framework.event_data(row, service.framework.native_approvals)
                     self.wfile.write(
                         f"id: {row['id']}\nevent: {obj['event_type']}\ndata: {json.dumps(obj,ensure_ascii=False)}\n\n".encode()
                     )
@@ -1733,7 +1758,8 @@ def main():
     parser = argparse.ArgumentParser(description="Agent Workbench · 本机多 Agent 群聊与工作流")
     parser.add_argument("--port", type=int, default=8768, help="本机端口，默认 8768。设为 0 由系统分配")
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="存档目录，默认使用工作台根目录下的 .room-data")
-    parser.add_argument("--open", action="store_true", help="在浏览器打开工作台，同一服务已启动时直接复用")
+    parser.add_argument("--open", action=argparse.BooleanOptionalAction, default=False,
+                        help="在浏览器打开工作台，已启动时复用。短命令默认打开，--no-open 只启动服务")
     args = parser.parse_args()
     if args.open and args.port and open_existing(args.port, args.data):
         return

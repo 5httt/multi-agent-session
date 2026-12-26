@@ -7,6 +7,22 @@ def step(key, module, name, task, **options):
     return dict(id=key, module=module, name=name, agents=[], task=task, **options)
 
 
+def read_step(key, name, task, *inputs):
+    # One author can hand off or ask for material without a separate routing turn.
+    return step(key, "inspect", name, task, inputs=list(inputs), route_policy="auto",
+                prompt="只读材料，在群里交付本步结果及出处，不改文件。标明推断和未知项。"
+                       "仅在缺少必要材料、无法继续时选 needs_input，列出最少补充项。")
+
+
+def read_review(name, task, *inputs):
+    # Request a real completion report without injecting code or test instructions.
+    return step("review", "inspect", name, task, inputs=list(inputs), mode="review_panel", route_policy="auto",
+                prompt="只读核对原文和上游结果，在群里交付结论、依据与局限，不改文件。"
+                       "关键结论缺乏依据时列明缺口并选 changes_requested 暂停。其余疑点注明即可。",
+                outputs=["approved", "changes_requested"], pause_outputs=["changes_requested"],
+                output_labels=dict(approved="核对完成", changes_requested="待补充依据"))
+
+
 def sequence(*steps, returns=()):
     """Wire the main path in order. Decisions and rework edges stay explicit."""
     nodes = [dict(id="start", kind="start", name="开始"), *steps, dict(id="end", kind="end", name="结束")]
@@ -21,6 +37,8 @@ def sequence(*steps, returns=()):
     edges = []
     for source, target in zip(nodes, nodes[1:]):
         outcome = "next" if source["id"] == "start" else outcomes.get(source["module"], "completed")
+        if source.get("mode") == "review_panel":
+            outcome = "approved"
         edges.append(dict(id=source["id"] + "-" + target["id"], source=source["id"],
                           outcome=outcome, target=target["id"]))
     return dict(nodes=nodes, edges=edges + list(returns))
@@ -35,11 +53,11 @@ def staged_review():
     labels = dict(stage_passed="阶段通过", approved="全部通过", changes_requested="直接返修",
                   design_conflict="方案分歧", needs_human="等待人工")
     settings = dict(outputs=list(labels), output_labels=labels, pause_outputs=[], output_conditions=dict(
-        stage_passed="本阶段验收通过，仍有后续阶段。交接已验收范围、下一阶段目标和验收条件。",
-        approved="整份方案的必需项全部验收通过，说明证据、遗留问题和未验证范围。",
-        changes_requested="当前阶段有明确缺陷或缺少必要验证，交接复现步骤、预期和回归要求。",
-        design_conflict="方案或验收标准存在分歧，交接需要讨论的具体问题和备选方案。",
-        needs_human="需要用户决策或补充外部条件，说明阻塞原因和具体问题。"))
+        stage_passed="本阶段已达标，仍有计划内任务。交接已验收项、下阶段目标与验收条件。",
+        approved="整份方案的必需项均有验收证据。列明完成依据、遗留问题和未验证范围。",
+        changes_requested="本阶段存在缺陷、漏项或缺少必要验证。交接复现条件、预期和回归要求。",
+        design_conflict="当前方案或验收标准有实质分歧。只交接待解决的冲突和可选做法。",
+        needs_human="必须由用户决定或提供外部条件。说明影响，提出能解除阻塞的具体问题。"))
     edges = [
         dict(id="pass", source="review", outcome="approved", target="end"),
         dict(id="rework", source="review", outcome="changes_requested", target="implement",
@@ -49,15 +67,15 @@ def staged_review():
         dict(id="next_implement", source="review", outcome="stage_passed", target="implement",
              label="阶段通过·实现", condition="下一阶段方案已明确，直接实现。", loop=True, source_handle="top", target_handle="top"),
         dict(id="next_stage", source="review", outcome="stage_passed", target="discussion_2",
-             label="阶段通过·讨论", condition="下一阶段仍需讨论细节。", loop=True, source_handle="right", target_handle="left"),
+             label="阶段通过·讨论", condition="下一阶段有影响实现的取舍尚未确定。", loop=True, source_handle="right", target_handle="left"),
         dict(id="needs_human", source="review", outcome="needs_human", target=None, source_handle="top")]
     return settings, edges
 
 
 def builtin_templates():
     base = dict(nodes=[dict(id="start", kind="start", name="开始"),
-                      dict(id="implement", module="implement", agents=[], name="代码实现"),
-                      dict(id="review", module="review", agents=[], name="代码审查", inputs=["implement"]),
+                      step("implement", "implement", "代码实现", "按需求做最小改动，验证正常与失败路径。交接改动位置、验证命令、实际结果和未验证项。返修只处理未达标项及其影响。"),
+                      step("review", "review", "代码审查", "按需求核对改动和验证证据，复核高风险路径。必需项达标即可通过，非阻塞建议单列。退回时给出复现步骤、实际与预期差异。", inputs=["implement"]),
                       dict(id="end", kind="end", name="结束")],
                 edges=[dict(id="start-build", source="start", outcome="next", target="implement"),
                        dict(id="build-review", source="implement", outcome="completed", target="review"),
@@ -66,14 +84,15 @@ def builtin_templates():
     settings, routes = staged_review()
     discussion = dict(nodes=[
         dict(id="start", kind="start", name="开始", position=dict(x=30, y=170)),
-        step("discussion", "discussion", "讨论方案", "明确目标、范围和各阶段验收条件。只补充新证据或实质分歧，方向一致就确认。",
+        step("discussion", "discussion", "讨论方案", "列明交付范围、阶段顺序和每阶段可验证的验收条件，明确首步。已有定稿就沿用，只补影响实施的缺口，方向一致即确认。",
              position=dict(x=150, y=150)),
-        step("implement", "implement", "代码实现", "按方案和最新交接实现当前阶段。返修时逐项复现、修复、回归并交接验证结果。",
+        step("implement", "implement", "代码实现", "按方案和最新交接完成当前阶段。返修先复现再修正。按验收项列出改动位置、实测结果和未完成项，标明所属阶段。",
              position=dict(x=500, y=150)),
-        dict(id="review", module="review", agents=[], name="代码审查", inputs=["discussion", "implement"],
+        step("review", "review", "代码审查", "按定稿和最新交接核对本阶段证据。本阶段达标且仍有后续阶段，选阶段通过，方案明确就直接实现。整份方案达标才选全部通过。非阻塞建议单列。",
+             inputs=["discussion", "implement"],
              position=dict(x=850, y=150), **settings),
         dict(id="end", kind="end", name="结束", position=dict(x=1280, y=85)),
-        step("discussion_2", "discussion", "阶段讨论", "阶段通过后只讨论下一阶段的方案和验收条件。遇到分歧时只解决审查提出的取舍。交接具体实现要求。",
+        step("discussion_2", "discussion", "阶段讨论", "只解决交接中影响实施的取舍，不重议已验收部分。给出选定做法、涉及范围和验收例，能执行即确认。",
              position=dict(x=1200, y=355))],
         edges=[dict(id="start-build", source="start", outcome="next", target="discussion"),
                dict(id="consensus", source="discussion", outcome="consensus", target="implement"),
@@ -82,64 +101,108 @@ def builtin_templates():
                              source_handle="left", target_handle="bottom")])
     quick = copy.deepcopy(discussion)
     steps = {node["id"]: node for node in quick["nodes"]}
-    steps["review"].update(module="quick_review", name="快速审查")
-    steps["discussion_2"].update(name="快速决策", max_rounds=1, outputs=["consensus", "round_limit"],
+    steps["discussion"]["task"] = "依据最新反馈确认故障、预期和最小回归用例。已有明确要求就直接确认，不重开方案讨论。"
+    steps["implement"]["task"] = "按交接复现并做最小修复，只补相关回归。报告根因、修改位置和修复前后结果，说明未验证项。"
+    steps["review"].update(module="quick_review", name="快速审查",
+                           task="只复核返修项和受影响路径。仍有缺陷直接返修。当前阶段达标且有下一阶段选阶段通过，全部必需项达标才选全部通过。")
+    steps["discussion_2"].update(name="快速决策", task="一轮内只处理交接中的分歧，给出选择、理由和验收例。仍有冲突时写明待定项，不假定已达成共识。",
+                                 max_rounds=1, outputs=["consensus", "round_limit"],
                                  pause_outputs=["round_limit"])
 
-    plan = step("discussion", "discussion", "明确需求", "对照原始需求给出可选方案、取舍、边界和逐项验收条件。只讨论，不改文件。")
-    gate = step("approval", "approval", "人工拍板", "确认范围和验收条件，或写明缺口退回讨论。")
+    plan = step("discussion", "discussion", "明确需求", "只讨论，不改文件。交付推荐方案、关键取舍、范围和验收条件。退回后只修订附言涉及的部分，方向一致即确认。")
+    gate = step("approval", "approval", "人工拍板", "核对范围和验收条件。确认后结束本次评议，退回时请在附言标明要修订的条款。")
     rethink = dict(id="rethink", source="approval", outcome="rejected", target="discussion", loop=True,
                    label="退回讨论", source_handle="top", target_handle="top")
     decision = copy.deepcopy(sequence(plan, gate, returns=[rethink]))
-    approved = sequence(plan, gate,
-        step("implement", "implement", "按定稿实现", "按已确认的方案和拍板附言完成改动，附测试结果。", inputs=["discussion", "approval"]),
-        step("review", "review", "逐项验收", "以拍板范围为准，核对实现、测试与未完成项。", inputs=["discussion", "approval", "implement"]),
+    delivery_gate = dict(gate, task="核对范围和验收条件。确认后进入实现，退回时请在附言标明要修订的条款。")
+    approved = sequence(plan, delivery_gate,
+        step("implement", "implement", "按定稿实现", "以拍板方案及附言为准，逐项实现。列出每项对应的改动和实测结果，标明未完成项，不扩展范围。", inputs=["discussion", "approval"]),
+        step("review", "review", "逐项验收", "逐条核对拍板要求、附言与实测证据。退回时指明未满足的条款、差异及复测方法。范围外建议另列。", inputs=["discussion", "approval", "implement"]),
         returns=[rethink, rework("implement")])
 
     bugfix = sequence(
-        step("reproduce", "inspect", "复现缺陷", "先用最小输入复现，记录环境、操作、预期、实际结果和失败证据。无法复现时列出缺失条件并暂停。"),
-        step("implement", "implement", "修复与补测", "先让回归用例复现原问题，再做最小修复。交接修复前后的输出和相邻用例结果。", inputs=["reproduce"]),
-        step("review", "review", "复测原问题", "按原步骤独立复测，检查边界条件。原问题仍存在时打回修复，复现条件有误时重新取证。",
+        step("reproduce", "inspect", "复现缺陷", "按用户路径缩减为可重复的最小案例。记录环境、输入、操作、预期与实际差异及证据。无法复现时列出缺失条件并暂停。"),
+        step("implement", "implement", "修复与补测", "先用回归用例复现失败，定位根因再做最小修复。交接修复位置、同一用例前后输出及相关边界结果。", inputs=["reproduce"]),
+        step("review", "review", "复测原问题", "按用户原路径复测并核对相邻场景。只在复现条件不符时重新取证。缺陷仍在或引入回归时，带失败证据退回修复。",
              inputs=["reproduce", "implement"], outputs=["approved", "changes_requested", "invalid_case"],
              output_labels=dict(invalid_case="重新取证"), output_conditions=dict(invalid_case="复现用例与用户描述不一致。")),
         returns=[rework("implement"), dict(id="reproduce-again", source="review", outcome="invalid_case",
                                            target="reproduce", loop=True)])
 
     performance = sequence(
-        step("baseline", "inspect", "记录基线", "固定数据量、命令、环境和目标指标。预热后重复测量并报告中位数、波动及正确性结果。缺少可比数据时暂停。"),
-        step("implement", "implement", "优化瓶颈", "根据基线定位主要开销，一次只验证一个假设。保留接口和行为，记录改动、收益和代价。", inputs=["baseline"]),
-        step("review", "review", "同条件复测", "用相同环境和数据量复测，与原始基线逐项对照。未达目标或正确性回退则返工，数据不可比时暂停。",
+        step("baseline", "inspect", "记录基线", "固定输入、环境、命令、目标指标和单位。预热后重复测量，记录次数、中位数、波动及正确性结果。缺少可比基线时暂停。"),
+        step("implement", "implement", "优化瓶颈", "根据基线定位主要开销，一次验证一个假设。保持接口和行为，按原口径列出改动前后数据、代价和正确性结果。", inputs=["baseline"]),
+        step("review", "review", "同条件复测", "按原命令和输入复算收益，检查波动与正确性。条件不可比就暂停并指出差异，可比但未达目标或行为回退才返工。",
              inputs=["baseline", "implement"], outputs=["approved", "changes_requested", "incomparable"],
              output_labels=dict(incomparable="数据不可比"), pause_outputs=["incomparable"]),
         returns=[rework("implement")])
 
     fullstack = sequence(
-        step("discussion", "discussion", "约定接口", "对齐请求、响应、错误码与示例数据，列出接口和页面各自的验收条件。"),
-        step("backend", "write_backend", "实现接口", "实现约定接口，验证参数校验和错误响应，给出可运行的联调示例。", inputs=["discussion"]),
-        step("frontend", "write_frontend", "接入页面", "按实际响应接入界面，覆盖加载中、空数据和错误提示。", inputs=["discussion", "backend"]),
-        step("review", "review", "端到端联调", "验证完整用户路径和失败分支。按根因选择返工连线，两端都需修改时先修接口。",
+        step("discussion", "discussion", "约定接口", "沿用已定接口，只补影响联调的分歧。交接请求、成功和错误响应示例、字段约束及双方验收路径。"),
+        step("backend", "write_backend", "实现接口", "只实现约定接口。验证正常、非法参数和错误响应，交接可复跑的请求、实际状态码与响应样例。", inputs=["discussion"]),
+        step("frontend", "write_frontend", "接入页面", "按约定和实际响应接入页面，检查加载、成功、空数据和报错状态。交接操作路径及结果，标明模拟验证与真实联调的区别。", inputs=["discussion", "backend"]),
+        step("review", "review", "端到端联调", "从页面操作核对真实请求、响应和显示，附失败路径。接口不符或两端均有问题先修接口，仅展示或交互问题退回页面。",
              inputs=["discussion", "backend", "frontend"]),
         returns=[rework("backend", label="修接口", condition="接口、数据结构或两端契约不符。",
                         source_handle="top", target_handle="bottom"),
                  rework("frontend", label="修页面", condition="接口符合约定，仅页面、交互或显示有误。")])
 
     parallel = sequence(
-        step("discussion", "discussion", "拆分实现与测试", "约定外部行为、测试命令和两份互不重叠的文件清单。先明确实现和测试之间的接口。"),
-        step("parallel", "parallel_implement", "并行实现与补测", "只修改本人负责的文件，遵守约定接口。分别交接变更与验证记录。", inputs=["discussion"]),
-        step("review", "review", "合并后验证", "在合并后的主项目中验证功能和测试，确认两个工作树的成果都已保留。", inputs=["discussion", "parallel"]),
+        step("discussion", "discussion", "拆分实现与测试", "明确接口样例、验收命令和两份互不重叠的文件清单。共享接口只归实现席位。分工可执行即确认。"),
+        step("parallel", "parallel_implement", "并行实现与补测", "只改分配给自己的文件。报告改动和本地验证结果，标出依赖另一工作树、需合并后核对的项目。", inputs=["discussion"]),
+        step("review", "review", "合并后验证", "在合并后的主项目核对双方变更是否保留，按约定命令检验正常与异常路径。退回时标明失败场景、归属文件和责任分工。", inputs=["discussion", "parallel"]),
         returns=[rework("parallel")])
 
     docs = sequence(
-        step("implement", "implement", "编写上手文档", "从入口、依赖和实际命令核对产品能力。仅改文档，写出下载、安装、最小示例、预期输出和常见问题。"),
-        step("review", "review", "按文档走一遍", "模拟首次使用，在临时目录逐条验证命令和相对链接，记录结果。不可运行的示例退回修改。", inputs=["implement"]),
+        step("implement", "implement", "编写上手文档", "只改文档。核对实际入口与依赖，按首次使用顺序写出获取、安装、启动、最小示例、预期输出和常见报错处理，注明适用平台。"),
+        step("review", "review", "按文档走一遍", "在临时目录从头按文档验证命令、结果与相对链接。退回时标明首个失败步骤、原文位置与报错，列出未验证平台。", inputs=["implement"]),
         returns=[rework("implement")])
     release = sequence(
-        step("inventory", "inspect", "梳理发布范围", "只读核对本次版本、变更清单、兼容性、迁移与回滚步骤，记录证据和风险。不要改文件、打标签或发布。"),
-        step("review", "review", "发布前检查", "核验构建、测试、版本说明和回滚依据。发现阻塞项时暂停并列出清单。本流程不执行发布。",
+        step("inventory", "inspect", "梳理发布范围", "只读核对版本、变更范围、兼容性、迁移和回滚步骤。交接证据位置与已知风险，标出缺项。不改文件、不打标签、不发布。"),
+        step("review", "review", "发布前检查", "核对同一版本的构建、测试、发布说明和回滚依据。阻塞项列明影响与解除条件后暂停。通过仅表示检查完成，不发布。",
              inputs=["inventory"], pause_outputs=["changes_requested"]))
 
+    debate = sequence(
+        read_step("affirmative", "正方立论", "界定辩题和共同判断标准。给出正方最强主张、可核对证据、关键假设和足以推翻结论的条件。"),
+        read_step("negative", "反方质询", "用一句话概括正方最强主张。围绕同一标准给出反方证据、反例或替代解释，指出哪项假设因此改变。不编造反例。", "affirmative"),
+        read_review("中立裁决", "按共同标准比较双方最强证据，指出决定判断的事实与尚存分歧。给出结论、成立条件和下一步验证办法。允许有依据的平局，无需追加辩论。",
+                    "affirmative", "negative"))
+    edit = sequence(
+        step("implement", "implement", "修改并验证", "按需求直接做最小修改并定向验证。列出修改位置、实际命令、结果和风险。无需改动时给出核验依据。"
+             "缺必要条件时说明阻塞并暂停。不自行提交或推送。",
+             route_policy="auto", outputs=["completed", "needs_input"], pause_outputs=["needs_input"],
+             output_labels=dict(needs_input="待补充条件"),
+             output_conditions=dict(completed="已满足本次要求且有可核查的验证依据。", needs_input="缺少必要条件，无法继续修改或验证。")))
+    paper = sequence(
+        read_step("diagnose", "定位论文问题", "按指定章节和修订要求，列出原段编号、逻辑或术语问题、证据缺口及修改目标。保留引用关系，缺原文时暂停。"),
+        read_step("revise", "逐段修订", "按原段编号交付可直接替换的正文和简短修改理由，不覆盖原稿。保留作者立场、数据、公式和引用编号。"
+                  "证据不足处标明待核实，不得编造实验、结果、引文或文献。", "diagnose"),
+        read_review("校对原文与修订稿", "对照原文核查含义、限定条件、数字、公式、图表和引文。按段号指出可直接采用的修订及需作者确认的具体问题。",
+                    "diagnose", "revise"))
+    research = sequence(
+        read_step("sources", "检索原始资料", "明确问题、时间范围和筛选标准，优先一手资料。逐项配对主张、作者或机构、日期、链接或页码与原文依据。"
+                  "搜索摘要只作线索，不得编造来源、引语或访问记录。无可靠材料时暂停。"),
+        read_review("交叉查证", "回看关键出处的原文、时间和适用范围，合并同源转载。逐项给出带出处的结论、冲突证据及未核实项，未打开的链接不作证据。", "sources"))
+    coverage = sequence(
+        step("baseline", "inspect", "盘点测试缺口", "运行相关测试，记录命令、原有失败及高风险未覆盖分支。列出每个缺口的输入和预期。无测量数据时不报覆盖率。", route_policy="auto"),
+        step("tests", "implement", "补齐测试", "只改测试和必要夹具，不改业务代码。按缺口补边界、异常和回归用例，记录命令及结果变化。"
+             "发现产品缺陷保留最小失败证据，不放宽断言。", inputs=["baseline"]),
+        step("review", "review", "独立复测", "对照基线复测新增用例，检查断言能否捕获目标故障。用例问题退回补测，真实业务缺陷附复现步骤后暂停，不自行修产品。",
+             inputs=["baseline", "tests"], outputs=["approved", "changes_requested", "product_bug"],
+             output_labels=dict(product_bug="发现产品缺陷"), pause_outputs=["product_bug"],
+             output_conditions=dict(changes_requested="用例或夹具需要修订，或仍有可补的覆盖缺口。", product_bug="可信用例复现业务缺陷，需要单独修复。")),
+        returns=[rework("tests")])
+    analysis = sequence(
+        read_step("profile", "检查数据口径", "核对数据来源、字段、单位和时间范围。列明缺失与重复处理规则及过滤前后样本量。不得上传原始数据或公开个人明细。"),
+        read_step("analyze", "计算与解释", "按约定口径列出公式、分母、样本量、汇总结果和复算步骤。说明缺失对结果的影响，不编造数据或把相关性当因果。", "profile"),
+        read_review("复算关键指标", "从原始数据复算关键指标，逐项核对单位、分母及异常值影响。说明差异、结论与适用范围，只交付汇总，不披露个人明细。",
+                    "profile", "analyze"))
+    minutes = sequence(
+        read_step("minutes", "整理会议记录", "按原话区分决议、未决问题和行动项，标注段落或时间戳。行动项写明交付物、负责人和期限，未明确处写待确认。"),
+        read_review("核对决议与行动项", "逐条核对决议、责任人和期限是否有原话支持，避免把建议写成承诺。交付纪要、去重后的行动清单和待确认项，不代为派发或发消息。", "minutes"))
+
     return {key: dict(id=key, name=name, description=description, category=category, scope="global", project_id=None,
-                      builtin=True, revision=2 if key in ("discussion_implement", "quick_rework") else 1,
+                      builtin=True, revision=3 if key in ("discussion_implement", "quick_rework") else 2,
                       graph=graph, created_at=None, updated_at=None)
             for key, name, category, description, graph in (
                 ("implement_review", "实现与审查", "开发", "指定执行和审查席位后开始实现，审查打回可修订。", base),
@@ -152,7 +215,14 @@ def builtin_templates():
                 ("fullstack_delivery", "前后端联调", "开发", "接口先行，页面随后接入。联调后按根因退回接口或页面。", fullstack),
                 ("parallel_delivery", "并行实现与测试", "开发", "两席分工作树写实现和测试，合并后统一验证。单席群改为串行执行。", parallel),
                 ("docs_walkthrough", "文档上手验收", "交付", "根据真实入口写文档，再按新用户路径复跑命令、核对链接。", docs),
-                ("release_check", "发布前核对", "交付", "核对版本、构建与回滚证据，发现阻塞项就暂停。不会自动发布。", release))}
+                ("release_check", "发布前核对", "交付", "核对版本、构建与回滚证据，发现阻塞项就暂停。不会自动发布。", release),
+                ("debate_verdict", "正反辩论与裁决", "决策", "正方立论、反方质询、审查席裁决。每步一次，单席群依次推演双方观点。", debate),
+                ("direct_edit", "直接改代码", "开发", "一个席位直接修改并定向验证，不额外讨论或另派审查。", edit),
+                ("paper_revision", "论文修订与核对", "写作", "定位问题，逐段给出替换文本，核对数字和引文。原稿保留，修订稿在群里交付。", paper),
+                ("source_check", "资料检索与查证", "调研", "优先查一手资料，逐条核对出处、时效与相互矛盾的说法。", research),
+                ("test_coverage", "测试覆盖与补测", "测试", "记录基线、补齐测试并独立复测。发现产品缺陷时暂停，不动业务实现。", coverage),
+                ("data_analysis", "数据分析与复核", "分析", "先核对口径，再计算和独立复算关键指标，交付结论和局限。", analysis),
+                ("meeting_minutes", "会议纪要与行动项", "写作", "对照原话整理决议、负责人和期限，待确认事项单列。", minutes))}
 
 
 def bind_seats(graph, valid, cfg):
@@ -166,24 +236,30 @@ def bind_seats(graph, valid, cfg):
     frontend = roles["frontend"] if roles["frontend"] in available else other
     steps = {node["id"]: node for node in graph["nodes"]} if len(valid) == 1 else {}
     if "parallel" in steps:
-        steps["discussion"].update(name="规划实现与测试", task="约定外部行为、实施顺序、回归范围和测试命令。")
+        steps["discussion"].update(name="规划实现与测试", task="列出预期行为、实现顺序和回归用例。已有明确约定就直接确认。")
         steps["parallel"].update(module="implement", name="单席实现与补测",
-                                 task="按约定先实现功能，再补齐回归测试，分别交接验证记录。")
-        steps["review"].update(name="回归验收", task="对照约定独立复跑测试，核对功能和异常路径。")
+                                 task="按约定先实现功能，再补相关回归用例。交接改动位置、测试命令和结果。")
+        steps["review"].update(name="回归验收", task="按验收例复测功能和异常路径。列明覆盖范围与失败证据，区分实现问题和用例问题。")
     quick = any(n.get("module") == "quick_review" for n in graph["nodes"])
-    previous = []
+    debaters = [sid for sid in speakers if len(speakers) < 3 or sid != reviewer]
     for node in graph["nodes"]:
         module = node.get("module")
         if module == "discussion":
             node["agents"] = [writer] if quick and node["id"] == "discussion_2" else speakers
+        elif module == "inspect" and node.get("mode") == "review_panel":
+            node["agents"] = [reviewer]
+            if "affirmative" in steps:
+                node["task"] += "本次为单席推演，注明正反两方均由本人模拟，不宣称独立交叉验证。"
+        elif node["id"] in ("affirmative", "negative"):
+            node["agents"] = [debaters[1] if node["id"] == "negative" and len(debaters) > 1 else debaters[0]]
         elif module in ("review", "quick_review"):
-            node.update(agents=[reviewer], exclude_previous_writer=reviewer not in previous)
+            node["agents"] = [reviewer]
         elif module == "parallel_implement":
             candidates = [*cfg["writers"], writer, frontend, *valid]
-            previous = node["agents"] = list(dict.fromkeys(s for s in candidates if s in available))[:2]
+            writers = node["agents"] = list(dict.fromkeys(s for s in candidates if s in available))[:2]
             node["agent_overrides"] = {
-                previous[0]: dict(task="负责实现和必要的接口定义，不修改测试文件。"),
-                previous[1]: dict(task="负责测试与测试夹具，不修改业务实现。"),
+                writers[0]: dict(task="负责业务实现和共享接口，不改测试文件。交接实际接口示例和定向验证结果。"),
+                writers[1]: dict(task="只写测试和必要夹具，不改业务实现。按约定接口覆盖正常、边界与异常输入，交接复跑命令。"),
             }
         elif module in ("implement", "inspect", "write_backend", "write_frontend"):
-            previous = node["agents"] = [frontend if module == "write_frontend" else writer]
+            node["agents"] = [frontend if module == "write_frontend" else writer]

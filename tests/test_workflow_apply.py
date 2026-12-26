@@ -31,6 +31,61 @@ class ApplyDraftTests(FrameworkFixture, unittest.TestCase):
         with caught.exception as error:
             self.assertEqual(error.code, expected)
 
+    def test_run_once_is_idempotent_and_never_replaces_group_default(self):
+        saved = self.save(canvas.graph())
+        graph = canvas.graph()
+        graph["nodes"][1].update(task="仅本次修改", agents=["gemini"])
+        body = dict(request_id="once", graph=graph, revision=saved["revision"])
+        for bad, code in [(dict(graph={}), 400), (dict(revision=True), 400), (dict(revision=0), 409)]:
+            self.assert_rejected(code, self.api, "POST", "/workflow/runs", {**body, **bad})
+        run = self.api("POST", "/workflow/runs", body)
+        first = self.done(run)
+        self.assertTrue(first["temporary"])
+        self.assertIn("仅本次修改", self.calls[0][2])
+        self.assertEqual(self.calls[0][0], "gemini")
+        self.assertEqual(self.api("POST", "/workflow/runs", body)["id"], run["id"])
+        self.assert_rejected(409, self.api, "POST", "/workflow/runs", dict(body, graph=canvas.graph()))
+        self.assertEqual(self.api("GET", "/workflow"), saved)
+        self.assertTrue(self.api("GET", "/workflow/runs")["runs"][0]["temporary"])
+        again = self.api("POST", "/workflow/runs", dict(request_id="again", restart_from=run["id"],
+                                                      entry_id=first["current_entry_id"]))
+        self.assertTrue(self.done(again)["temporary"])
+        self.assertEqual(self.api("GET", "/stage-actions")["start_workflow_revision"], saved["revision"])
+        team = self.send("全群新任务")
+        self.assertFalse(self.done({"id": team["workflow_run_id"]})["temporary"])
+        self.assertEqual(self.calls[-2][0], "gpt")
+
+    def test_run_once_without_any_saved_graph_returns_new_work_to_basic_flow(self):
+        run = self.api("POST", "/workflow/runs", dict(request_id="once", revision=0, graph=canvas.graph()))
+        self.assertTrue(self.done(run)["temporary"])
+        self.assertEqual(self.api("GET", "/workflow")["revision"], 0)
+        self.assertNotIn("workflow_run_id", self.send("给全群另一项新需求"))
+        self.assertEqual(len(self.api("GET", "/workflow/runs")["runs"]), 1)
+
+    def test_temporary_pause_does_not_switch_to_saved_graph_until_requested(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def worker(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return self.result("completed"), str(uuid.uuid4())
+        self.service.runner = worker
+        self.save(canvas.graph())
+        graph = canvas.graph()
+        graph["nodes"][1]["agents"] = ["gemini"]
+        run = self.api("POST", "/workflow/runs", dict(request_id="once", revision=1, graph=graph))
+        self.assertTrue(entered.wait(3))
+        self.act(run, "pause")
+        release.set()
+        paused = self.done(run, "waiting_human")
+        self.assertTrue(paused["temporary"])
+        self.assertEqual(paused["entries"][-1]["members"], ["gemini"])
+        self.act(run, "apply_draft", revision=1, run_revision=paused["revision"])
+        updated = self.state(run)
+        self.assertFalse(updated["temporary"])
+        self.assertEqual(updated["status"], "waiting_human")
+        self.assertEqual(updated["entries"][-1]["members"], ["gpt"])
+
     def paused(self):
         graph = canvas.graph()
         graph["nodes"].append(dict(id="talk", name="返工讨论", module="discussion", agents=["gemini", "gpt"]))
@@ -150,6 +205,61 @@ class ApplyDraftTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual(final["entries"][-1]["route_voters"], ["claude"])
         self.assertEqual(final["loop_counts"], {})
 
+    def test_legacy_exclusion_cannot_block_a_writer_or_the_routing_reviewer(self):
+        graph = canvas.graph()
+        graph["nodes"][1].update(mode="worktree", agents=["gpt", "gemini"])
+        panel = graph["nodes"][2]
+        panel.update(agents=["gpt"], route_agent="gemini", exclude_previous_writer=True)
+        validation = self.api("POST", "/workflow/validate", {"graph": graph})
+        self.assertTrue(validation["valid"])
+        self.assertFalse([w for w in validation["warnings"] if w["code"] == "no_reviewer"])
+        self.save(graph)
+
+        def runner(actor, role, prompt, native, cwd, *args, **kwargs):
+            if role == "worktree":
+                self.calls.append((actor, role, prompt))
+                (cwd / actor).write_text(actor, "utf8")
+                return self.result("completed"), str(uuid.uuid4())
+            return self.run_turn(actor, role, prompt, native, cwd, *args, **kwargs)
+
+        self.service.runner = runner
+        final = self.done(self.start())
+        merged, review = final["entries"]
+        self.assertTrue(merged["merge_commit"])
+        self.assertEqual(review["members"], ["gpt"])
+        self.assertEqual(review["route_voters"], ["gemini"])
+        self.assertEqual([r[:2] for r in self.calls[2:]], [("gpt", "review"), ("gemini", "review")])
+        for _, role, prompt, *_ in self.calls:
+            if role == "review":
+                self.assertIn("优先交叉审查", prompt)
+                self.assertIn("@gpt、@gemini", prompt)
+                self.assertIn("其他席位负责的分区", prompt)
+                self.assertIn("@gpt · 主实现与共享接口", prompt)
+                self.assertIn("@gemini · 独立验收用例和复测", prompt)
+            else:
+                self.assertNotIn("优先交叉审查", prompt)
+
+    def test_solo_writer_reviews_once_even_with_legacy_exclusion(self):
+        graph = canvas.graph()
+        graph["nodes"][2].update(agents=["gpt"], route_agent="gpt", exclude_previous_writer=True)
+        self.save(graph)
+        self.done(self.start())
+        self.assertEqual([r[:2] for r in self.calls], [("gpt", "single"), ("gpt", "review")])
+        self.assertNotIn("优先交叉审查", self.calls[-1][2])
+
+    def test_review_hint_defers_to_specific_duties_without_a_routing_reviewer(self):
+        graph = canvas.graph()
+        graph["nodes"][2].update(agents=["gpt", "gemini"], route_policy="auto",
+                                 agent_overrides={"gpt": {"task": "复核自己负责的页面"}})
+        self.save(graph)
+        self.done(self.start())
+        self.assertEqual([r[0] for r in self.calls], ["gpt", "gpt", "gemini"])
+        self.assertIn("复核自己负责的页面", self.calls[1][2])
+        self.assertNotIn("复核自己负责的页面", self.calls[2][2])
+        for call in self.calls[1:]:
+            self.assertIn("优先交叉审查", call[2])
+            self.assertIn("以明确要求为准", call[2])
+
     def test_future_node_change_keeps_current_progress_and_does_not_repeat_peer(self):
         before, graph = self.paused()
         graph["nodes"][2]["agents"] = ["gpt"]
@@ -236,7 +346,7 @@ class ApplyDraftTests(FrameworkFixture, unittest.TestCase):
         paused = self.done(run, "waiting_human")
         self.assertEqual(paused["revision"], 1)
         self.assertEqual(paused["wait_reason"]["code"], "draft_conflict")
-        self.assertIn("草稿 v2", paused["error"])
+        self.assertIn("本群默认 v2", paused["error"])
         with self.service.tx() as db:
             task = db.execute("SELECT status FROM runs WHERE workflow_entry_id=?", (paused["current_entry_id"],)).fetchone()
         self.assertEqual(task[0], "interrupted")

@@ -9,9 +9,10 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from backend.paths import SESSION_DIR, is_session_path
 from backend.projects.workspace_files import SNAPSHOT_SKIP
 
-EXCLUDES = tuple(f"{name}/" for name in sorted(SNAPSHOT_SKIP | {".room-data", "pytest-of-*"}))
+EXCLUDES = tuple(f"{name}/" for name in sorted(SNAPSHOT_SKIP | {".room-data", "pytest-of-*", f"**/{SESSION_DIR}"}))
 
 
 def git(cwd, *args):
@@ -71,9 +72,40 @@ def head(cwd):
         raise ValueError("无法读取 Git 基线，请确认仓库已有提交。" + str(exc)) from exc
 
 
-def clean(cwd):
-    if git(cwd, "status", "--porcelain"):
-        raise ValueError("请先处理项目目录中的未提交变更")
+def _file_list(names):
+    shown = "、".join(names[:12])
+    return shown if len(names) <= 12 else f"{shown}，另有 {len(names) - 12} 个文件"
+
+
+def clean(cwd, *, merge_head=None, tips=(), seats=()):
+    # Porcelain -z keeps Unicode and spaces intact. Avoid the second path field
+    # of rename records so each entry has one status and one path.
+    raw = _git_bytes(cwd, "status", "--porcelain", "--no-renames", "-z")
+    changes = [(r[:2], r[3:]) for r in raw.decode("utf8", "replace").split("\0") if r]
+    if merge_head is None:
+        if changes:
+            raise ValueError("主目录有未提交的修改：" + _file_list([name for _, name in changes]))
+        return
+    merging = merge_head.exists()
+    conflicts = [(code, name) for code, name in changes if "U" in code or code in ("AA", "DD")]
+    if conflicts:
+        left, right = "暂存分支", "待合入分支"
+        incoming = merge_head.read_text("utf8").strip() if merging else None
+        if incoming and incoming in tips:
+            index = tips.index(incoming)
+            parties = [f"@{seats[n]}" if n < len(seats) else f"第 {n + 1} 席" for n in range(index + 1)]
+            right = parties[-1]
+            if index:
+                left = parties[0] if index == 1 else "已合入方（" + "、".join(parties[:-1]) + "）"
+        actions = {"UU": "双方修改", "AA": "双方新增", "DD": "双方删除",
+                   "DU": f"{left} 删除，{right} 修改", "UD": f"{left} 修改，{right} 删除",
+                   "AU": f"{left} 新增", "UA": f"{right} 新增"}
+        files = [f"{name}（{actions[code]}）" for code, name in conflicts]
+        raise ValueError(f"席位间文件冲突：{left} 和 {right} 在 {len(files)} 个文件上有冲突。{_file_list(files)}")
+    if changes or merging:
+        files = _file_list([name for _, name in changes])
+        message = "合并仍在等待提交" if merging else "仍有未提交的修改"
+        raise ValueError(f"暂存工作树待提交：{message}" + (f"。{files}" if files else ""))
 
 
 def worktree_path(root, rid, run_id):
@@ -90,7 +122,7 @@ def _files(folder, cache, data_root):
     paths = _git_bytes(folder, *args, "ls-files", "-z", "--cached", "--others", "--deduplicate",
                        "--exclude-standard", *skip)
     for name in paths.decode("utf8").split("\0"):
-        if not name:
+        if not name or is_session_path(name):  # Git ignores do not cover already tracked files.
             continue
         path = folder / name
         if data_root.is_relative_to(folder) and path.is_relative_to(data_root):
@@ -164,8 +196,11 @@ def checkout(root, cwd, rid, run_id, baseline):
 
 
 def commit(path):
-    git(path, "add", "--all")
-    if git(path, "diff", "--cached", "--name-only"):
+    git(path, "add", "--all", "--", ".", f":(exclude,icase,glob)**/{SESSION_DIR}/**")
+    staged = _git_bytes(path, "diff", "--cached", "--name-only", "--no-renames", "-z")
+    if any(is_session_path(name) for name in staged.decode("utf8", "replace").split("\0")):
+        raise ValueError("暂存区已包含本地会话，无法提交。")
+    if staged:
         git(path, "commit", "-m", "记录群聊成员的实现")
     return git(path, "rev-parse", "HEAD")
 
@@ -197,7 +232,7 @@ def _write_back(root, cwd, cache, base, merged):
         old_mode, new_mode, before, after, _ = record[1:].split()
         name = next(fields)
         path = cwd / name
-        if (not path.is_relative_to(cwd) or ".." in path.parts or path.resolve() != path
+        if (not path.is_relative_to(cwd) or ".." in path.parts or path.resolve() != path or is_session_path(name)
                 or path.is_symlink() or path.is_junction() or ".git" in name.casefold().split("/")
                 or (root.is_relative_to(cwd) and path.is_relative_to(root))
                 or {old_mode, new_mode} - {"000000", "100644", "100755"}):
@@ -211,7 +246,7 @@ def _write_back(root, cwd, cache, base, merged):
         else:
             pending[name] = after
     if conflicts:
-        raise ValueError("并行期间本地文件已变化，未写回：" + "、".join(conflicts))
+        raise ValueError(f"主目录文件已变化：并行期间有 {len(conflicts)} 个文件被修改，未写回。{_file_list(conflicts)}")
     if pending:
         # Avoid Windows command-line length limits for a large initial writeback.
         paths = pending if already_applied else ()
@@ -223,7 +258,7 @@ def _write_back(root, cwd, cache, base, merged):
             raise ValueError("本地写回未完成，请核对文件：" + "、".join(missing))
 
 
-def integrate(root, cwd, rid, contract, baseline, tips, *, resume=False):
+def integrate(root, cwd, rid, contract, baseline, tips, *, resume=False, seats=()):
     repo, base = _base(root, cwd, rid, baseline)
     local = baseline.startswith("local:")
     if not local and (current := head(cwd)) != baseline:
@@ -237,11 +272,19 @@ def integrate(root, cwd, rid, contract, baseline, tips, *, resume=False):
     if not local:
         clean(cwd)
     staging, branch = checkout(root, cwd, rid, f"merge-{contract}", baseline)
-    if (Path(git(staging, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD").exists():
-        raise ValueError(f"请在 {staging} 解决冲突并提交，再重试合并")
+    merge_head = Path(git(staging, "rev-parse", "--absolute-git-dir")) / "MERGE_HEAD"
+    if merge_head.exists():
+        clean(staging, merge_head=merge_head, tips=tips, seats=seats)
+        # Someone finished the pending merge during the check. Do not skip
+        # any remaining seats or write back an unverified intermediate tip.
+        raise ValueError("暂存工作树的合并状态已变化，请核对最新提交")
     for tip in tips:
-        git(staging, "merge", "--no-edit", tip)
-    clean(staging)
+        try:
+            git(staging, "merge", "--no-edit", tip)
+        except ValueError:
+            clean(staging, merge_head=merge_head, tips=tips, seats=seats)
+            raise
+    clean(staging, merge_head=merge_head, tips=tips, seats=seats)
     if local:
         merged = head(staging)
         _write_back(root, cwd, repo, base, merged)
