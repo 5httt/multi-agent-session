@@ -1759,6 +1759,10 @@ def main():
     args = parser.parse_args()
     if args.open and args.port and open_existing(args.port, args.data):
         return
+    if os.name == "posix":
+        # Let child launchers using /usr/bin/env find the same Node as discovery.
+        from backend.agents.cli_paths import search_path
+        os.environ["PATH"] = search_path()
     service = RoomService(args.data)
     try:
         server = make_server(service, args.port)

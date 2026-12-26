@@ -97,11 +97,16 @@ class ClientImportTests(FrameworkFixture, unittest.TestCase):
         for short, title, command in (("dsh", "DeepSeek Harness", "dsh.cmd"),
                                       ("DSHU", "DeepSeek Harness Uncensored", "dsh-uncensored.cmd")):
             home = drive / short
+            if os.name != "nt":
+                command = Path(command).stem
             cli = home / "resources/runtime/cli/bin" / command
             cli.parent.mkdir(parents=True)
-            (home / (title + ".exe")).touch()
+            launcher = home / (title + ".exe" if os.name == "nt" else title)
+            launcher.touch()
+            launcher.chmod(0o755)
             (home / "resources/app.asar").touch()
             cli.touch()
+            cli.chmod(0o755)
             paths[cli] = f"{title} ({short.upper()})"
         return drive, paths
 
@@ -136,15 +141,17 @@ class ClientImportTests(FrameworkFixture, unittest.TestCase):
 
     def test_harness_automatic_scan_preserves_standalone_and_deduplicates_desktop(self):
         drive, paths = self.harness_desktops()
-        npm = drive / "npm/dsh.cmd"
+        npm = drive / ("npm/dsh.cmd" if os.name == "nt" else "npm/dsh")
         npm.parent.mkdir()
         npm.touch()
+        npm.chmod(0o755)
         locations = [drive / "dsh", drive / "dsh/DeepSeek Harness.exe",
                      drive / "DSHU/DeepSeek Harness Uncensored.exe"]
         with patch.object(installations, "_windows_app_paths", return_value=locations), \
+             patch.object(installations, "_desktop_bases", return_value=[drive]), \
              patch.object(installations, "windows_workbuddy", return_value=[]), \
              patch.object(agent_sources.runner_catalog, "local_profiles", return_value=[]), \
-             patch.object(installations.shutil, "which", side_effect=lambda name, **kw: str(npm) if name == "dsh" else None):
+             patch.object(installations.cli_paths, "which", side_effect=lambda name, **kw: str(npm) if name == "dsh" else None):
             rows = [r for r in agent_sources.discovered() if r.get("adapter") == "dsh"]
         self.assertEqual(len(rows), 3)
         self.assertEqual({Path(i["path"]): i["name"] for i in rows}, {**paths, npm: "DeepSeek Harness"})

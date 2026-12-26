@@ -5,11 +5,12 @@ import datetime
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+from backend.agents import cli_paths
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,8 +66,8 @@ def main():
     env.pop("PYTHONOPTIMIZE", None)  # Browser and local CLI fixtures use assertions.
     with (folder / "summary.txt").open("w", encoding="utf-8") as summary:
         print(f"Python {sys.version.split()[0]} · {sys.platform} · {args.channel} · local_cli={args.local_cli}", file=summary)
-        if not args.local_cli or os.name != "nt":
-            print("SKIP room, drivers (Windows --local-cli)", file=summary)
+        if not args.local_cli:
+            print("SKIP room, drivers (requires --local-cli)", file=summary)
         if not (ROOT / ".git").exists():
             print("SKIP Git checks (no .git)", file=summary)
     binaries = {"CODEX": "codex.exe" if os.name == "nt" else "codex", "CLAUDE": "claude",
@@ -75,11 +76,11 @@ def main():
         key = "WORKBENCH_TEST_" + client
         supplied = env.pop(key, None)
         if args.local_cli:
-            path = supplied or shutil.which(binary)
+            path = supplied or cli_paths.which(binary)
             if not path and client == "AGY":
                 path = ROOT / ".runtime" / "agy" / ("agy.exe" if os.name == "nt" else "agy")
             if path and Path(path).is_file():
-                env[key] = str(Path(path).resolve())
+                env[key] = str(Path(path).absolute())
             else:
                 print(f"SKIP {client} 未找到客户端，详见 python.log", flush=True)
     passed = []
@@ -102,9 +103,9 @@ def main():
     for name, flags in (("web", []), ("liaison", ["--liaison"]), ("presets", ["--presets"])):
         run(name, [*PYTHON, "tests.verify_web", "--channel", args.channel, *flags])
     run("bench", [*PYTHON, "tests.bench_workbench"])
-    if args.local_cli and os.name == "nt":
+    if args.local_cli:
         with tempfile.TemporaryDirectory(prefix="workbench-wires-") as temp:
-            env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
+            env.update(TEMP=temp, TMP=temp, TMPDIR=temp, PATH=cli_paths.search_path())
             run("room", [*PYTHON, "tests.verify_room"])
             run("drivers", [*PYTHON, "tests.verify_drivers"])
     print(folder / "summary.txt")

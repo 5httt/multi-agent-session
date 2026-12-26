@@ -30,7 +30,7 @@ class LocalVersionTests(unittest.TestCase):
             "name":"@google/gemini-cli", "version":"0.71.1", "bin":{"gemini":"bundle/gemini.js"}}), "utf8")
         node = str(self.entry("node.exe"))
         with patch.object(versions.drivers, "ROOT", self.root), \
-             patch.object(versions.shutil, "which", side_effect=lambda n: node if n=="node" else None), \
+             patch.object(versions.cli_paths, "which", side_effect=lambda n, **kw: node if n=="node" else None), \
              patch.object(subprocess, "Popen") as spawn:
             result = versions.local_client("gemini")
             self.assertEqual(result, dict(installed=True, version="0.71.1", path=str(cli)))
@@ -44,20 +44,24 @@ class LocalVersionTests(unittest.TestCase):
         dsh = self.entry("npm/dsh.cmd")
         self.entry("npm/node_modules/@deepseek-ai/dsh/package.json").write_text(
             '{"name":"@deepseek-ai/dsh","version":"0.1.0-rc.6"}', "utf8")
-        with patch.object(versions.shutil, "which", side_effect=lambda n, **kw: str({"pi":pi, "dsh":dsh}[n])):
+        with patch.object(versions.cli_paths, "which", side_effect=lambda n, **kw: str({"pi":pi, "dsh":dsh}[n])):
             self.assertEqual(versions.local_client("pi")["version"], "1.0.4")
             self.assertEqual(versions.local_client("dsh")["version"], "0.1.0-rc.6")
         self.start.assert_not_called()
 
     def test_workbuddy_checks_the_correct_release_channel_and_never_runs_desktop(self):
-        desktop = self.entry("international/WorkBuddyAI.exe")
-        local = self.entry("cn/WorkBuddy.exe")
+        suffix = ".exe" if versions.os.name == "nt" else ""
+        desktop = self.entry("international/WorkBuddyAI" + suffix)
+        local = self.entry("cn/WorkBuddy" + suffix)
+        for path in (desktop, local):
+            path.chmod(0o755)
         bundle = versions.installations.BUNDLED_WORKBUDDY
         self.entry(Path("international/versions/5.12.4") / bundle)
         self.entry(Path("cn/versions/2.4.3") / bundle)
         paths = {"WorkBuddyAI": str(desktop), "WorkBuddy": str(local)}
-        with patch.object(versions.installations, "windows_workbuddy", return_value=[]), \
-             patch.object(versions.shutil, "which", side_effect=lambda n: paths.get(n)), \
+        with patch.object(versions.installations, "_desktop_bases", return_value=[]), \
+             patch.object(versions.installations, "windows_workbuddy", return_value=[]), \
+             patch.object(versions.cli_paths, "which", side_effect=lambda n, **kw: paths.get(n)), \
              patch.dict(versions.os.environ, LOCALAPPDATA=str(self.root)):
             for explicit in (False, True):
                 self.assertEqual(versions.local_client("workbuddy", probe=explicit)["version"], "5.12.4")
@@ -85,7 +89,7 @@ class LocalVersionTests(unittest.TestCase):
                              dict(installed=True, path=executable, version=None))
 
     def test_missing_and_untrusted_commands_never_start(self):
-        with patch.object(versions.shutil, "which", return_value=None):
+        with patch.object(versions.cli_paths, "which", return_value=None):
             self.assertEqual(versions.local_client("aider", probe=True), dict(installed=False, path=None, version=None))
         with self.assertRaises(ValueError):
             versions.local_client("cmd.exe", probe=True)
@@ -103,14 +107,14 @@ class LocalVersionTests(unittest.TestCase):
             self.assertEqual(versions.local_client("claude", probe=True)["version"], "2.1.216")
             self.assertEqual(self.start.call_args.args[0], [node,entry,"--version"])
         proc.communicate.return_value = ("ollama version is 3.1.0\n", "Warning: client version is 3.0.0\n")
-        with patch.object(versions.shutil, "which", return_value=str(self.entry("ollama"))):
+        with patch.object(versions.cli_paths, "which", return_value=str(self.entry("ollama"))):
             self.assertEqual(versions.local_client("ollama", probe=True)["version"], "3.0.0")
 
     def test_legacy_cli_manifests_and_malformed_metadata(self):
         for client, package in [("opencode","opencode-ai"), ("pi","@mariozechner/pi-coding-agent")]:
             shim = self.entry("npm/" + client + ".cmd")
             manifest = self.entry("npm/node_modules/" + package + "/package.json")
-            with patch.object(versions.shutil, "which", return_value=str(shim)):
+            with patch.object(versions.cli_paths, "which", return_value=str(shim)):
                 for invalid in ("not-json", "[]", '{"name":"node","version":"22.0.0"}'):
                     manifest.write_text(invalid, "utf8")
                     self.assertIsNone(versions.local_client(client)["version"])

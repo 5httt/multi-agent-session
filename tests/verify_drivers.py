@@ -105,7 +105,14 @@ class Fixture(LocalModel):
                             self.server.review_results[block["tool_use_id"]] = json.dumps(block.get("content"))
                 if self.server.review_requests:
                     name, arguments = self.server.review_requests.pop(0)
-                    events = self.tool_events(body["model"], name, arguments)
+                    tools = {tool.get("name") for tool in body.get("tools", [])}
+                    # Some CLI builds expose file search only through Bash. Still require
+                    # separate results proving file discovery, content search and Read.
+                    search = {"Glob": "ls *.txt", "Grep": "grep -n . backend.txt"}
+                    if name in search and name not in tools and "Bash" in tools:
+                        events = self.tool_events(model, "Bash", {"command": search[name]}, request=name)
+                    else:
+                        events = self.tool_events(model, name, arguments)
                 else:
                     events = self.claude_events(body["model"], "Review finished")
             elif not self.server.write_requested:
@@ -150,7 +157,7 @@ class Fixture(LocalModel):
             self.wfile.write(f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode())
 
     @classmethod
-    def tool_events(cls, model, name, arguments):
+    def tool_events(cls, model, name, arguments, *, request=None):
         events = cls.claude_events(model, "")
         events[1] = (
             "content_block_start",
@@ -158,7 +165,7 @@ class Fixture(LocalModel):
                 "index": 0,
                 "content_block": {
                     "type": "tool_use",
-                    "id": "toolu_" + name,
+                    "id": "toolu_" + (request or name),
                     "name": name,
                     "input": {},
                 },
@@ -616,7 +623,7 @@ def main():
                         encoding="utf8"
                     ).strip() == "<main>frontend-fixture</main>"
                     print(
-                        "PASS: 9 CLI turns with per-project storage, two isolated chats per CLI, three selective deletions and three originals resumed; Codex patch, Claude Glob/Grep/Read and Write."
+                        "PASS: 9 CLI turns with per-project storage, two isolated chats per CLI, three selective deletions and three originals resumed; Codex patch, Claude file search, content search, Read and Write."
                     )
                     verify_http_config(root, work, server)
                     verify_antigravity_stream(root, work, server)

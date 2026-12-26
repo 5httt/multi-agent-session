@@ -42,8 +42,8 @@ class ClientReleaseTests(unittest.TestCase):
         for key in ("antigravity", "workbuddy", "workbuddy-cn"):
             with self.assertRaises(ValueError):
                 self.check(key, {"version": "1.2.3", "url": "https://malicious.invalid/app.exe"})
-            with self.assertRaises(ValueError):
-                self.check(key, {}, windows=False)
+            with patch.object(releases.platform, "system", return_value="Other"):
+                self.assertIsNone(self.check(key, {}, windows=False)["latest"])
 
     def test_archive_and_installer(self):
         for client, repo, tag, filename in (
@@ -57,6 +57,33 @@ class ClientReleaseTests(unittest.TestCase):
         self.assertIsNone(self.check("ollama", data, windows=False)["download_url"])
         data["assets"][0]["browser_download_url"] = "https://other.invalid/OllamaSetup.exe"
         self.assertIsNone(self.check("ollama", data)["download_url"])
+
+    def test_posix_downloads_match_current_os_and_architecture(self):
+        with patch.object(releases, "_metadata", side_effect=AssertionError("DSHU must not query DSH")):
+            self.assertIsNone(releases.release("dshu")["latest"])
+        for system, machine, codex, ollama, agy in (
+            ("Linux", "x86_64", "x86_64-unknown-linux-musl", "ollama-linux-amd64.tar.zst",
+             "linux-x64/cli_linux_x64.tar.gz"),
+            ("Linux", "aarch64", "aarch64-unknown-linux-musl", "ollama-linux-arm64.tar.zst",
+             "linux-arm/cli_linux_arm64.tar.gz"),
+            ("Darwin", "arm64", "aarch64-apple-darwin", "Ollama.dmg", "darwin-arm/cli_mac_arm64.tar.gz"),
+            ("Darwin", "x86_64", "x86_64-apple-darwin", "Ollama.dmg", "darwin-x64/cli_mac_x64.tar.gz"),
+        ):
+            with self.subTest(system=system, machine=machine), patch.object(releases.platform, "system", return_value=system), \
+                    patch.object(releases.platform, "machine", return_value=machine):
+                for key, repo, tag, filename in (
+                    ("codex", "openai/codex", "rust-v1.2.3", f"codex-{codex}.tar.gz"),
+                    ("ollama", "ollama/ollama", "v1.2.3", ollama),
+                ):
+                    url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
+                    payload = dict(tag_name=tag, assets=[dict(name=filename, browser_download_url=url)])
+                    self.assertEqual(self.check(key, payload, windows=False)["download_url"], url)
+                base = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-123/"
+                self.assertEqual(self.check("antigravity", dict(version="1.6.4", url=base + agy),
+                                            windows=False)["download_url"], base + agy)
+                with self.assertRaises(ValueError):
+                    self.check("antigravity", dict(version="1.6.4", url=base + "windows-x64/cli_windows_x64.exe"),
+                               windows=False)
 
     def test_codex_switches_to_npm_if_release_service_is_unavailable(self):
         url = "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4.tgz"

@@ -43,6 +43,22 @@ class EntrypointTests(unittest.TestCase):
                 self.assertIn(message, result.stdout + result.stderr)
         self.assertFalse(list(self.folder.iterdir()))
 
+    @unittest.skipUnless(os.name == "posix", "Source ZIP can lose execute bits")
+    def test_zip_can_launch_with_sh_and_missing_download_tools_are_reported(self):
+        launcher = self.folder / "workbench"
+        launcher.write_bytes((ROOT / "workbench").read_bytes())
+        (self.folder / "main.py").write_text("import sys; print(sys.argv[1:])", encoding="utf8")
+        result = subprocess.run(["/bin/sh", str(launcher), "--no-open", "--data", "中文 目录"],
+                                capture_output=True, text=True, timeout=10, check=True)
+        self.assertIn("['--open', '--no-open', '--data', '中文 目录']", result.stdout)
+        for name in ("dirname", "uname"):
+            (self.folder / name).symlink_to("/usr/bin/" + name)
+        result = subprocess.run(["/bin/sh", str(launcher)], env={"PATH": str(self.folder)},
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("curl", result.stderr)
+        self.assertFalse((self.folder / ".runtime").exists())
+
     @unittest.skipUnless(os.name == "nt", "Windows retries refused loopback connections")
     def test_open_free_port_does_not_wait_for_a_refused_connection(self):
         with socket.socket() as sock:

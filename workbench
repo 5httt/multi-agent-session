@@ -3,6 +3,10 @@ set -eu
 root=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
 build=3.13.18+20261215
 
+usable() {
+    "$1" -E -B -c 'import sqlite3, ssl, sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null
+}
+
 start() {
     interpreter=$1
     shift
@@ -10,8 +14,7 @@ start() {
 }
 
 for python in python3 python; do
-    if command -v "$python" >/dev/null 2>&1 &&
-       "$python" -E -B -c 'import sqlite3, sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+    if command -v "$python" >/dev/null 2>&1 && usable "$python"; then
         start "$python" "$@"
     fi
 done
@@ -26,6 +29,16 @@ esac
 runtime="$root/.runtime/cpython-$build-$target"
 python="$runtime/bin/python3"
 if [ ! -x "$python" ]; then
+    for tool in curl tar mktemp; do
+        command -v "$tool" >/dev/null 2>&1 || {
+            echo "缺少 $tool，无法下载启动环境。请安装 $tool 或 Python 3.12+。" >&2
+            exit 1
+        }
+    done
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        echo "缺少 sha256sum 或 shasum，无法校验下载。请安装其中一个或 Python 3.12+。" >&2
+        exit 1
+    fi
     echo "首次启动，正在为当前工作台下载 Python $build …" >&2
     mkdir -p "$root/.runtime"
     stage=$(mktemp -d "$root/.runtime/setup-XXXXXXXX")
@@ -42,7 +55,10 @@ if [ ! -x "$python" ]; then
         exit 1
     fi
     tar -xzf "$stage/runtime.tar.gz" -C "$stage"
-    "$stage/python/bin/python3" -E -B -c 'import sqlite3, ssl'
+    if ! usable "$stage/python/bin/python3"; then
+        echo "当前系统不能运行下载的 Python。Linux 自动下载需要 glibc，也可安装 Python 3.12+（含 sqlite3 和 ssl）。" >&2
+        exit 1
+    fi
     if [ ! -x "$python" ]; then mv "$stage/python" "$runtime"; fi
     rm -rf "$stage"
     trap - EXIT

@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -13,9 +12,8 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from backend.agents import antigravity, drivers
+from backend.agents import antigravity, cli_paths, drivers
 from backend.agents.drivers import gemini_home
-from backend.paths import RUNTIME
 
 
 READY_LOGINS = ("logged_in", "configured")
@@ -90,9 +88,9 @@ def _login(actor, argv):
                 return "logged_in" if found == "configured" else found
             return "needs_login"
         if auth == "vertex-ai":
-            adc = os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or (
-                Path(os.getenv("APPDATA") or Path.home() / ".config") / "gcloud/application_default_credentials.json"
-            )
+            config = Path(os.getenv("APPDATA") or Path.home() / ".config") if os.name == "nt" else Path.home() / ".config"
+            cloud = Path(os.getenv("CLOUDSDK_CONFIG") or config / "gcloud")
+            adc = os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or cloud / "application_default_credentials.json"
             credentials = _json(Path(adc))
             if (
                 os.getenv("GOOGLE_API_KEY") or credentials.get("refresh_token")
@@ -118,11 +116,17 @@ def _login(actor, argv):
 
 def _gemini_core(argv, script, *args, input_text=None, with_settings=False):
     entry = Path(argv[-1]).resolve()
-    if entry.suffix.lower() != ".js":
-        entry = drivers.ROOT / RUNTIME / "node_modules/@google/gemini-cli/bundle/gemini.js"
+    if entry.suffix.lower() not in (".js", ".mjs", ".cjs"):
+        # An npm wrapper can sit in <prefix>/bin. Never use a different CLI's keychain module.
+        prefix = entry.parent.parent
+        entry = (drivers._npm_entry(prefix / "lib/node_modules", "gemini")
+                 or drivers._npm_entry(entry.parent / "node_modules", "gemini")
+                 or drivers._npm_entry(prefix, "gemini"))
+        if not entry:
+            raise ValueError("找不到当前 Gemini CLI 的本机模块")
     source = entry.read_text("utf8")
     core = re.search(r'["\']\./(dist-[\w-]+\.js)["\']', source)
-    node = shutil.which("node")
+    node = cli_paths.which("node")
     if not core or not node:
         raise ValueError("找不到 Gemini CLI 的本机模块")
     modules = [entry.with_name(core[1]).as_uri()]
@@ -472,7 +476,10 @@ def _models(actor, argv, selected=None):
 
 def scan_models(actor, argv=None, *, selected=None):
     try:
-        return _models(actor, argv or drivers._launcher(actor), selected)
+        argv = drivers._launcher(actor) if argv is None else argv
+        if not argv:
+            return "unavailable", {}
+        return _models(actor, argv, selected)
     except (OSError, ValueError, subprocess.SubprocessError, AttributeError, KeyError, IndexError, TypeError):
         return "unavailable", {}
 

@@ -85,6 +85,24 @@ apply({llm, agents, agentDefaultModel:{currentSelection: () => ({})}, sessions:{
             self.assertEqual(list(catalog["models"]), ["cli/working"])
             self.assertNotIn("private-", str(catalog))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI wrappers")
+    def test_dshu_wrapper_uses_its_own_desktop_profile(self):
+        import shlex
+        home = self.profile.parents[2]
+        self.profile.write_text('[{"id":"agent-default-model","config":{"provider":"deepseek-account","model":"regular"}}]', "utf8")
+        for name, folder in (("dshu", ".dsh-uncensored"), ("dsh-uncensored", "custom root")):
+            wrapper = home / name
+            wrapper.write_text(f'#!/bin/sh\nexec {shlex.join(self.command)} "$@"\n', "utf8")
+            wrapper.chmod(0o755)
+            profile = home / folder / "profiles/desktop/cordis.patch.yml"
+            profile.parent.mkdir(parents=True)
+            profile.write_text(self.profile.read_text("utf8").replace("regular", "fork"), "utf8")
+            with patch.dict(os.environ, HOME=str(home), DSH_UNCENSORED_HOME=str(home / folder) if name != "dshu" else ""):
+                catalog = dsh.catalog([str(wrapper)], threading.Event())
+                self.assertIn("deepseek-account/fork", catalog["models"])
+                self.assertNotIn("deepseek-account/regular", catalog["models"])
+                self.assertEqual(os.environ["DSH_HOME"], str(home))
+
     def test_dispatch_registers_selected_route_in_new_process_only(self):
         project = self.profile.parents[2]
         for package, method in (("dsh-agent", "installModelSelection"), ("dsh-llm", "createUserMessage")):

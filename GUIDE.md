@@ -1,19 +1,17 @@
 # Agent Workbench 使用指南
 
-[返回首页](README.md) · [快速开始](#快速开始) · [预制工作流](#预制工作流) · [客户端安装](#环境依赖与下载) · [权限](#接入与权限) · [常见问题](#常见问题) · [本地存档](#本地存档) · [验证](#验证)
+[返回首页](README.md) · [下载启动](#下载启动) · [预制工作流](#预制工作流) · [客户端安装](#环境依赖与下载) · [权限](#接入与权限) · [常见问题](#常见问题) · [本地存档](#本地存档) · [验证](#验证)
 
-## 快速开始
+## 下载启动
 
 **启动工作台只需要下面任一种方式。** 网页无需构建。要让成员回复消息或修改文件，请准备至少一个[已安装并配置好的客户端](#环境依赖与下载)。
 
 > [!IMPORTANT]
 > **当前版本暂不支持在网页直接导入模型 API。** 如果你只有服务地址和密钥，请先在支持该服务的客户端中配置模型，确认能正常对话，再回到工作台扫描客户端。已有绑定和会话会保留。
 
-### Windows x64 便携版
+### 下载 ZIP
 
-[下载 Windows x64 便携包](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-Windows-x64.zip) · [查看版本和校验文件](https://github.com/5httt/multi-agent-session/releases/latest)
-
-把整个 ZIP 解压到可写目录，双击 **`workbench.cmd`**。首次启动会校验并展开包内的 Python，可离线打开界面。日后仍用同一个文件启动。更新便携版前先关掉工作台，备份并保留原来的 `.room-data/` 目录。
+[下载当前代码](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip)，完整解压到可写目录。进入 `multi-agent-session-main`，Windows 双击 `workbench.cmd`，Linux 和 macOS 在终端运行 `sh workbench`。需要内含 Python 的 Windows x64 历史版本可查看 [Releases](https://github.com/5httt/multi-agent-session/releases)。
 
 ### 从 GitHub 克隆
 
@@ -22,7 +20,7 @@
 ```powershell
 git clone https://github.com/5httt/multi-agent-session.git
 cd multi-agent-session
-.\workbench
+.\workbench.cmd
 ```
 
 **Linux / macOS**
@@ -34,7 +32,7 @@ cd multi-agent-session
 ```
 
 - **下次启动**　进入同一目录，只需最后一行。更新前停止服务，在仓库内运行 `git pull --ff-only`，再重新启动。
-- **没有 Git**　[下载源码 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip)，解压后进入 `multi-agent-session-main`。Windows 双击 `workbench.cmd`，Linux 和 macOS 可运行 `sh workbench`。
+- **WSL**　在 Ubuntu 等发行版的终端内克隆、启动，并在同一环境里配置客户端。需要在 Windows 浏览器查看时，可运行 `./workbench --no-open`，再打开终端打印的完整链接。
 - **运行环境**　源码版可使用现有的 Python 3.12+。找不到合适版本时，启动器从 [Astral 的 Python 独立发行版](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) 下载运行时，校验 SHA-256 后放入当前目录的 `.runtime/`，无需管理员权限。自动下载支持 Windows、macOS、Linux（glibc）的 x64 和 ARM64，需要 curl 和 tar，Linux 和 macOS 另需 sha256sum 或 shasum。保留原有 `python -X utf8 -B main.py --open` 入口。
 
 启动后浏览器会打开 [本机工作台](http://127.0.0.1:8768/)。保留终端，按 `Ctrl+C` 停止服务。重复启动会尝试复用相同端口和存档目录的服务。追加 `--no-open` 可只启动服务，`--help` 查看全部参数。
@@ -219,7 +217,7 @@ cd multi-agent-session
 
 | 基础环境 | 什么时候需要 |
 | --- | --- |
-| [Python 3.12+](https://www.python.org/downloads/) | 工作台的运行环境。启动器可自动准备，便携版已附带。 |
+| [Python 3.12+](https://www.python.org/downloads/) | 工作台的运行环境。启动器可自动准备，也可以使用本机安装的版本。 |
 | [Git](https://git-scm.com/install/) | 克隆项目、使用 Git 工作树并行开发和合并改动。 |
 | [Node.js 与 npm](https://nodejs.org/en/download) | 安装基于 npm 的客户端或运行网页测试。仓库锁定的 Gemini CLI 要求 Node.js 20 及以上。 |
 
@@ -230,6 +228,10 @@ cd multi-agent-session
 1. 点某一行的「检查版本」，或勾选多个客户端点「检查所选」。未勾选时可点「检查全部」。检查会联网读取官方发布信息。
 2. 对比本机和官方版本。点击客户端名称可查看安装路径、官方说明和可复制的安装命令。检查后可直接下载官方提供的安装包、压缩包或软件包。npm 的 TGZ 和 Python 的 WHL 需要包管理器安装。工作台不会自动执行安装或升级。
 3. 安装完成后点「安装后扫描」，在「本机识别」中导入。若安装程序修改了系统 PATH，重启工作台再扫描，或直接指定安装目录。已经导入的客户端可回到账号页刷新模型。
+
+**Linux 和 macOS 的检测顺序**　优先使用当前终端 PATH 中可执行的命令，再查用户级安装位置（如 `~/.local/bin`、npm 自定义前缀、`~/.pi/agent/bin` 和 `~/.opencode/bin`）。桌面客户端还会按系统查找应用目录。WSL 默认跳过继承的 Windows 盘符路径，避免误用 Windows 的 npm 启动脚本。手动指定目录时只在指定范围内扫描。
+
+能找到程序、能读取模型、能发起任务是三个独立步骤。Pi 和 DSH 请先在对应客户端完成模型配置。WorkBuddy 需要匹配当前版本的内置 CLI 与产品配置。若只能看到路由档位或提示缺少提供方，先核对选中的安装路径、当前用户和原生配置。各平台实际可用的客户端以厂商发布为准。
 
 <details>
 <summary>展开客户端列表、官方下载入口与接入说明</summary>
@@ -243,7 +245,7 @@ cd multi-agent-session
 | [WorkBuddy](https://www.workbuddy.cn/) | 「本机识别 → 验证并导入」。需要 Node.js 和应用自带的 ACP 入口。工作台按桌面版本读取原生目录，登录后点「检查状态 / 刷新模型」。同名模型按 ID 区分。 |
 | [CodeBuddy Code](https://www.codebuddy.cn/docs/cli/quickstart) · [Kimi Code CLI](https://github.com/MoonshotAI/kimi-code) | 分别扫描 `codebuddy` 和 `kimi`，验证 ACP 握手后导入。按客户端返回的方式完成登录，再刷新模型。 |
 | [Pi](https://pi.dev/) | 先在 Pi 中配置并验证模型，再到「本机识别」扫描并导入 `pi`。点「刷新模型」，在「配置 → 成员」选择要用的模型。 |
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | 在「本机识别」中扫描。Windows 桌面版 DSH、DSHU 和独立的 `dsh` 分开列出。也可选择安装目录或两者所在的盘符根目录。导入后点「刷新模型」，按客户端自己的提供方配置选择模型和推理档位。 |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) · [DSHU](https://github.com/Water-Run/deepseek-harness-uncensored/releases) | 扫描桌面版、`dsh`、`dshu` 或 `dsh-uncensored`，也可指定安装目录。导入后点「刷新模型」。Linux 的 DSHU 使用 `DSH_UNCENSORED_HOME` 或 `~/.dsh-uncensored`。桌面版与内置命令的版本编号可能不同，DSHU 请在发布页核对版本。 |
 | [OpenCode](https://opencode.ai/docs/) | 扫描并导入 `opencode`，用原生终端登录或沿用已有配置。刷新后按厂商选择模型。 |
 | [Qwen Code](https://github.com/QwenLM/qwen-code) · [Aider](https://aider.chat/docs/install.html) | 扫描 `qwen` 或 `aider`。在客户端完成配置，在工作台沿用默认模型或填写模型 ID。 |
 | [Ollama](https://ollama.com/download) | Ollama 提供本机模型服务。先在兼容的 Agent 客户端里连接并测试模型，再把该客户端加入群聊。 |
@@ -532,7 +534,9 @@ python3 -X utf8 -B -m tests.verify_web --channel chromium --presets --screenshot
 </details>
 
 <details>
-<summary>真实客户端联调，会使用本机账号并可能消耗额度</summary>
+<summary>本机客户端联调及全量检查</summary>
+
+安装好浏览器测试依赖后，在仓库根目录运行 `python3 -X utf8 -B -m tests.verify_workbench`，Windows 用 `python`。加 `--local-cli` 会用临时存档和本机模拟服务运行已安装的客户端。联合测试需要可用的 Codex、Claude Code、Gemini CLI。Pi、DSH 和 Antigravity 缺少时相应测试会标为跳过。测试记录在 `test-results/` 下。也可单独运行下列协议测试。
 
 ```bash
 python3 -X utf8 -B -m tests.verify_drivers
@@ -541,10 +545,10 @@ python3 -X utf8 -B -m tests.verify_room
 
 </details>
 
-## 构建 Windows x64 便携包
+## Windows x64 离线发布（维护者）
 
 在有 Git 和 Python 的仓库根目录运行 `python -X utf8 -B -m tests.package_windows`。脚本从当前提交打包，核对文件清单和启动器指定的 Python 校验值，在 `dist/` 生成 ZIP 和对应的 `.sha256` 文件。首次构建需要下载运行时。未提交的改动不会进入发布包。
 
 ## 许可证
 
-工作台源码采用 [MIT 许可证](LICENSE)。便携包内的 Python 运行时附带独立许可。各 Agent 客户端需另行安装，按各自的使用条款接入。
+工作台源码采用 [MIT 许可证](LICENSE)。Python 运行时附带独立许可。各 Agent 客户端需另行安装，按各自的使用条款接入。

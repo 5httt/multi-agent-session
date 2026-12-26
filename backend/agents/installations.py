@@ -3,19 +3,62 @@
 import json
 import os
 import re
-import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from backend.agents import cli_paths
 from backend.workbench import ApiError
 
 BUNDLED_WORKBUDDY = Path("resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs")
 WORKBUDDY_ARGS = ["--serve", "--acp", "--host", "127.0.0.1", "--port", "0"]
 WORKBUDDY_TIERS = frozenset(("auto", "default-model", "fast-model", "balanced-model", "primary-model", "deep-model", "max-model"))
+_BUDDY_NAMES = {"WorkBuddyAI": ("WorkBuddyAI", "WorkBuddy AI", "workbuddy-ai", "workbuddyai"),
+                "WorkBuddy": ("WorkBuddy", "workbuddy")}
+
+
+def _desktop_bases():
+    if sys.platform == "darwin":
+        return Path("/Applications"), Path.home() / "Applications"
+    data = Path(os.getenv("XDG_DATA_HOME", ""))
+    return (Path("/opt"), Path("/usr/lib"), Path.home() / ".local/opt",
+            data if data.is_absolute() else Path.home() / ".local/share")
+
+
+def _desktop_homes(root, names):
+    yield root / "Contents" if sys.platform == "darwin" and root.suffix == ".app" else root
+    for name in names:
+        if sys.platform == "darwin":
+            yield root / (name + ".app") / "Contents"
+        yield root / name
+
+
+def _resources(home):
+    return home / ("Resources" if home.name == "Contents" and home.parent.suffix == ".app" else "resources")
+
+
+def _desktop_executable(home, names):
+    if os.name == "nt":
+        path = home / (names[0] + ".exe")
+        return path if path.is_file() else None
+    folder = home / "MacOS" if home.name == "Contents" and home.parent.suffix == ".app" else home
+    return next((p for name in names if (p := folder / name).is_file() and os.access(p, os.X_OK)), None)
+
+
+def posix_workbuddy(stem, directory=None):
+    names = _BUDDY_NAMES[stem]
+    if directory is None:
+        for name in names:
+            if path := cli_paths.which(name):
+                yield Path(path).resolve()
+    for root in _desktop_bases() if directory is None else (Path(directory),):
+        for home in _desktop_homes(root, names):
+            if home.is_dir() and (launcher := _desktop_executable(home, names)):
+                yield launcher
 
 
 def is_workbuddy(command):
@@ -23,9 +66,11 @@ def is_workbuddy(command):
 
 
 def _workbuddy_root(path):
-    if not path.is_absolute() or path.parts[-len(BUNDLED_WORKBUDDY.parts):] != BUNDLED_WORKBUDDY.parts:
+    if not path.is_absolute() or len(path.parts) <= len(BUNDLED_WORKBUDDY.parts):
         return None
     root = path.parents[len(BUNDLED_WORKBUDDY.parts) - 1]
+    if path != _resources(root) / BUNDLED_WORKBUDDY.relative_to("resources"):
+        return None
     if root.parent.name == "versions" and re.fullmatch(r"\d+(?:\.\d+){1,3}", root.name):
         root = root.parent.parent
     return root
@@ -42,9 +87,9 @@ def workbuddy_env(command, env):
     root = _workbuddy_root(Path(command[1]))
     if not root:
         return env
-    if (root / "WorkBuddyAI.exe").is_file():
+    if _desktop_executable(root, _BUDDY_NAMES["WorkBuddyAI"]):
         product, folder = "WorkBuddy AI", ".workbuddy-ai"
-    elif (root / "WorkBuddy.exe").is_file():
+    elif _desktop_executable(root, _BUDDY_NAMES["WorkBuddy"]):
         product, folder = "WorkBuddy", ".workbuddy"
     else:
         return env
@@ -72,7 +117,11 @@ def workbuddy_env(command, env):
 
 def workbuddy_bundle(root):
     """Find the bundled ACP entry point under the launcher or a numbered release."""
-    direct = root / BUNDLED_WORKBUDDY
+    if root.name == "MacOS" and root.parent.name == "Contents":
+        root = root.parent
+    if os.name != "nt" and any((root / (stem + ".exe")).is_file() for stem in _BUDDY_NAMES):
+        return None
+    direct = _resources(root) / BUNDLED_WORKBUDDY.relative_to("resources")
     if direct.is_file():
         return direct
     versions = root / "versions"
@@ -105,7 +154,7 @@ def updated_workbuddy_path(source):
     root = _workbuddy_root(path)
     if not root or command[1:] != [str(path), *WORKBUDDY_ARGS]:
         return None
-    if not any((root / name).is_file() for name in ("WorkBuddyAI.exe", "WorkBuddy.exe")):
+    if not any(_desktop_executable(root, names) for names in _BUDDY_NAMES.values()):
         return None
     bundle = workbuddy_bundle(root)
     if bundle and bundle != path:
@@ -163,40 +212,60 @@ def _harness_edition(path):
 def harness_name(path):
     path = Path(path)
     title, short = _harness_edition(path)
-    return f"{title} ({short})" if path.parent.match(_HARNESS_BIN) else title
+    return f"{title} ({short})" if _harness_home(path) else title
+
+
+def _harness_home(cli):
+    if cli.parent.match(_HARNESS_BIN) or cli.parent.match("Resources/runtime/cli/bin"):
+        return cli.parents[len(_HARNESS_BIN.parts)]
+
+
+def _harness_launcher(home, title):
+    return _desktop_executable(home, (title, title.lower().replace(" ", "-")))
 
 
 def harness_candidates(directory, search_path):
     """Discover packaged launchers without starting Electron or changing PATH."""
     if directory is None:
-        roots = {p if p.is_dir() else p.parent for p in _windows_app_paths("deepseek harness")}
+        roots = ({p if p.is_dir() else p.parent for p in _windows_app_paths("deepseek harness")}
+                 if os.name == "nt" else _desktop_bases())
     else:
         roots = {Path(directory)}
     commands = []
     for stem, (title, short) in _HARNESS.items():
         for root in sorted(roots):
             # A manual selection may be the app itself or the parent of both installs.
-            for home in (root, root / short.lower(), root / short, root / title):
-                if (home / (title + ".exe")).is_file():
-                    commands.append(home / _HARNESS_BIN / (stem + ".cmd"))
+            for home in _desktop_homes(root, (short.lower(), short, title, title.lower().replace(" ", "-"))):
+                if home.is_dir() and _harness_launcher(home, title):
+                    folder = _resources(home) / "runtime/cli/bin"
+                    cli = folder / (stem + ".cmd" if os.name == "nt" else stem)
+                    if os.name != "nt" and short == "DSHU" and not cli.exists() and (folder / "dshu").is_file():
+                        cli = folder / "dshu"
+                    commands.append(cli)
     for name in (*_HARNESS, "dshu"):
-        if path := shutil.which(name, path=search_path):
-            commands.append(Path(path))
+        if path := cli_paths.which(name, path=search_path):
+            path = Path(path)
+            # Resolve a desktop's symlink once. Preserve standalone shims and their command names.
+            target = path.resolve()
+            commands.append(target if _harness_home(target) else path)
 
     for cli in dict.fromkeys(commands):
-        bundled = cli.parent.match(_HARNESS_BIN)
-        if bundled:
+        home = _harness_home(cli)
+        if home:
             title, _ = _harness_edition(cli)
-            home = cli.parents[len(_HARNESS_BIN.parts)]
-            required = (cli, home / "resources/app.asar", home / (title + ".exe"))
-            if missing := [p.name for p in required if not p.is_file()]:
+            missing = [p.name for p in (cli, _resources(home) / "app.asar") if not p.is_file()]
+            if not _harness_launcher(home, title):
+                missing.append(title)
+            if os.name != "nt" and cli.is_file() and not os.access(cli, os.X_OK):
+                missing.append(cli.name + " 执行权限")
+            if missing:
                 yield dict(kind="installed_cli", runner="custom_cli", name=harness_name(cli), path=str(home),
                            status="incomplete", runnable=False, detail="桌面版缺少 " + "、".join(missing))
                 continue
             # Normalize the casing from PATHEXT, a drive scan and the uninstall registry.
             cli = cli.resolve()
         yield dict(kind="cli", runner="custom_cli", name=harness_name(cli), adapter="dsh", path=str(cli),
-                   detail=f"桌面版内置命令 · {cli.name}" if bundled else f"独立命令 · {cli.name}")
+                   detail=f"桌面版内置命令 · {cli.name}" if home else f"独立命令 · {cli.name}")
 
 
 def candidates(directory=None):
@@ -204,9 +273,9 @@ def candidates(directory=None):
     if directory is None:
         if os.name == "nt":
             desktops.extend(windows_workbuddy())
-        if path := shutil.which("WorkBuddy"):
-            desktops.append(Path(path))
-        if path := shutil.which("codebuddy"):
+            if path := cli_paths.which("WorkBuddy"):
+                desktops.append(Path(path))
+        if path := cli_paths.which("codebuddy"):
             clients.append(Path(path))
         roots = [path if path.is_dir() else path.parent for path in desktops if path.suffix.lower() != ".lnk"]
         if os.name == "nt" and (local := os.getenv("LOCALAPPDATA")):
@@ -215,26 +284,32 @@ def candidates(directory=None):
         if not isinstance(directory, str) or not Path(directory).is_absolute() or not Path(directory).is_dir():
             raise ApiError(400, "请选择已存在的安装目录")
         roots = [Path(directory)]
-    for root in roots:
-        desktops.extend(p for name in ("WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy/WorkBuddy.exe",
-                                       "WorkBuddyAI/WorkBuddyAI.exe") if (p := root / name).is_file())
-        for folder in (root, root / "bin", root / "resources/app/bin"):
-            clients.extend(p for n in ("codebuddy", "codebuddy.exe", "codebuddy.cmd")
-                           if (p := folder / n).is_file())
+    if os.name != "nt":
+        for stem in _BUDDY_NAMES:
+            desktops.extend(posix_workbuddy(stem, directory))
+        roots.extend(p.parent.parent if p.parent.name == "MacOS" else p.parent for p in desktops)
+    for root in dict.fromkeys(roots):
+        if os.name == "nt":
+            desktops.extend(p for name in ("WorkBuddy.exe", "WorkBuddyAI.exe", "WorkBuddy/WorkBuddy.exe",
+                                           "WorkBuddyAI/WorkBuddyAI.exe") if (p := root / name).is_file())
+        for folder in (root, root / "bin", _resources(root) / "app/bin"):
+            names = ("codebuddy", "codebuddy.exe", "codebuddy.cmd") if os.name == "nt" else ("codebuddy",)
+            clients.extend(p for n in names if (p := folder / n).is_file()
+                           and (os.name == "nt" or os.access(p, os.X_OK)))
     result = []
-    if desktops:
-        result.append(dict(kind="desktop", runner="desktop", name="WorkBuddy", path=str(desktops[0]),
+    for desktop in dict.fromkeys(desktops if os.name != "nt" else desktops[:1]):
+        result.append(dict(kind="desktop", runner="desktop", name="WorkBuddy", path=str(desktop),
                            status="installed", runnable=False, capabilities=dict(chat="unknown",image="unknown",write="unknown"),
                            detail="已发现 WorkBuddy 桌面程序。接入群聊需要能响应 ACP 的命令行入口。"))
     install_roots = [p.parent for p in desktops if p.suffix.lower() == ".exe"]
     for root in dict.fromkeys([*roots, *install_roots]):
         if bundle := workbuddy_bundle(root):
-            node = shutil.which("node")
+            node = cli_paths.which("node")
             result.append(dict(kind="acp", runner="acp", name="WorkBuddy", path=str(bundle.resolve()),
                                status="unverified" if node else "missing_runtime", runnable=False,
                                detail="已发现 WorkBuddy 内置 CLI，导入时验证 ACP。" if node else "需要 Node.js 运行 WorkBuddy 内置 CLI。",
                                capabilities=dict(chat="unknown",image="unknown",write="unknown")))
-    for path in dict.fromkeys(c.resolve() for c in clients):
+    for path in dict.fromkeys(c.resolve() if os.name == "nt" else c.absolute() for c in clients):
         result.append(dict(kind="acp", runner="acp", name="CodeBuddy Code", path=str(path), status="unverified",
                            runnable=False, capabilities=dict(chat="unknown",image="unknown",write="unknown")))
     return result
@@ -244,7 +319,7 @@ def acp_command(path):
     if path.stem.lower() == "kimi":
         return [str(path), "acp"]
     if path.name == "codebuddy-lite-wb.mjs":
-        if not (node := shutil.which("node")):
+        if not (node := cli_paths.which("node")):
             raise ApiError(409, "需要 Node.js 运行 WorkBuddy 内置 CLI。")
         return [node, str(path), *WORKBUDDY_ARGS]
     return [str(path), "--acp"]

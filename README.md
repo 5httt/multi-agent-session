@@ -2,7 +2,7 @@
 
 **把不同的 AI 助手拉进同一个项目群，自己搭一条工作流。** 在本机浏览器里给 Codex、Antigravity、Claude Code 等成员分工，决定谁能并行、交给谁复核、哪里需要你拍板。
 
-[下载 Windows x64 便携版](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-Windows-x64.zip) · [快速开始](#快速开始) · [界面与功能](#界面与功能) · [18 套工作流](GUIDE.md#预制工作流) · [使用指南](GUIDE.md) · [MIT 许可](LICENSE)
+[下载启动](#下载启动) · [界面与功能](#界面与功能) · [18 套工作流](GUIDE.md#预制工作流) · [使用指南](GUIDE.md) · [MIT 许可](LICENSE)
 
 ![代码实现界面，上方是讨论分工、并行修复与测试、交叉审查和返工路线，下方是 Codex 和 Antigravity 的执行分栏](assets/parallel-review.png)
 
@@ -55,17 +55,21 @@
 | 找资料、核实结论 | 资料检索与查证 | 找原始材料 → 交叉核对 → 列出依据和仍待确认的内容 |
 | 比较两套方案 | 正反辩论与裁决 | 正方立论 → 反方质询 → 对照证据裁决 |
 
-## 快速开始
+## 下载启动
 
-**Windows x64**　[下载便携包](https://github.com/5httt/multi-agent-session/releases/latest)，完整解压到可写目录，双击 `workbench.cmd`。包内已含 Python。启动后会打开[本机工作台](http://127.0.0.1:8768/)，使用期间请保留终端窗口。
-
-**从源码启动**　支持 Windows、Linux 和 macOS。启动器优先使用已有的 Python 3.12+，缺少时按需下载。Windows PowerShell 的最后一行改用 `.\workbench.cmd`。
+**Windows、Linux、macOS 共用同一份代码。** [下载 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip) 并解压，或在终端克隆项目。
 
 ```sh
 git clone https://github.com/5httt/multi-agent-session.git
 cd multi-agent-session
-./workbench
 ```
+
+| 系统 | 在项目目录启动 |
+| --- | --- |
+| Windows | 双击 `workbench.cmd`，或在 PowerShell 运行 `.\workbench.cmd` |
+| Linux、WSL、macOS | 运行 `./workbench`。ZIP 解压后如无执行权限，运行 `sh workbench` |
+
+首次运行优先使用本机 Python 3.12+，缺少时自动下载并校验。浏览器会打开[本机工作台](http://127.0.0.1:8768/)。保留终端，按 `Ctrl+C` 停止。使用 WSL 时在同一个 Linux 发行版里安装和配置 Agent。[启动与检测说明](GUIDE.md#下载启动)
 
 ### 接入成员，跑第一个任务
 

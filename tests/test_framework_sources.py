@@ -23,6 +23,12 @@ from backend import room_app
 from backend.agents import agent_sources, local_agents, model_providers
 
 
+def workbuddy_launcher(root):
+    launcher = root / ("WorkBuddyAI.exe" if os.name == "nt" else "WorkBuddyAI")
+    launcher.touch()
+    launcher.chmod(0o755)
+
+
 class SourceTests(FrameworkFixture, unittest.TestCase):
     def test_accounts_are_addressable_by_their_client_in_the_registered_directory(self):
         isolated = self.request("POST", "/api/accounts", {"runner":"gpt","label":"Team"})
@@ -129,7 +135,7 @@ for line in sys.stdin:
         base = self.root / "WorkBuddyAI"
         script = base / "versions" / "5.12.4" / installations.BUNDLED_WORKBUDDY
         script.parent.mkdir(parents=True)
-        (base / "WorkBuddyAI.exe").touch()
+        workbuddy_launcher(base)
         script.write_text("""
 import json, os, sys
 active = 'fast-model'
@@ -187,7 +193,7 @@ for line in sys.stdin:
         path = base / installations.BUNDLED_WORKBUDDY
         path.parent.mkdir(parents=True)
         path.touch()
-        (base / "WorkBuddyAI.exe").touch()
+        workbuddy_launcher(base)
         command = ["node", str(path), *installations.WORKBUDDY_ARGS]
         config = self.root / ".workbuddy-ai" / "product-snapshots" / "acc-product-config-v3-test.json"
         config.parent.mkdir(parents=True)
@@ -406,9 +412,9 @@ for line in sys.stdin:
         folder = self.root / "installed buddy" / "WorkBuddyAI"
         bundle = folder / "resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs"
         bundle.parent.mkdir(parents=True)
-        (folder / "WorkBuddyAI.exe").touch()
+        workbuddy_launcher(folder)
         bundle.touch()
-        with patch("backend.agents.installations.shutil.which", return_value=sys.executable):
+        with patch("backend.agents.installations.cli_paths.which", return_value=sys.executable):
             params = {"directory": str(folder.parent)}
             candidates = self.request("POST", "/api/agents/discover", params)["profiles"]
             embedded = next(p for p in candidates if p["kind"] == "acp")
@@ -437,10 +443,10 @@ for line in sys.stdin:
         for path in (current, newer, root / "versions/.5.12.6.stub" / installations.BUNDLED_WORKBUDDY):
             path.parent.mkdir(parents=True)
             path.touch()
-        (root / "WorkBuddyAI.exe").touch()
+        workbuddy_launcher(root)
         record = root / "activation.record"
         record.write_text("WB-ACTIVATION-1\n2\npending\n5.12.5\n5.12.4\n0\n", "utf8")
-        with patch.object(installations.shutil,"which",side_effect=lambda name, **kw: sys.executable if name=="node" else None):
+        with patch.object(installations.cli_paths,"which",side_effect=lambda name, **kw: sys.executable if name=="node" else None):
             params = {"directory": str(root)}
             rows = self.request("POST", "/api/agents/discover", params)["profiles"]
             self.assertEqual([p["path"] for p in rows if p["kind"]=="acp"],[str(current)])
@@ -525,7 +531,7 @@ for line in sys.stdin:
     def test_discovery_distinguishes_workbuddy_desktop_and_verified_codebuddy(self):
         folder = self.root / "installed"
         folder.mkdir()
-        (folder / "WorkBuddyAI.exe").touch()
+        workbuddy_launcher(folder)
         marker = folder / "started"
         (folder / "peer.py").write_text(
             "import json,sys,pathlib\npathlib.Path(__file__).with_name('started').touch()\n"

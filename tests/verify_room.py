@@ -8,7 +8,7 @@ import tempfile
 import threading
 import uuid
 
-# Windows protocol smoke test. The two CLI processes receive fixed replies from
+# Protocol smoke test. The two CLI processes receive fixed replies from
 # loopback. Random public markers make delivery observable in the next request.
 
 
@@ -211,6 +211,7 @@ def isolated_environment(root, endpoint):
     for name in ["codex", "claude"]:
         (root / name).mkdir()
     env.update(
+        HOME=str(root),
         CODEX_HOME=str(root / "codex"),
         CLAUDE_CONFIG_DIR=str(root / "claude"),
         ANTHROPIC_BASE_URL=endpoint,
@@ -231,15 +232,14 @@ def isolated_environment(root, endpoint):
 
 
 def main():
-    module_dir = (
-        pathlib.Path(os.environ["APPDATA"])
-        / "npm/node_modules/@openai/codex/node_modules"
-    )
-    codex = shutil.which("codex.exe") or next(module_dir.rglob("codex.exe"), None)
-    claude = shutil.which("claude.exe")
+    codex = os.getenv("WORKBENCH_TEST_CODEX") or shutil.which("codex.exe" if os.name == "nt" else "codex")
+    if not codex and os.name == "nt":
+        module_dir = pathlib.Path(os.environ["APPDATA"]) / "npm/node_modules/@openai/codex/node_modules"
+        codex = next(module_dir.rglob("codex.exe"), None)
+    claude = os.getenv("WORKBENCH_TEST_CLAUDE") or shutil.which("claude.exe" if os.name == "nt" else "claude")
     if not codex or not claude:
         raise SystemExit(
-            "Requires Windows, codex.exe (PATH or npm global installation), and claude.exe on PATH."
+            "Requires Codex and Claude Code. Set WORKBENCH_TEST_CODEX and WORKBENCH_TEST_CLAUDE if needed."
         )
     root = pathlib.Path(tempfile.mkdtemp(prefix="room-wire-run-"))
     work = root / "work"

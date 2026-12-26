@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -16,7 +15,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
-from backend.agents import antigravity, drivers, installations, model_providers as api, pi_provider, runner_catalog
+from backend.agents import antigravity, cli_paths, drivers, installations, model_providers as api, pi_provider, runner_catalog
 from backend.paths import resolved_folder
 from backend.projects import chat_index
 from backend.workbench import ApiError, fields, label
@@ -120,29 +119,31 @@ def discovered(work=None, directory=None):
             except (OSError, KeyError, ValueError, TypeError):
                 pass
     found.extend(installations.candidates(directory))
-    search_dirs = ([*os.get_exec_path(), str(Path.home() / ".local/bin")] if directory is None else
-                   [str(Path(directory) / sub) for sub in (".", "bin", "agent/bin")])
-    search_path = os.pathsep.join(search_dirs)
+    search_path = None
+    if directory is not None:
+        search_path = os.pathsep.join(str(Path(directory) / sub) for sub in (".", "bin", "agent/bin"))
+
+    def client(name):
+        path = search_path
+        if path and name in ("opencode", "pi", "kimi"):
+            sub = ".pi/agent/bin" if name == "pi" else f".{name}/bin"
+            path += os.pathsep + str(Path(directory) / sub)
+        return cli_paths.which(name, path=path)
+
     for name in ("opencode", "aider", "qwen", "pi"):
-        client_path = search_path
-        if name == "opencode":
-            root = Path(directory) if directory is not None else Path.home()
-            extra = [root / ".opencode/bin"]
-            if directory is None:
-                extra.append(root / ".bun/bin")
-                if os.name == "nt" and os.environ.get("APPDATA"):
-                    extra.append(Path(os.environ["APPDATA"]) / "npm")
-            client_path = os.pathsep.join([*search_dirs, *map(str, extra)])
-        if path := shutil.which(name, path=client_path):
+        if path := client(name):
             found.append({"kind": "cli", "name": name, "runner": "custom_cli", "path": path})
-    if path := shutil.which("kimi", path=search_path):
-        found.append(dict(kind="acp", runner="acp", name="Kimi Code", path=str(Path(path).resolve()),
+    if path := client("kimi"):
+        # Keep the POSIX symlink name. Kimi uses the "acp" subcommand, not "--acp".
+        entry = Path(path)
+        entry = entry.parent.resolve() / entry.name if os.name == "posix" else entry.resolve()
+        found.append(dict(kind="acp", runner="acp", name="Kimi Code", path=str(entry),
                           status="unverified", runnable=False, detail="使用 kimi acp 接入。"))
-    found.extend(installations.harness_candidates(directory, search_path))
+    found.extend(installations.harness_candidates(directory, search_path or cli_paths.search_path()))
     for commands, title in ((("deepseek", "deepseek-tui"), "DeepSeek TUI"),
                             (("tutti-agent",), "Tutti Agent")):
         for name in commands:
-            if path := shutil.which(name, path=search_path):
+            if path := client(name):
                 found.append(dict(kind="installed_cli", runner="custom_cli", name=title, path=path,
                                   status="installed", runnable=False, detail="已找到命令行程序，工作台尚未适配其会话协议。"))
                 break
@@ -837,6 +838,8 @@ class Sources:
                     from backend.agents import dsh
                     changes = dsh.catalog(command, signal)
                 else:
+                    if os.name == "posix" and command[0] == driver:
+                        command = [cli_paths.which(driver) or command[0], *command[1:]]
                     changes = installations.cli_catalog(driver, command, agent.get("model"))
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise ApiError(502, "客户端读取模型失败：" + str(exc)) from exc

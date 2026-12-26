@@ -6,9 +6,9 @@ import os
 import queue
 import re
 import shlex
-import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,7 +20,7 @@ from typing import Callable
 from backend import ROOT
 from backend.paths import RUNTIME, file_reference, resolved_folder
 from backend.room_context import LIBRARY_COMMAND
-from backend.agents import antigravity, skill_reader, workflow_tools
+from backend.agents import antigravity, cli_paths, skill_reader, workflow_tools
 
 NAMES = {"gemini": "gemini", "claude": "claude", "gpt": "codex"}
 CODEX_TOOLS = {"command_execution", "file_change", "mcp_tool_call", "web_search", "collab_agent_tool_call",
@@ -67,16 +67,38 @@ def _windows_store_codex():
     return max(candidates)[1] if candidates else None
 
 
+def _npm_entry(modules, actor):
+    package = modules / PACKAGES[actor]
+    try:
+        manifest = json.loads((package / "package.json").read_text("utf-8"))
+        entry = manifest["bin"]
+        if manifest.get("name", PACKAGES[actor]) != PACKAGES[actor]:
+            return None
+        if isinstance(entry, dict):
+            entry = entry[NAMES[actor]]
+        target = (package / entry).resolve()
+        if target.is_relative_to(package.resolve()) and target.is_file():
+            return target
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass
+
+
 def _launcher(actor, *, standalone=False):
     name = NAMES[actor]
     if actor == "gpt" and not standalone:
         # A global npm shim can precede the Codex desktop runtime and expose an older catalog.
         runtime = Path(os.getenv("CODEX_APP_RUNTIME_CLI_PATH") or "")
-        if runtime.is_absolute() and runtime.is_file() and os.access(runtime, os.X_OK):
+        if (runtime.is_absolute() and runtime.is_file() and os.access(runtime, os.X_OK)
+                and (os.name == "nt" or runtime.suffix.lower() != ".exe")):
             return [str(runtime)]
-        if os.name == "nt" and (native := _windows_store_codex() or shutil.which("codex.exe")):
+        if os.name == "nt" and (native := _windows_store_codex() or cli_paths.which("codex.exe")):
             return [native]
-    command = shutil.which(name)
+    command = cli_paths.which(name)
+    if not command and actor == "gpt" and not standalone and sys.platform == "darwin":
+        for folder in (Path.home() / "Applications", Path("/Applications")):
+            runtime = folder / "Codex.app/Contents/Resources/codex"
+            if runtime.is_file() and os.access(runtime, os.X_OK):
+                return [str(runtime)]
     roots = [ROOT / RUNTIME / "node_modules", ROOT / "node_modules"]
     # Execute npm's JS entry point directly. Windows command shims invoke cmd.exe.
     if command:
@@ -86,17 +108,8 @@ def _launcher(actor, *, standalone=False):
             return [str(path)]
         roots += [path.parent / "node_modules", path.parent.parent]
     for modules in roots:
-        package = modules / PACKAGES[actor]
-        try:
-            entry = json.loads((package / "package.json").read_text("utf-8"))["bin"]
-            if isinstance(entry, dict):
-                entry = entry[name]
-            target = (package / entry).resolve()
-            node = shutil.which("node")
-            if node and target.is_relative_to(package.resolve()) and target.is_file():
-                return [node, str(target)]
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
+        if (target := _npm_entry(modules, actor)) and (node := cli_paths.which("node")):
+            return [node, str(target)]
     return []
 
 

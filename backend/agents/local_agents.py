@@ -10,7 +10,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 
-from backend.agents import drivers, model_providers as api
+from backend.agents import cli_paths, drivers, model_providers as api
 from backend.agents.native_turns import AcpSession, JsonLines, RpcError, RpcProcess
 from backend.agents import native_modes, skill_reader
 from backend.room_context import WRITE_ROLES
@@ -277,6 +277,9 @@ def _command(source, packet, cwd, options, callback, cancel, role=None, *, pi_en
     env = pi_env if pi_env is not None else {**os.environ, **options.get("process_env", {})}
     prompt, native = packet["prompt"], packet["session_id"]
     adapter = source.get("adapter", "json")
+    if (os.name == "posix" and adapter in ("pi", "opencode") and command[0] == adapter
+            and "PATH" not in options.get("process_env", {})):
+        command[0] = cli_paths.which(adapter) or command[0]
     permissions = options.get("native_permissions") or {}
     structured = adapter in ("opencode", "qwen", "pi")
     turn = drivers.Turn("claude" if adapter == "qwen" else adapter, role, cwd, callback,

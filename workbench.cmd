@@ -25,7 +25,7 @@ set "candidate=%~1"
 if /i not "%candidate:\Microsoft\WindowsApps\=%"=="%candidate%" exit /b 1
 set "selectver="
 if /i "%~2"=="py.exe" set "selectver=-3"
-"%candidate%" %selectver% %flags% -c "import sqlite3,sys; sys.exit(sys.version_info < (3,12))" >nul 2>&1
+"%candidate%" %selectver% %flags% -c "import sqlite3,ssl,sys; sys.exit(sys.version_info < (3,12))" >nul 2>&1
 if not errorlevel 1 set "wb_python=%candidate%"
 exit /b
 

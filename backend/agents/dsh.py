@@ -14,6 +14,10 @@ from backend.workbench import ApiError
 
 @contextmanager
 def _client(command, cwd, env, notify, cancel, *, session_dir=None):
+    # Some POSIX aliases omit the desktop wrapper's DSH_HOME mapping. Never mix editions.
+    if os.name != "nt" and Path(command[0]).name in ("dshu", "dsh-uncensored"):
+        home = env.get("DSH_UNCENSORED_HOME", "").strip() or str(Path.home() / ".dsh-uncensored")
+        env = {**env, "DSH_HOME": home, "DSH_UNCENSORED_HOME": home}
     with ExitStack() as stack:
         temp = Path(stack.enter_context(TemporaryDirectory(prefix="workbench-dsh-")))
         overlay = temp / "workbench.yml"

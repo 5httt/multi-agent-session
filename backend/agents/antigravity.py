@@ -3,12 +3,12 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 from pathlib import Path
 
 from backend import ROOT
+from backend.agents import cli_paths
 from backend.paths import RUNTIME
 
 _project_lock = threading.Lock()
@@ -27,9 +27,11 @@ EXECUTION_MODES = {"accept-edits": "自动接受编辑", "plan": "计划", "auto
 
 def launcher():
     name = "agy.exe" if os.name == "nt" else "agy"
-    for path in (shutil.which(name), ROOT / RUNTIME / "agy" / name,
-                 Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local")) / "agy" / "bin" / name):
-        if path and Path(path).is_file():
+    local = Path.home() / ".local"
+    if os.name == "nt":
+        local = Path(os.environ.get("LOCALAPPDATA") or local)
+    for path in (cli_paths.which(name), ROOT / RUNTIME / "agy" / name, local / "agy" / "bin" / name):
+        if path and Path(path).is_file() and os.access(path, os.X_OK):
             return [str(path)]
     return []
 

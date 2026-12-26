@@ -1,6 +1,6 @@
 # 工作台项目架构
 
-编码、修改范围和验收约定统一维护在 [docx/AGENTS.md](docx/AGENTS.md)。Windows 运行 [workbench.cmd](workbench.cmd)，Linux 和 macOS 运行 [workbench](workbench)。两者在需要时校验并准备仓库内的 Python，再启动 [main.py](main.py)，默认只监听本机。更新运行时须同步核对所有目标平台的 SHA-256 和便携包内的归档文件名。
+编码、修改范围和验收约定统一维护在 [docx/AGENTS.md](docx/AGENTS.md)。[下载启动](GUIDE.md#下载启动)在 Windows 使用 [workbench.cmd](workbench.cmd)，Linux 和 macOS 使用 [workbench](workbench)。两者在需要时校验并准备仓库内的 Python，再启动 [main.py](main.py)，默认只监听本机。更新运行时须同步核对所有目标平台的 SHA-256 和离线归档文件名。客户端扫描、版本检查与派发共用 [cli_paths.py](backend/agents/cli_paths.py) 查找命令，手动扫描仅查询指定目录。
 
 原生 Codex 和 Claude Code 的 Fast 由 [native_modes.py](backend/agents/native_modes.py) 按项目和群席位合并。Codex 先查询当前模型能力再传单轮服务档位，Claude Code 合并进本次进程设置。借用客户端的 API 连接不继承该选项。验证见 [协议测试](tests/test_driver_events.py) 和 [权限面板测试](tests/test_native_approval_ui.cjs)。
 

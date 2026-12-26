@@ -521,7 +521,7 @@ for raw in sys.stdin:
                     body = "codex-cli 1.0.0"
                 return subprocess.CompletedProcess([], 0, body, "")
             with patch.dict(os.environ, {"CODEX_APP_RUNTIME_CLI_PATH": str(native)}), \
-                 patch.object(drivers, "ROOT", Path(folder)), patch("shutil.which", side_effect=on_path.get), \
+                 patch.object(drivers, "ROOT", Path(folder)), patch.object(drivers.cli_paths, "which", side_effect=on_path.get), \
                  patch.object(runner_catalog, "_command", side_effect=command):
                 info = runner_catalog.inspect_runner("gpt")
                 self.assertEqual(info["models"], {"gpt-6.2-fixture": {"high": "high"}})
@@ -531,7 +531,7 @@ for raw in sys.stdin:
                 self.assertEqual(args[args.index("--model") + 1], "gpt-6.2-fixture")
             # A service launched outside the desktop may only have the executables on PATH.
             with patch.dict(os.environ, {"CODEX_APP_RUNTIME_CLI_PATH": str(native) + ".missing"}), \
-                 patch.object(drivers, "ROOT", Path(folder)), patch("shutil.which", side_effect=on_path.get), \
+                 patch.object(drivers, "ROOT", Path(folder)), patch.object(drivers.cli_paths, "which", side_effect=on_path.get), \
                  patch.object(drivers, "_windows_store_codex", return_value=None) as store:
                 self.assertEqual(drivers._launcher("gpt"), [sys.executable, str(entry.resolve())])
                 if os.name == "nt":

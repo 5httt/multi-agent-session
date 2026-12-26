@@ -2,13 +2,13 @@
 
 import json
 import os
+import plistlib
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from backend.agents import antigravity, drivers, installations
+from backend.agents import antigravity, cli_paths, drivers, installations
 
 
 NPM_PACKAGES = {
@@ -24,14 +24,17 @@ NPM_PACKAGES = {
 }
 _LEGACY_PACKAGES = {"pi": "@mariozechner/pi-coding-agent", "opencode": "opencode-ai"}
 _WORKBUDDY = {"workbuddy": "WorkBuddyAI", "workbuddy-cn": "WorkBuddy"}
-CLIENTS = frozenset((*NPM_PACKAGES, *_WORKBUDDY, "antigravity", "aider", "ollama"))
+CLIENTS = frozenset((*NPM_PACKAGES, *_WORKBUDDY, "antigravity", "aider", "ollama", "dshu"))
 _VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?(?:-[\w.-]+)?(?:\+[\w.-]+)?", re.ASCII)
 
 
 def _workbuddy(stem):
     # Both editions use the same embedded CLI filename. Identify the launcher first.
-    locations = list(installations.windows_workbuddy()) if os.name == "nt" else []
-    if path := shutil.which(stem):
+    if os.name != "nt":
+        launcher = next(installations.posix_workbuddy(stem), None)
+        return str(launcher) if launcher else None
+    locations = list(installations.windows_workbuddy())
+    if path := cli_paths.which(stem):
         locations.append(Path(path))
     if local := os.getenv("LOCALAPPDATA"):
         locations.extend([Path(local) / "Programs" / stem, Path(local) / stem])
@@ -52,10 +55,15 @@ def _command(client):
     elif client == "codebuddy":
         path = next((item["path"] for item in installations.candidates() if item["name"] == "CodeBuddy Code"), None)
     else:
-        dirs = [*os.get_exec_path(), str(Path.home() / ".local/bin")]
-        if client == "ollama" and os.getenv("LOCALAPPDATA"):
-            dirs.append(str(Path(os.environ["LOCALAPPDATA"]) / "Programs/Ollama"))
-        path = shutil.which(client, path=os.pathsep.join(dirs))
+        path = cli_paths.which(client)
+        if not path and client == "ollama" and os.name == "nt" and os.getenv("LOCALAPPDATA"):
+            path = cli_paths.which(client, path=str(Path(os.environ["LOCALAPPDATA"]) / "Programs/Ollama"))
+        if client == "dshu" and not path:
+            path = cli_paths.which("dsh-uncensored")
+        if not path and client in ("dsh", "dshu"):
+            names = ("dsh",) if client == "dsh" else ("dshu", "dsh-uncensored")
+            path = next((row["path"] for row in installations.harness_candidates(None, cli_paths.search_path())
+                         if row["kind"] == "cli" and Path(row["path"]).stem.lower() in names), None)
     return [path] if path else []
 
 
@@ -80,6 +88,15 @@ def _file_version(path):
 
 
 def _metadata(client, path):
+    if client in _WORKBUDDY and path.parent.name == "MacOS" and path.parent.parent.name == "Contents":
+        info = path.parent.parent / "Info.plist"
+        try:
+            if info.is_file() and info.stat().st_size <= 1_000_000:
+                meta = plistlib.loads(info.read_bytes())
+                if isinstance(meta, dict) and _VERSION.fullmatch(str(meta.get("CFBundleShortVersionString"))):
+                    return meta["CFBundleShortVersionString"]
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            pass
     if client in _WORKBUDDY and (bundle := installations.workbuddy_bundle(path.parent)):
         root = bundle.parents[len(installations.BUNDLED_WORKBUDDY.parts) - 1]
         if root.parent.name == "versions" and _VERSION.fullmatch(root.name):
@@ -113,6 +130,8 @@ def _probe(client, command):
     # A desktop launcher or a custom runtime override must never be started as a version probe.
     name = "agy" if client == "antigravity" else client
     program = Path(command[0]).stem.lower()
+    if client == "dshu" and program == "dsh-uncensored":
+        name = program
     native = len(command) == 1 and program == name
     node = (client in ("gemini", "codex", "claude") and len(command) == 2 and program == "node"
             and Path(command[1]).suffix.lower() in (".js", ".mjs", ".cjs"))

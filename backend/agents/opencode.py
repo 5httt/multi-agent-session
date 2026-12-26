@@ -3,10 +3,11 @@
 import json
 import os
 import re
-import shutil
 import subprocess
 from functools import lru_cache
 from pathlib import Path
+
+from backend.agents import cli_paths
 
 
 MODES = {"read-only": "只读（禁编辑和终端）", "edit": "可编辑（禁终端）", "edit-shell": "可编辑并运行终端"}
@@ -26,7 +27,7 @@ def _probe(path, modified):
 def major(argv):
     if len(argv) != 1 or Path(argv[0]).stem.lower() != "opencode":
         return None
-    path = shutil.which(argv[0])
+    path = cli_paths.which(argv[0])
     if path:
         try:
             return _probe(path, os.stat(path).st_mtime_ns)

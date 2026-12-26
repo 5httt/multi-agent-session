@@ -29,11 +29,21 @@ CLIENTS = {
     "aider": ("Aider", "https://aider.chat/docs/install.html", "python -m pip install --upgrade aider-chat"),
     "ollama": ("Ollama", "https://ollama.com/download", None),
     "dsh": _npm("dsh", "DeepSeek Harness", "https://github.com/deepseek-ai/deepseek-harness"),
+    "dshu": ("DeepSeek Harness Uncensored (DSHU)", "https://github.com/Water-Run/deepseek-harness-uncensored/releases", None),
 }
 
 _WINDOWS_X64 = platform.system() == "Windows" and platform.machine().lower() in ("amd64", "x86_64")
-_AGY = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json"
+_AGY = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/"
 _LIMIT = 1024 * 1024
+
+
+def _target():
+    if _WINDOWS_X64:
+        return "windows", "amd64"
+    system = platform.system().lower()
+    arch = {"amd64": "amd64", "x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine().lower())
+    return (system, arch) if system in ("darwin", "linux") and arch else (None, None)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -77,7 +87,7 @@ def _github(repo, prefix, filename, label):
         raise ValueError("发布标签无效")
     version = _version(tag[len(prefix):])
     expected = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
-    if _WINDOWS_X64 and isinstance(data.get("assets"), list):
+    if filename and isinstance(data.get("assets"), list):
         for asset in data["assets"]:
             if isinstance(asset, dict) and asset.get("name") == filename and asset.get("browser_download_url") == expected:
                 return _item(version, expected, label)
@@ -87,9 +97,13 @@ def _github(repo, prefix, filename, label):
 def release(client_id):
     if not isinstance(client_id, str) or client_id not in CLIENTS:
         raise ValueError("未知客户端")
-    if client_id == "codex" and _WINDOWS_X64:
+    system, arch = _target()
+    if client_id == "codex" and system:
+        cpu = "x86_64" if arch == "amd64" else "aarch64"
+        suffix = {"windows": "pc-windows-msvc.exe.zip", "linux": "unknown-linux-musl.tar.gz",
+                  "darwin": "apple-darwin.tar.gz"}[system]
         try:
-            native = _github("openai/codex", "rust-v", "codex-x86_64-pc-windows-msvc.exe.zip", "下载 CLI（ZIP）")
+            native = _github("openai/codex", "rust-v", f"codex-{cpu}-{suffix}", f"下载 CLI（{system} {arch}）")
             if native["download_url"]:
                 return native
         except (OSError, ValueError):
@@ -109,7 +123,9 @@ def release(client_id):
             item["node_requirement"] = node
         return item
     if client_id == "ollama":
-        return _github("ollama/ollama", "v", "OllamaSetup.exe", "下载 Windows 安装包")
+        filename = {"windows": "OllamaSetup.exe", "linux": f"ollama-linux-{arch}.tar.zst",
+                    "darwin": "Ollama.dmg"}.get(system)
+        return _github("ollama/ollama", "v", filename, f"下载 Ollama（{system} {arch}）")
     if client_id == "aider":
         data = _metadata("https://pypi.org/pypi/aider-chat/json")
         info = data.get("info")
@@ -124,14 +140,19 @@ def release(client_id):
                         r"https://files\.pythonhosted\.org/packages/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{60}/" + re.escape(wheel), url):
                     return _item(version, url, "下载 Python 包（WHL）")
         return _item(version)
-    if not _WINDOWS_X64:
-        raise ValueError("此平台请在官网查看可用版本")
+    # DSHU desktop tags and the embedded CLI version use separate release schemes.
+    if client_id == "dshu" or not system or (client_id in ("workbuddy", "workbuddy-cn") and system != "windows"):
+        return _item(None)
     if client_id == "antigravity":
-        data = _metadata(_AGY)
+        data = _metadata(f"{_AGY}{system}_{arch}.json")
         version = _version(data.get("version"))
+        folder_arch, binary_arch = ("x64", "x64") if arch == "amd64" else ("arm", "arm64")
+        binary_os = "mac" if system == "darwin" else system
+        ext = "exe" if system == "windows" else "tar.gz"
+        suffix = f"{system}-{folder_arch}/cli_{binary_os}_{binary_arch}.{ext}"
         target = (r"https://storage\.googleapis\.com/antigravity-public/antigravity-cli/"
-                  + re.escape(version) + r"-[0-9]+/windows-x64/cli_windows_x64\.exe")
-        label = "下载 agy（x64）"
+                  + re.escape(version) + r"-[0-9]+/" + re.escape(suffix))
+        label = f"下载 agy（{system} {arch}）"
     else:
         region = "ai" if client_id == "workbuddy" else "cn"
         data = _metadata(f"https://www.workbuddy.{region}/v2/update?platform=workbuddy-win32-x64-user")
