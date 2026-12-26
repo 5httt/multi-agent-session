@@ -39,7 +39,7 @@
 
 画布和基础流程共用 [worktree_runs.py](backend/projects/worktree_runs.py) 的并行实现。每次从磁盘建立本地 Git 快照，席位在独立工作树写入，合并后只向项目写回变更，保留原仓库的 HEAD、暂存区和远端配置。历史运行已绑定原仓库工作树的，仍沿用其旧基线。见 [并行回归](tests/test_workflow_parallel.py)。
 
-「模型与账号 → 下载与更新」使用 [client_downloads.js](web/js/client_downloads.js) 和 [release_api.py](backend/agents/release_api.py)。新增客户端需同步本机探测 [client_versions.py](backend/agents/client_versions.py)、官方版本与下载源 [client_releases.py](backend/agents/client_releases.py) 及 README。页签加载仅读本地元数据，联网查版本由用户触发，下载交给浏览器。
+「模型与账号 → 下载与更新」使用 [client_downloads.js](web/js/client_downloads.js) 和 [release_api.py](backend/agents/release_api.py)。新增客户端需同步本机探测 [client_versions.py](backend/agents/client_versions.py)、官方版本与下载源 [client_releases.py](backend/agents/client_releases.py) 及[使用指南](GUIDE.md#环境依赖与下载)。页签加载仅读本地元数据，联网查版本由用户触发，下载交给浏览器。
 
 DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/installations.py) 按 Windows 安装记录或指定目录查找桌面版 DSH 和 DSHU，分别保存 `resources/runtime/cli/bin` 下的 `dsh.cmd` 和 `dsh-uncensored.cmd`，保留独立 CLI。[dsh.py](backend/agents/dsh.py) 为单次进程加载 [dsh_plugin.mjs](backend/agents/dsh_plugin.mjs)，复用客户端自己的插件和会话能力。不要把第三方 CLI 或用户配置加入源码。设置 `WORKBENCH_TEST_DSH` 指向各自启动文件可运行 [隔离回环测试](tests/test_dsh_integration.py)。
 
@@ -51,7 +51,7 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 项目会话由 [session_storage.py](backend/agents/session_storage.py) 在首次实际派发时创建。公共席位使用项目根目录下的 `.agent/sessions/`，私聊使用 `RoomService.root/private-sessions/`。并行任务仍用原项目根目录定位。账号、认证文件和客户端索引留在项目外，禁止把整个客户端主目录链接到项目内。项目文件浏览、快照和 Git 合并都要排除会话目录，保留同级规则。打开群聊不能预创建原生会话或拉起交互登录。
 
-其余新增服务端存档统一使用 `RoomService.root`（默认 `.room-data/`，可由 `--data` 指定）。备份、运行证据和临时工作树也放在该目录下，避免在源码根目录散落数据。保留用户另选的项目和资料库路径。备份范围及例外见 [本地存档](README.md#本地存档)。
+其余新增服务端存档统一使用 `RoomService.root`（默认 `.room-data/`，可由 `--data` 指定）。备份、运行证据和临时工作树也放在该目录下，避免在源码根目录散落数据。保留用户另选的项目和资料库路径。备份范围及例外见 [本地存档](GUIDE.md#本地存档)。
 
 群输入框默认向对接席位发公开定向消息。`POST /api/chats/{id}/coordination` 的 `action=liaison` 选择席位，空字符串恢复自动。`chat.liaison_id` 保存手选值，`chat.liaison` 是当前收件人。沿用 `POST /api/chats/{id}/messages`，`task=liaison` 和 `targets=[席位编号]` 一起提交，收件人已变更时返回 409。无目标、无任务标记的普通消息仍按全群处理。私聊与原生授权沿用各自入口。
 
@@ -65,7 +65,7 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 同目录的串行写入在前一个任务退出后交接。基础流程和画布的全群插话先落库，再通过当前席位的 `LiveTurn` 发送。原生客户端确认后记录 `supplement_ids`。讨论与画布返工默认不限次数，尊重已保存的上限。画布恢复时由席位核对中断的工具调用。
 
-工作流运行中只提供暂停。暂停或交付后，群聊输入框按 `stage_actions.continuations` 的首项接续，通常是最后实际执行的步骤。用户可以改选「直接改代码」。沿用消息接口，传入当前选项的 `continuation` 或原有的 `resume_task_id`。服务端在同一事务里校验停点、保存消息、派发任务。停点已变返回 409，人工确认和人工选线不自动推进。暂停或结束后点「重新开始」会从原图首块执行，保留群工作流编号和历史。启动、账号和测试步骤见 [README](README.md)。
+工作流运行中只提供暂停。暂停或交付后，群聊输入框按 `stage_actions.continuations` 的首项接续，通常是最后实际执行的步骤。用户可以改选「直接改代码」。沿用消息接口，传入当前选项的 `continuation` 或原有的 `resume_task_id`。服务端在同一事务里校验停点、保存消息、派发任务。停点已变返回 409，人工确认和人工选线不自动推进。暂停或结束后点「重新开始」会从原图首块执行，保留群工作流编号和历史。启动、账号和测试步骤见[使用指南](GUIDE.md)。
 
 「智能接续」由 `backend/workflow_followup.py` 给本群对接人派发一次选块任务。候选只含运行快照里实际完成的业务块。提交时复核运行、停点、版本、对接人、唯一入口和理由，确认后在一个事务里发布理由并接续。失败或停止保留原交付，禁止关键词兜底或暗中重发。手动接续当前块或指定块直接执行。文件预览宽度只保存在浏览器本地。
 
@@ -103,10 +103,10 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 | 文件 | 处理方式 |
 | --- | --- |
-| `backend/`、`web/`、`native/`、`tests/`、`assets/`、启动入口、README、AGENT.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明。README 插图使用[模拟项目的浏览器回归](tests/verify_presets.cjs)生成 |
+| `backend/`、`web/`、`native/`、`tests/`、`assets/`、启动入口、README.md、GUIDE.md、AGENT.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明。首页使用真实演示动图，指南中的订单示例截图由[模拟项目的浏览器回归](tests/verify_presets.cjs)生成 |
 | 根目录的 `docs/` | 本地设计稿、接口草稿、验收记录和附件统一放在这里。整个目录留在本机，不强制添加，公开说明不依赖其中的文件 |
 | `docx/` | `AGENTS.md` 是代码实现步骤使用的默认公约，需要随源码分发。 |
-| `.runtime/` | 仅提交 `package.json` 和 `package-lock.json`。各家 CLI、安装包和依赖目录留在本机。新增客户端时更新 [环境依赖与下载](README.md#环境依赖与下载) |
+| `.runtime/` | 仅提交 `package.json` 和 `package-lock.json`。各家 CLI、安装包和依赖目录留在本机。新增客户端时更新 [环境依赖与下载](GUIDE.md#环境依赖与下载) |
 | `.room-data/`、SQLite 数据库、资料库、运行日志和临时目录 | 留在本机。自定义 `--data` 或资料根目录应放在仓库外，避免附带聊天、附件和其他项目 |
 | 根目录的 `.gemini/`、`.claude/`、`.codex/`、`.mcp.json`、自动生成的 `CLAUDE.md` | 留在本机。只供本机使用的额外排除项可写入 `.git/info/exclude` |
 | `.env`、本地密钥、安装包和缓存 | 不提交。需要说明环境变量时用只含占位值的 `.env.example` |
@@ -120,7 +120,7 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 ```powershell
 gh api user --jq .login
 git init -b main
-git add -- .gitignore .gitattributes AGENT.md AGENTS.md README.md docx/AGENTS.md main.py workbench.cmd backend web native tests assets .runtime/package.json .runtime/package-lock.json
+git add -- .gitignore .gitattributes AGENT.md AGENTS.md README.md GUIDE.md docx/AGENTS.md main.py workbench.cmd backend web native tests assets .runtime/package.json .runtime/package-lock.json
 git add --chmod=+x -- workbench
 git diff --cached --stat
 git ls-files -- docs/
