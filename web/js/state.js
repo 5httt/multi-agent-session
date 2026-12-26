@@ -172,7 +172,7 @@ export const WORKFLOW_MODE_LABELS = {
 
 export const LOGIN_LABELS = {
   available: '已连接，登录待确认',
-  select_api: '选择 API',
+  select_api: '请在 Pi 中配置模型',
   external: '原生配置',
   not_required: '无需登录',
   logged_in: '已登录',

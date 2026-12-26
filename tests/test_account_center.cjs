@@ -17,11 +17,12 @@ function showAccounts(t, values) {
   return body.innerHTML;
 }
 
-test('account and registered views share client names and provider-backed Pi never asks for login', t => {
+test('account and registered views keep existing Pi bindings without exposing API imports', t => {
   const html = showAccounts(t, {
     clients:[{client_id:'gpt',client_name:'Codex',account_ids:['gpt']},
       {client_id:'pi',agent_id:'pi',client_name:'Pi',login_status:'configured'}],
-    accounts:[{id:'gpt',client_name:'Codex',label:'Codex',status:'needs_login',agent_ids:['gpt']}],
+    accounts:[{id:'gpt',client_name:'Codex',label:'Codex',status:'needs_login',agent_ids:['gpt']},
+      {id:'gemini-cli',client_id:'gemini',client_name:'Gemini CLI',status:'needs_login'}],
     agents:[{id:'gpt',name:'GPT',client_name:'Codex',source_kind:'cli',login_account_id:'gpt'},
       {id:'pi',name:'Pi',source_kind:'custom_cli',source_config:{adapter:'pi',provider_id:'p'}}],
     providers:[{id:'p',name:'Team'}],
@@ -29,17 +30,17 @@ test('account and registered views share client names and provider-backed Pi nev
       can_refresh_models:true, models:[{id:'alpha',name:'Alpha',provider:'Team'}]}]]),
   });
   assert.match(html,/data-local-edit="gpt"/);
-  assert.match(html,/选择 API/);
-  assert.match(html,/data-import-api="pi"/);
+  assert.match(html,/data-acc-login="gemini-cli"/);
+  assert.match(html,/data-local-edit="pi"/);
   assert.match(html,/Team/);
-  assert.doesNotMatch(html,/data-local-auth="pi"/);
   state.hubTab='agents';
   renderHub();
   const agents = document.getElementById('hub-body').innerHTML;
   assert.match(agents,/Codex · GPT/);
-  assert.match(agents,/选择 API/);
-  assert.match(agents,/data-import-api="pi"/);
-  assert.doesNotMatch(agents,/data-local-auth="pi"/);
+  assert.match(agents,/data-edit-agent="pi"/);
+  for (const view of [html, agents]) {
+    assert.doesNotMatch(view,/data-local-auth="pi"|data-gemini-key|data-import-api|data-select-api|data-edit-agent-prov/);
+  }
 });
 
 test('WorkBuddy keeps a safe desktop return path and native provider labels', t => {

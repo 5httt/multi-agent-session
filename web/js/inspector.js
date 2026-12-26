@@ -543,7 +543,7 @@ function renderSeatsTab(body) {
                     : !catalog.models.length && !isCatalogLoading
                     ? `<span class="card-actor-role">${
                         catalog.source === 'pi' || agent.source_config?.adapter === 'pi'
-                          ? '请选择 API 或刷新 Pi 模型'
+                          ? '请先在 Pi 客户端配置模型，再刷新模型'
                           : loginAccId || catalog.can_refresh_models
                           ? `当前 ${escapeHtml(clientLabel || '客户端')} 无可用模型，请登录或刷新`
                           : '目录为空，可刷新提供方或手填模型 ID'

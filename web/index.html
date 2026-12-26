@@ -84,7 +84,7 @@
         </div>
 
         <div class="sidebar-foot">
-          <button id="nav-hub" class="foot-link" type="button" title="管理账号登录、API 与本地 Agent">
+          <button id="nav-hub" class="foot-link" type="button" title="管理客户端登录、模型与本地 Agent">
             <span class="foot-link-label">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               <span>模型与账号</span>
@@ -294,14 +294,14 @@
           </div>
           <div class="topbar-right">
             <button id="btn-hub-discover" class="btn btn-secondary btn-sm" type="button">扫描本机</button>
-            <button id="btn-hub-add-provider" class="btn btn-secondary btn-sm" type="button">＋ API</button>
+            <button id="btn-hub-add-provider" class="btn btn-secondary btn-sm" type="button" hidden>＋ API</button>
             <button id="btn-hub-add-agent" class="btn btn-primary btn-sm" type="button">＋ 新建 Agent</button>
           </div>
         </header>
 
         <div class="hub-tabs" role="tablist">
           <button class="hub-tab active" data-hub-tab="accounts" role="tab" type="button">账号登录</button>
-          <button class="hub-tab" data-hub-tab="providers" role="tab" type="button">API 提供方</button>
+          <button class="hub-tab" data-hub-tab="providers" role="tab" type="button" hidden>API 提供方</button>
           <button class="hub-tab" data-hub-tab="agents" role="tab" type="button">Agent 列表</button>
           <button class="hub-tab" data-hub-tab="discover" role="tab" type="button">本机识别</button>
           <button class="hub-tab" data-hub-tab="downloads" role="tab" type="button">下载与更新</button>

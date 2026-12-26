@@ -20,6 +20,7 @@ import { openAttachmentPreviewModal, openForwardModal, openProjectLibraryModal }
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { clearRunActivity, isWorkerEvent, loadRunActivity, workerSteps, workerStepsHtml } from './worker_activity.js';
 import {
+  DIRECT_API_IMPORT,
   initHub,
   loadAgentModels,
   openAgentModal,
@@ -2305,8 +2306,8 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
       <div class="error-recovery">
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           ${reviewDecisionButtonsHtml(actions.reviewDecision)}
-          ${isAuth ? `<button type="button" class="btn btn-secondary btn-xs" data-err-hub>去账号与 API 中心处理</button>` : ''}
-          ${isAuth && runById.get(event.run_id)?.native_client === 'gemini' ? `<button type="button" class="btn btn-secondary btn-xs" data-err-gkey>配置 Gemini Key</button>` : ''}
+          ${isAuth ? `<button type="button" class="btn btn-secondary btn-xs" data-err-hub>打开模型与账号</button>` : ''}
+          ${DIRECT_API_IMPORT && isAuth && runById.get(event.run_id)?.native_client === 'gemini' ? `<button type="button" class="btn btn-secondary btn-xs" data-err-gkey>配置 Gemini Key</button>` : ''}
           ${actions.to ? `<button type="button" class="btn btn-primary btn-xs" data-run-action="skip" ${runAttrs} data-to="${escapeHtml(actions.to)}">交给 @${escapeHtml(actions.to)} 继续</button>`
             : seatExists && actions.retry ? `<button type="button" class="btn btn-primary btn-xs" data-run-action="retry" ${runAttrs}>重试 ${escapeHtml(tag)}</button>` : ''}
           ${seatExists && actions.skip ? `<button type="button" class="btn btn-ghost btn-xs" data-run-action="skip" ${runAttrs}>跳过本轮</button>` : ''}

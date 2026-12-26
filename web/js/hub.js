@@ -21,6 +21,8 @@ import {
   toast,
 } from './state.js';
 
+// 暂停网页直接导入。保留旧绑定的模型目录、会话和派发能力。
+export const DIRECT_API_IMPORT = false;
 const loginRequests = new Map();
 const pendingLogins = new Set();
 const selectedLoginMethods = new Map();
@@ -46,14 +48,17 @@ export function initHub(callbacks) {
     }
   });
   document.querySelectorAll('[data-hub-tab]').forEach((btn) => {
+    if (btn.dataset.hubTab === 'providers') btn.hidden = !DIRECT_API_IMPORT;
     btn.onclick = () => switchHubTab(btn.dataset.hubTab);
   });
   $('btn-hub-discover').onclick = () => switchHubTab('discover', true);
-  $('btn-hub-add-provider').onclick = () => openProviderModal(null);
+  $('btn-hub-add-provider').hidden = !DIRECT_API_IMPORT;
+  if (DIRECT_API_IMPORT) $('btn-hub-add-provider').onclick = () => openProviderModal(null);
   $('btn-hub-add-agent').onclick = () => openAgentModal(null);
 }
 
 export function switchHubTab(tab, rescan = false) {
+  if (tab === 'providers' && !DIRECT_API_IMPORT) tab = 'accounts';
   state.hubTab = tab;
   document.querySelectorAll('[data-hub-tab]').forEach((b) => {
     b.classList.toggle('active', b.dataset.hubTab === tab);
@@ -188,7 +193,7 @@ export function loginButtonHtml(runner) {
   if (ready) {
     return `<button type="button" class="btn btn-secondary btn-xs" data-check-login="${runner}">检查登录</button>`;
   }
-  if (runner === 'gemini' && info.connection_mode === 'api_key') {
+  if (DIRECT_API_IMPORT && runner === 'gemini' && info.connection_mode === 'api_key') {
     return '<button type="button" class="btn btn-secondary btn-xs" data-gemini-key>配置 Gemini API Key</button>';
   }
   return `<button type="button" class="btn btn-primary btn-xs" data-login="${runner}">${
@@ -357,6 +362,7 @@ function codexQuotaHtml(id) {
 }
 
 export function openGeminiKeyModal() {
+  if (!DIRECT_API_IMPORT) return;
   openModal(
     `
     <div class="modal-head">
@@ -444,7 +450,7 @@ export function renderHub() {
   const body = $('hub-body');
   if (!body || state.hubTab === 'downloads') return;
   if (state.hubTab === 'accounts') renderHubAccounts(body);
-  else if (state.hubTab === 'providers') renderHubProviders(body);
+  else if (state.hubTab === 'providers' && DIRECT_API_IMPORT) renderHubProviders(body);
   else if (state.hubTab === 'agents') renderHubAgents(body);
   else if (state.hubTab === 'library') renderLibraryHubTab(body);
   else renderHubDiscover(body);
@@ -452,7 +458,7 @@ export function renderHub() {
 
 export function localLoginControls(catalog) {
   const aid = catalog.login_agent_id;
-  if (catalog.source === 'dsh') return '';
+  if (catalog.source === 'dsh' || (catalog.source === 'pi' && !DIRECT_API_IMPORT)) return '';
   if (aid && catalog.source === 'pi') {
     return `<button type="button" class="btn btn-secondary btn-xs" data-import-api="${escapeHtml(aid)}">导入 API</button>
       <button type="button" class="btn btn-ghost btn-xs" data-select-api="${escapeHtml(aid)}">选择 API</button>`;
@@ -635,7 +641,7 @@ function renderHubAccounts(body) {
       <div class="seat-action-bar">
         <button type="button" class="btn ${ready ? 'btn-secondary' : 'btn-primary'} btn-xs" data-acc-login="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>${pending ? '等待授权…' : ready ? '重新登录' : '登录'}</button>
         <button type="button" class="btn btn-ghost btn-xs" data-acc-check="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>检查状态 / 刷新模型</button>
-        ${group.client_id === 'gemini' && id === 'gemini-cli' ? '<button type="button" class="btn btn-ghost btn-xs" data-gemini-key>配置 API Key</button>' : ''}
+        ${DIRECT_API_IMPORT && group.client_id === 'gemini' && id === 'gemini-cli' ? '<button type="button" class="btn btn-ghost btn-xs" data-gemini-key>配置 API Key</button>' : ''}
       </div>
       <div class="seat-action-bar">${(acc.agent_ids || state.agents.filter(a => a.login_account_id === id).map(a => a.id)).map(aid => {
         const a = state.agents.find(a => a.id === aid);
@@ -865,7 +871,7 @@ function renderHubAgents(body) {
                   loginAccId
                     ? `模型目录为空：请先登录 ${escapeHtml(clientName || '客户端')} 或点击「刷新模型」`
                     : prov
-                      ? `提供方「${escapeHtml(prov.name)}」尚未拉取到模型，请测试连通或手动填写模型 ID`
+                      ? `「${escapeHtml(prov.name)}」尚未返回模型，请刷新模型或手动填写模型 ID`
                       : catalog.can_refresh_models ? '可从此客户端读取模型目录' : '当前来源支持在编辑框手动指定模型 ID'
                 }</div>`
               : ''
@@ -885,7 +891,7 @@ function renderHubAgents(body) {
                   <button type="button" class="btn btn-ghost btn-xs" data-agent-check="${escapeHtml(a.id)}" ${
                     loginStatus === 'logging_in' ? 'disabled' : ''
                   }>检查状态 / 刷新模型</button>`
-                : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(a.id) : prov
+                : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(a.id) : prov && DIRECT_API_IMPORT
                   ? `<button type="button" class="btn btn-ghost btn-xs" data-edit-agent-prov="${escapeHtml(prov.id)}">配置提供方（${escapeHtml(
                       prov.name,
                     )}）</button>`
@@ -1388,6 +1394,7 @@ function bindProviderFields(dialog, forPi = false) {
 }
 
 export function openProviderModal(existing) {
+  if (!DIRECT_API_IMPORT) return;
   const isEdit = Boolean(existing?.id);
   openModal(
     `
@@ -1451,9 +1458,15 @@ export async function openRegisteredAgent(aid, prefill = {}) {
 export function openAgentModal(existing, prefill = {}) {
   const isEdit = Boolean(existing?.id);
   const src = existing?.source_config || {};
-  const initKind = isEdit ? existing.source_kind || 'cli' : prefill.source_kind || 'api';
+  const kinds = Object.entries(SOURCE_KIND_LABELS).filter(([kind]) => {
+    if (DIRECT_API_IMPORT || kind === existing?.source_kind) return true;
+    if (kind === 'webhook') return state.providers.some(p => p.protocol === 'webhook');
+    return kind !== 'api';
+  });
+  const requestedKind = isEdit ? existing.source_kind : prefill.source_kind;
+  const initKind = kinds.some(([kind]) => kind === requestedKind) ? requestedKind : 'cli';
   const initRunner = isEdit ? existing.runner || 'claude' : prefill.runner || 'claude';
-  const initProvider = isEdit ? src.provider_id || '' : prefill.provider_id || (initKind === 'api' && state.providers[0]?.id) || '';
+  const initProvider = isEdit ? src.provider_id || '' : DIRECT_API_IMPORT ? prefill.provider_id || '' : '';
   const initAccount = isEdit ? src.account_id || '' : prefill.account_id || '';
   const initBorrow = isEdit ? src.borrow_runner || '' : '';
   const initParams = src.params || {};
@@ -1478,7 +1491,7 @@ export function openAgentModal(existing, prefill = {}) {
         <div class="field-group">
           <label class="ins-label" for="ag-kind">接入来源类型</label>
           <select id="ag-kind" class="select" ${existing?.core ? 'disabled' : ''}>
-            ${Object.entries(SOURCE_KIND_LABELS)
+            ${kinds
               .map(([k, v]) => `<option value="${k}" ${initKind === k ? 'selected' : ''}>${escapeHtml(v)} (${k})</option>`)
               .join('')}
           </select>
@@ -1509,11 +1522,13 @@ export function openAgentModal(existing, prefill = {}) {
       <!-- API / Webhook / HTTP MCP provider & borrow_runner -->
       <div id="ag-api-section" class="form-grid-2" hidden>
         <div class="field-group">
-          <label class="ins-label" for="ag-provider">API 提供方</label>
+          <label class="ins-label" for="ag-provider">${DIRECT_API_IMPORT ? 'API 提供方' : '已配置的 Webhook'}</label>
           <select id="ag-provider" class="select">
             <option value="">— 选择提供方 —</option>
-            <option value="${NEW_PI_PROVIDER}" hidden>＋ 导入新 API</option>
-            ${state.providers
+            ${DIRECT_API_IMPORT ? `<option value="${NEW_PI_PROVIDER}" hidden>＋ 导入新 API</option>` : ''}
+            ${!DIRECT_API_IMPORT && initProvider && !state.providers.some(p => p.id === initProvider)
+              ? `<option value="${escapeHtml(initProvider)}" selected hidden>保留原绑定</option>` : ''}
+            ${state.providers.filter(p => DIRECT_API_IMPORT || p.id === initProvider || p.protocol === 'webhook')
               .map(
                 (p) =>
                   `<option value="${escapeHtml(p.id)}" ${initProvider === p.id ? 'selected' : ''}>${escapeHtml(
@@ -1564,7 +1579,7 @@ export function openAgentModal(existing, prefill = {}) {
 
       <!-- Advanced Generation Params -->
       <details class="sub-details" ${Object.keys(initParams).length ? 'open' : ''}>
-        <summary>模型生成与请求参数（temperature / thinking_budget / max_tokens / stream / api）</summary>
+        <summary>模型生成与请求参数</summary>
         <div class="sub-details-body">
           <div class="form-grid-2">
             <div class="field-group">
@@ -1597,7 +1612,7 @@ export function openAgentModal(existing, prefill = {}) {
                 initParams.timeout_sec ?? '',
               )}" />
             </div>
-            <div class="field-group">
+            <div class="field-group" ${DIRECT_API_IMPORT ? '' : 'hidden'}>
               <label class="ins-label" for="ag-api-mode">OpenAI 兼容接口形态</label>
               <select id="ag-api-mode" class="select">
                 <option value="">默认 (chat)</option>
@@ -1606,7 +1621,7 @@ export function openAgentModal(existing, prefill = {}) {
               </select>
             </div>
           </div>
-          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <label ${DIRECT_API_IMPORT ? '' : 'hidden'} style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
             <input id="ag-stream" type="checkbox" ${initParams.stream !== false ? 'checked' : ''} />
             开启流式输出（stream）
           </label>
@@ -1642,7 +1657,7 @@ export function openAgentModal(existing, prefill = {}) {
       const provSel = dialog.querySelector('#ag-provider');
       const adapterSel = dialog.querySelector('#ag-adapter');
       const isPi = () => kindSel.value === 'custom_cli' && adapterSel.value === 'pi';
-      const addingPiApi = () => isPi() && provSel.value === NEW_PI_PROVIDER;
+      const addingPiApi = () => DIRECT_API_IMPORT && isPi() && provSel.value === NEW_PI_PROVIDER;
       const piFields = dialog.querySelector('#ag-pi-fields');
       const agentForm = dialog.querySelector('#ag-form');
       let readPiProvider;
@@ -1768,7 +1783,7 @@ export function openAgentModal(existing, prefill = {}) {
           manualMode = true;
         }
         modelSel.innerHTML =
-          `<option value="" ${!selectedModel && !manualMode ? 'selected' : ''} ${piApi ? 'disabled' : ''}>${piApi ? '选择 API 模型' : '使用默认模型'}</option>` +
+          `<option value="" ${!selectedModel && !manualMode ? 'selected' : ''} ${piApi ? 'disabled' : ''}>${piApi ? '选择模型' : '使用默认模型'}</option>` +
           opts
             .map(
               (m) =>
@@ -1892,10 +1907,10 @@ export function openAgentModal(existing, prefill = {}) {
       const syncSections = () => {
         const k = kindSel.value;
         cliSec.hidden = !(k === 'cli' || k === 'local_profile');
-        apiSec.hidden = !usesProvider();
+        apiSec.hidden = !usesProvider() || (!DIRECT_API_IMPORT && k !== 'webhook');
         dialog.querySelector('#ag-adapter-wrap').hidden = k !== 'custom_cli';
         const hint = dialog.querySelector('#ag-pi-hint');
-        hint.hidden = !isPi();
+        hint.hidden = !DIRECT_API_IMPORT || !isPi();
         const supported = state.providers.filter(p => p.enabled !== false && p.enabled !== 0 && PI_PROTOCOLS.includes(p.protocol));
         provSel.options[0].textContent = isPi() ? '使用 Pi 本机配置' : '— 选择提供方 —';
         for (const option of provSel.options) {
@@ -1904,14 +1919,17 @@ export function openAgentModal(existing, prefill = {}) {
             continue;
           }
           option.disabled = Boolean(isPi() && option.value && !supported.some(p => p.id === option.value));
+          if (!DIRECT_API_IMPORT && k === 'webhook' && option.value) {
+            option.hidden = option.disabled = !state.providers.some(p => p.id === option.value && p.protocol === 'webhook');
+          }
         }
         piFields.hidden = piFields.disabled = !addingPiApi();
         if (addingPiApi() && !readPiProvider) {
           piFields.innerHTML = providerFields(null, true);
           readPiProvider = bindProviderFields(piFields, true);
         }
-        hint.textContent = addingPiApi() ? '保存后由 Pi 使用此 API。' : '可选择已有接口、导入新 API 或使用 Pi 本机配置。';
-        borrowWrap.hidden = k !== 'api';
+        if (!hint.hidden) hint.textContent = addingPiApi() ? '保存后由 Pi 使用此 API。' : '可选择已有接口、导入新 API 或使用 Pi 本机配置。';
+        borrowWrap.hidden = !DIRECT_API_IMPORT || k !== 'api';
         cmdSec.hidden = !(k === 'custom_cli' || k === 'acp' || k === 'mcp');
         toolNameEl.hidden = k !== 'mcp';
 
@@ -1976,8 +1994,15 @@ export function openAgentModal(existing, prefill = {}) {
       };
       kindSel.onchange = adapterSel.onchange = () => {
         resetSelection();
-        provSel.value = '';
-        dialog.querySelector('#ag-api-mode').value = '';
+        // Returning to the original source must not detach a hidden legacy binding.
+        const restore = !DIRECT_API_IMPORT && initProvider && kindSel.value === initKind &&
+          (initKind !== 'custom_cli' || adapterSel.value === src.adapter);
+        provSel.value = restore ? initProvider : '';
+        if (restore) {
+          selectedModel = existing.model || '';
+          selectedEffort = existing.effort || 'auto';
+        }
+        if (DIRECT_API_IMPORT) dialog.querySelector('#ag-api-mode').value = '';
         syncSections();
       };
       runnerSel.onchange = () => {
@@ -2019,7 +2044,7 @@ export function openAgentModal(existing, prefill = {}) {
       };
 
       agentForm.addEventListener('catalogchange', renderCatalogControls);
-      if (prefill.importApi && isPi()) {
+      if (DIRECT_API_IMPORT && prefill.importApi && isPi()) {
         resetSelection();
         provSel.value = NEW_PI_PROVIDER;
         dialog.querySelector('#ag-api-mode').value = '';
@@ -2098,10 +2123,10 @@ export function openAgentModal(existing, prefill = {}) {
           if (maxTok !== null) params.max_tokens = maxTok;
           const timeoutSec = num('#ag-timeout', true);
           if (timeoutSec !== null) params.timeout_sec = timeoutSec;
-          const apiMode = dialog.querySelector('#ag-api-mode').value;
-          if (k === 'api' || (isPi() && provSel.value)) params.api = apiMode || null;
-          else if (initParams.api) params.api = null;
-          if (k === 'api') params.stream = dialog.querySelector('#ag-stream').checked;
+          if (k === 'api' || (isPi() && provSel.value)) {
+            if (DIRECT_API_IMPORT) params.api = dialog.querySelector('#ag-api-mode').value || null;
+            if (DIRECT_API_IMPORT && k === 'api') params.stream = dialog.querySelector('#ag-stream').checked;
+          } else if (initParams.api) params.api = null;
           const extraStr = dialog.querySelector('#ag-extra-body').value.trim();
           if (extraStr) params.extra_body = JSON.parse(extraStr);
           if (Object.keys(params).length) payload.params = params;

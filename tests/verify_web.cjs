@@ -140,12 +140,17 @@ async function verifyDownloads(page) {
   assert.deepEqual(checks, [['POST', ['codex']], ['POST', ['pi', 'dsh']]]);
   assert.equal(await page.locator('[data-release-download][download]').count(), 3);
   assert.ok(await page.isVisible('[data-release-copy="codex"]'));
-  await page.route('**/api/agents/discover', route => route.fulfill({json:{profiles:[]}}), {times:1});
+  await page.route('**/api/agents/discover', route => route.fulfill({json:{profiles:[
+    {kind:'provider', name:'Codex source', candidate_id:'source'},
+    {kind:'cli', name:'Local CLI', candidate_id:'local'},
+  ]}}), {times:1});
   const scan = page.waitForResponse('**/api/agents/discover');
   await page.click('[data-release-scan]');
   assert.ok((await scan).ok());
   await page.waitForSelector('#btn-hub-discover-go:enabled');
   assert.ok(await page.isVisible('[data-hub-tab="discover"][aria-selected="true"]'));
+  assert.equal(await page.locator('.candidate-row').filter({hasText:'Codex source'}).locator('button').count(), 0);
+  assert.ok(await page.locator('.candidate-row').filter({hasText:'Local CLI'}).locator('[data-import-idx]').isVisible());
   await page.unroute(checkRoute);
 }
 
@@ -643,12 +648,73 @@ async function verifyDownloads(page) {
       const {api} = await import('/js/api.js');
       const provider = await api.createProvider({name:'Fixture Provider', protocol:'openai_compatible', base_url:location.origin});
       const agent = await api.createAgent({name:'Pi', source_kind:'custom_cli', command:['mock-pi'], adapter:'pi'});
-      return {aid:agent.id, pid:provider.id};
+      const saved = await api.createAgent({name:'Saved Pi', source_kind:'custom_cli', command:['mock-pi'],
+        adapter:'pi', provider_id:provider.id, model:'saved-model', effort:'high'});
+      const legacy = await api.createAgent({name:'Saved gateway', source_kind:'api', provider_id:provider.id,
+        model:'old-model', effort:'medium', params:{api:'responses',stream:false}});
+      return {aid:agent.id, pid:provider.id, saved:saved.id, legacy:legacy.id};
     });
     await page.route('**/api/agents/' + pi.aid + '/models/refresh', route => route.fulfill({json:{
       agent_id:pi.aid, client_name:'Pi', source:'pi', login_agent_id:pi.aid, auth_methods:[],
       can_refresh_models:true, catalog_loaded:true, models:{'local/demo':{}}
     }}));
+    await page.reload();
+    await page.click('#nav-hub');
+    await page.waitForSelector('[data-local-edit="' + pi.aid + '"]');
+    const importControls = '#btn-hub-add-provider, [data-hub-tab="providers"], [data-import-api], ' +
+      '[data-select-api], [data-edit-agent-prov], [data-gemini-key]';
+    assert.equal(await page.locator(importControls).filter({visible:true}).count(), 0);
+    await page.click('[data-local-edit="' + pi.aid + '"]');
+    await page.waitForSelector('#ag-model-sel option[value="local/demo"]', {state:'attached'});
+    assert.equal(await page.isVisible('#ag-provider'), false);
+    await page.selectOption('#ag-model-sel', 'local/demo');
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    await page.click('[data-hub-tab="agents"]');
+    await page.waitForSelector('[data-edit-agent="' + pi.saved + '"]');
+    assert.equal(await page.locator(importControls).filter({visible:true}).count(), 0);
+    await page.click('#btn-hub-add-agent');
+    assert.equal(await page.inputValue('#ag-kind'), 'cli');
+    assert.equal(await page.locator('#ag-kind option[value="api"]:not([disabled]):not([hidden])').count(), 0);
+    await page.selectOption('#ag-kind','custom_cli');
+    await page.selectOption('#ag-adapter','pi');
+    assert.equal(await page.isVisible('#ag-provider'), false);
+    await page.click('.modal-foot [data-close-modal]');
+    await page.click('[data-edit-agent="' + pi.saved + '"]');
+    await page.selectOption('#ag-adapter','dsh');
+    await page.selectOption('#ag-adapter','pi');
+    await page.fill('#ag-prompt','保留已有绑定');
+    assert.equal(await page.isVisible('#ag-provider'), false);
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    const bindings = await page.evaluate(async ({aid,saved}) => {
+      const {api} = await import('/js/api.js');
+      const local = await api.getAgent(aid);
+      const old = await api.getAgent(saved);
+      return [local.model, local.source_config.provider_id || null, old.source_config.provider_id, old.model, old.effort, old.role_prompt];
+    }, pi);
+    assert.deepEqual(bindings,['local/demo',null,pi.pid,'saved-model','high','保留已有绑定']);
+    assert.ok(!requests.includes('/api/agents/' + pi.aid + '/login'));
+    await shot('pi-local');
+    await page.click('[data-edit-agent="' + pi.legacy + '"]');
+    await page.selectOption('#ag-kind','cli');
+    await page.selectOption('#ag-kind','api');
+    if (!await page.isVisible('#ag-temp')) await page.click('#ag-form details:has(#ag-api-mode) summary');
+    assert.ok(await page.isVisible('#ag-temp'));
+    assert.equal(await page.locator('#ag-provider:visible, #ag-api-mode:visible, #ag-stream:visible').count(), 0);
+    await page.fill('#ag-prompt','编辑已有角色');
+    await page.click('#ag-submit');
+    await page.waitForSelector('#ag-form',{state:'detached'});
+    const legacy = await page.evaluate(async id => (await import('/js/api.js')).api.getAgent(id), pi.legacy);
+    assert.deepEqual([legacy.source_config.provider_id, legacy.model, legacy.effort, legacy.source_config.params.api,
+      legacy.source_config.params.stream, legacy.role_prompt], [pi.pid,'old-model','medium','responses',false,'编辑已有角色']);
+
+    // Keep the dormant import flow covered without exposing a switch in the app.
+    await page.route('**/js/hub.js', async route => {
+      const response = await route.fetch();
+      const body = (await response.text()).replace('const DIRECT_API_IMPORT = false;', 'const DIRECT_API_IMPORT = true;');
+      await route.fulfill({response, body});
+    }, {times:1});
     await page.reload();
     await page.click('#nav-hub');
     await page.click('[data-select-api="' + pi.aid + '"]');
@@ -740,7 +806,7 @@ async function verifyDownloads(page) {
     assert.equal(updated.model, 'local/example');
     assert.ok(!requests.includes('/api/agents/' + dsh + '/login'));
     assert.deepEqual(errors, []);
-    console.log('PASS: layout, activity, search, draft isolation, defaults, retry, reconnect, workflow, routes, downloads, Pi API, DSH');
+    console.log('PASS: layout, activity, search, draft isolation, defaults, retry, reconnect, workflow, routes, downloads, Pi local and saved bindings, gated API import, DSH');
   } finally {
     await browser.close();
   }
