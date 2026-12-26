@@ -82,6 +82,40 @@ class GroupContinuationTests(DeliveryFixture, unittest.TestCase):
         self.service.runner = self.run_turn
         return paused
 
+    def test_withdraw_before_and_after_native_take(self):
+        opened, take, taken, finish = (threading.Event() for _ in range(4))
+        self.addCleanup(finish.set)
+        self.addCleanup(take.set)
+        inserts = []
+
+        def worker(actor, role, prompt, native, cwd, notify, cancel, **kw):
+            if role == "backend":
+                with notify.steering() as window:
+                    opened.set()
+                    take.wait(5)
+                    inserts.append(window.take())
+                    taken.set()
+                    finish.wait(5)
+                    window.settle("accepted")
+                    inserts.append(window.take())
+            return self.run_turn(actor, role, prompt, native, cwd, notify, cancel, **kw)
+
+        self.service.runner = worker
+        self.send("开发一个新接口")
+        self.assertTrue(opened.wait(4))
+        first = self.send("错误的补充")["seq"]
+        self.api("POST", f"/events/{first}/withdraw", {})
+        second = self.send("新的补充")["seq"]
+        take.set()
+        self.assertTrue(taken.wait(4))
+        with self.assertRaises(HTTPError) as conflict:
+            self.api("POST", f"/events/{second}/withdraw", {})
+        self.assertEqual(conflict.exception.code, 409)
+        finish.set()
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        self.assertEqual(inserts, ["新的补充", None])
+        self.assertFalse(any("错误的补充" in call[2] for call in self.calls))
+
     def test_paused_basic_writer_can_explicitly_start_the_saved_graph(self):
         self.pause_at("backend")
         value = graph()
@@ -382,6 +416,23 @@ class DeliveryInteractions(DeliveryFixture, unittest.TestCase):
             self.assertNotIn("单独问一下进度", prompt)
         self.assertEqual([r["supplement_ids"] for r in snap["runs"][-2:]], [[sent["seq"]]] * 2)
         self.assertFalse(self.api("GET", "/stage-actions")["pending_supplements"])
+
+    def test_withdrawing_paused_latest_does_not_reactivate_old_files(self):
+        task, first, old, new = self.pause_with_old_upload()
+        latest = self.send("新版全群要求", attachment_ids=[new])["seq"]
+        # A paused pre-upgrade room may only have previewed the replacement.
+        with self.service.tx() as db:
+            db.execute("UPDATE events SET superseded_by=NULL WHERE id=?", (first,))
+        state = self.api("GET", "/stage-actions")
+        self.api("POST", f"/events/{latest}/withdraw", dict(workflow_run_id=state["workflow_run_id"]))
+        state = self.api("GET", "/stage-actions")
+        self.assertEqual(state["resume_task_id"], task)
+        self.assertFalse(state["pending_supplements"])
+        self.send("继续")
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        for _, _, prompt, _ in self.calls:
+            for excluded in ("新版全群要求", "旧版全群要求", old, new):
+                self.assertNotIn(excluded, prompt)
 
     def test_liaison_file_does_not_pin_old_broadcast_or_drop_targeted_work(self):
         task, first, old, new = self.pause_with_old_upload()

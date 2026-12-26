@@ -3,7 +3,10 @@ import json
 import threading
 import unittest
 import uuid
+from urllib.error import HTTPError
+from unittest.mock import patch
 
+from backend import deliveries, framework, room_context
 from tests.test_framework import FrameworkFixture
 from tests.test_workflows import graph
 
@@ -147,12 +150,125 @@ class DeliveryTests(FrameworkFixture, unittest.TestCase):
         state = self.api("GET", "/stage-actions")
         self.assertEqual(state["pending_supplements"][0]["id"], mid)
         self.assertIn({"seat":"gpt", "status":"pending"}, state["supplement_deliveries"][0]["recipients"])
+        contextual, = [r for r in state["supplement_deliveries"][0]["recipients"] if r.get("context_only")]
+        self.assertEqual((contextual["seat"], contextual["status"]), ("gpt", "replied"))
         self.api("POST", f"/workflow/runs/{self.flow['id']}/actions",
                  dict(request_id="repeat", entry_id=state["current_entry_id"], action="followup",
                       target="node", node_id="write"))
         self.wait(lambda s: s["room"]["phase"] == "done" and len(s["runs"]) >= 4)
         self.assertIn("仅写入时处理", self.calls[2][2])
         self.assertEqual(self.api("GET", "/stage-actions")["pending_supplements"], [])
+
+    def test_restart_counts_original_writer_and_distinguishes_current_discussion(self):
+        release = self.block_writer("single", reviewer="gemini")
+        mid = self.send("上轮实施已处理")["seq"]
+        release.set()
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        # Model a retry that included the note in the original writer's request.
+        with self.service.tx() as db:
+            db.execute("UPDATE runs SET supplement_ids=? WHERE room_id=? AND role='single'",
+                       (json.dumps([mid]), self.rid))
+        state = self.api("GET", "/stage-actions")
+        restart = self.api("POST", "/workflow/runs", dict(request_id="restart", restart_from=self.flow["id"],
+                                                           entry_id=state["current_entry_id"]))
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        with self.service.tx() as db:
+            # On this restart GPT and Gemini so far only participated in a different block.
+            db.execute("UPDATE workflow_entries SET node_id='talk' WHERE workflow_run_id=?", (restart["id"],))
+            report = deliveries.workflow_report(db, restart["id"])
+        self.assertFalse(report["pending_supplements"])
+        people = report["supplement_deliveries"][0]["recipients"]
+        previous, = [r for r in people if r.get("previous")]
+        self.assertEqual(previous["seat"], "gpt")
+        self.assertTrue(previous["node_name"])
+        self.assertEqual({r["seat"] for r in people if r.get("context_only")}, {"gemini", "gpt"})
+
+    def test_withdraw_directed_note_preserves_other_note_for_same_reviewer(self):
+        release = self.block_writer("single")
+        discarded = self.send("discard-review-note", targets=["claude"], task="review")["seq"]
+        retained = self.send("keep-review-note", targets=["claude"], task="review")["seq"]
+        self.api("POST", f"/events/{discarded}/withdraw", dict(workflow_run_id=self.flow["id"]))
+        release.set()
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        self.assertNotIn("discard-review-note", self.calls[-1][2])
+        self.assertIn("keep-review-note", self.calls[-1][2])
+        state = self.api("GET", "/stage-actions")
+        self.assertFalse(state["pending_supplements"])
+        records = {m["id"]: m for m in state["supplement_deliveries"]}
+        self.assertTrue(records[discarded]["withdrawn"])
+        self.assertEqual(records[retained]["recipients"][0]["status"], "replied")
+
+    def test_withdraw_pending_workflow_note_excludes_body_files_and_history(self):
+        self.use_http()
+        release = self.block_writer("single")
+        fid = self.api("POST", "/attachments?name=unused.md", b"removed", content_type="text/markdown")["id"]
+        note = dict(text="withdraw-me", client_request_id="withdraw-msg", attachment_ids=[fid])
+        mid = self.api("POST", "/messages", note)["seq"]
+        endpoint = f"/events/{mid}/withdraw"
+        target = dict(workflow_run_id=self.flow["id"])
+        for invalid in ({}, dict(workflow_run_id=True), dict(workflow_run_id=self.flow["id"] + 1)):
+            with self.assertRaises(HTTPError) as err:
+                self.api("POST", endpoint, invalid)
+            self.assertIn(err.exception.code, (400, 409))
+        view = self.api("GET", "/view")
+        self.assertTrue(view["stage_actions"]["supplement_deliveries"][0]["withdrawable"])
+        for _ in range(2):
+            self.assertTrue(self.api("POST", endpoint, target)["withdrawn"])
+        self.assertEqual(self.api("POST", "/messages", note)["delivery"], "withdrawn")
+        delta = self.api("GET", "/view?after=" + str(view["cursor"]))
+        self.assertTrue(any(m["id"] == mid and m.get("withdrawn") for m in delta["updates"]))
+        self.assertEqual(sum(e["event_type"] == "supplement_withdrawn" for e in delta["events"]), 1)
+        release.set()
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        self.assertFalse(self.api("GET", "/stage-actions")["pending_supplements"])
+        for _, _, prompt, _ in self.calls:
+            self.assertNotIn("withdraw-me", prompt)
+            self.assertNotIn(fid, prompt)
+        with self.service.tx() as db:
+            turn = db.execute("SELECT * FROM runs WHERE room_id=? ORDER BY id DESC LIMIT 1", (self.rid,)).fetchone()
+            self.assertFalse(framework.history_receipt(db, self.service.find(db, self.rid), turn, mid, 1)["ok"])
+            self.assertNotIn("withdraw-me", str(room_context.list_messages(db, self.rid, 1)))
+
+    def test_withdraw_only_outstanding_writer_keeps_reviewer_receipt(self):
+        release = self.block_writer("backend")
+        mid = self.send("撤回剩余投递")["seq"]
+        release.set()
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        self.api("POST", f"/events/{mid}/withdraw", {})
+        state = self.api("GET", "/stage-actions")
+        self.assertFalse(state["pending_supplements"])
+        item, = state["supplement_deliveries"]
+        self.assertTrue(item["withdrawn"])
+        self.assertEqual({r["seat"]:r["status"] for r in item["recipients"]},
+                         {"gpt":"withdrawn", "claude":"replied"})
+
+    def test_withdraw_rejects_frozen_request_and_confirmed_delivery(self):
+        release = self.block_writer("single")
+        public = self.send("给写入席位的要求")["seq"]
+        mid = self.send("审查席补充", targets=["claude"], task="review")["seq"]
+        ready, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        original = self.service.record_delivery
+        def hold(run):
+            if run["role"] == "review":
+                ready.set()
+                go.wait(5)
+            original(run)
+        with patch.object(self.service, "record_delivery", side_effect=hold):
+            release.set()
+            self.assertTrue(ready.wait(4))
+            records = {m["id"]: m for m in self.api("GET", "/stage-actions")["supplement_deliveries"]}
+            self.assertEqual([(r["seat"], r["status"]) for r in records[mid]["recipients"]],
+                             [("claude", "sending")])
+            self.assertEqual({r["seat"]: r["status"] for r in records[public]["recipients"]},
+                             {"claude": "sending", "gpt": "pending"})
+            self.assertTrue(next(r for r in records[public]["recipients"] if r["seat"] == "claude")["context_only"])
+            for _ in range(2):
+                with self.assertRaises(framework.ApiError) as err:
+                    self.api("POST", f"/events/{mid}/withdraw", dict(workflow_run_id=self.flow["id"]))
+                self.assertEqual(err.exception.code, 409)
+                go.set()
+                self.wait(lambda s: s["room"]["phase"] == "done")
 
     def test_pending_during_failed_attempt_and_same_turn_delivery(self):
         entered, release = threading.Event(), threading.Event()

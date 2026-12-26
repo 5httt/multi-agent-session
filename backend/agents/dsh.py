@@ -69,7 +69,7 @@ def catalog(command, cancel):
         providers[key] = item.get("provider") or key.partition("/")[0]
     return dict(models=models, model_labels=labels, model_providers=providers,
                 login_status="external",
-                login_error=None if models else "请在 DeepSeek Harness 配置提供方，然后刷新模型")
+                login_error=None if models else "未读取到模型。请在当前客户端核对桌面或 headless 的模型配置及登录状态，再刷新模型")
 
 
 def run(command, packet, cwd, options, notify, cancel, role):

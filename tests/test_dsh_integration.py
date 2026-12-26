@@ -1,4 +1,4 @@
-"""Opt-in integration check with the installed DeepSeek Harness and a loopback SSE fixture."""
+"""Simulated DSH profiles plus opt-in installed CLI checks against a loopback SSE fixture."""
 
 import json
 import os
@@ -12,6 +12,93 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.agents import dsh, local_agents
+
+
+@unittest.skipUnless(shutil.which("node"), "Node required for simulated DSH host")
+class DesktopCatalogTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"DSH_HOME": str(root)}))
+        self.profile = root / "profiles/desktop/cordis.patch.yml"
+        self.profile.parent.mkdir(parents=True)
+        # JSON is a YAML subset. The native host normally supplies the YAML parser.
+        parser = root / "node_modules/yaml/index.js"
+        parser.parent.mkdir(parents=True)
+        parser.write_text("exports.parse = JSON.parse", "utf8")
+        cli = root / "host.mjs"
+        cli.write_text(f"import {{apply}} from '{Path(dsh.__file__).with_name('dsh_plugin.mjs').as_uri()}';\n" + """
+const routes = new Map([['deepseek-account', []], ['deepseek-official', []],
+                        ['cli', [{id:'working', name:'Working'}]]]);
+const registry = {register(id, config) {
+  if (routes.has(id) || id === 'bad') throw Error('private-provider-detail');
+  routes.set(id, config.models);
+}};
+const llm = {
+  listProviders: () => Array.from(routes.keys(), id => ({id})),
+  listModels: async id => {
+    if (id === 'deepseek-official') throw Error('private-provider-detail');
+    return routes.get(id);
+  },
+  resolveModelInfo: async () => ({reasoning: {efforts: [{id:'high'}]}}),
+};
+let notify;
+const agents = {create({agentOptions: {provider, model}, sessionId}) {
+  if (!routes.get(provider)?.some(m => m.id === model) || routes.has('other')) throw Error('wrong route');
+  const session = {seq:1, id:sessionId};
+  return {agent:{session, whenIdle() {}, followup() {
+    notify(session, {seq:1, type:'assistant/message', data:{message:{content:[{type:'text',text:'ok'}]}}});
+    notify(session, {seq:2, type:'turn/end', data:{reason:{kind:'completed'}}});
+  }}};
+}};
+apply({llm, agents, agentDefaultModel:{currentSelection: () => ({})}, sessions:{flush() {}},
+       on: (_, fn) => notify = fn,
+       get: key => ({piAiProviders: registry, appExit: code => process.exitCode = code})[key]});
+""", "utf8")
+        self.command = [shutil.which("node"), str(cli)]
+
+    def test_desktop_routes_and_default_with_incomplete_live_catalog(self):
+        entries = [
+            dict(id="llm-pi-ai", config=dict(providers={
+                "cli": dict(models=[dict(id="ignored")]),
+                "bad": dict(models=[dict(id="ignored")]),
+                "custom": dict(apiKeyEnv="private-reference", models=[dict(id="org/model", name="Demo")]),
+            })),
+            dict(id="agent-default-model", config=dict(provider="deepseek-account", model="saved")),
+            dict(id="llm-deepseek", config=dict(models=[dict(id="declared")])),
+            dict(id="unrelated", config=dict(providers={"other": dict(models=[dict(id="ignored")])})),
+        ]
+        self.profile.write_text(json.dumps(entries), "utf8")
+        catalog = dsh.catalog(self.command, threading.Event())
+        self.assertEqual(set(catalog["models"]), {"cli/working", "custom/org/model",
+                                                   "deepseek-account/saved", "deepseek-official/declared"})
+        self.assertEqual(catalog["models"]["custom/org/model"], {"high": "high"})
+        self.assertEqual(catalog["model_labels"]["custom/org/model"], "Demo")
+        self.assertIn("待验证", catalog["model_labels"]["deepseek-account/saved"])
+        self.assertNotIn("private-", str(catalog))
+        self.assertEqual(json.loads(self.profile.read_text("utf8")), entries)
+
+    def test_absent_or_broken_desktop_profile_keeps_native_routes(self):
+        for content in (None, "private-parse-error", '[{"id":"llm-pi-ai","disabled":true}]'):
+            if content is not None:
+                self.profile.write_text(content, "utf8")
+            catalog = dsh.catalog(self.command, threading.Event())
+            self.assertEqual(list(catalog["models"]), ["cli/working"])
+            self.assertNotIn("private-", str(catalog))
+
+    def test_dispatch_registers_selected_route_in_new_process_only(self):
+        project = self.profile.parents[2]
+        for package, method in (("dsh-agent", "installModelSelection"), ("dsh-llm", "createUserMessage")):
+            stub = project / "node_modules/@deepseek-ai" / package / "index.js"
+            stub.parent.mkdir(parents=True)
+            stub.write_text(f"exports.{method} = arg => arg", "utf8")
+        providers = {"custom": dict(models=[dict(id="org/model")]), "other": dict(models=[dict(id="other")])}
+        self.profile.write_text(json.dumps([dict(id="llm-pi-ai", config=dict(providers=providers))]), "utf8")
+        events = []
+        answer, _ = local_agents.call(dict(kind="custom_cli", adapter="dsh", command=self.command),
+                                      "test", None, project, dict(model="custom/org/model"),
+                                      lambda kind, value: events.append((kind, value)), threading.Event())
+        self.assertEqual(answer, "ok")
+        self.assertIn(("model", "custom/org/model"), events)
 
 
 def text_blocks(messages):

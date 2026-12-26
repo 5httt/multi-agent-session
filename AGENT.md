@@ -65,6 +65,8 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 同目录的串行写入在前一个任务退出后交接。基础流程和画布的全群插话先落库，再通过当前席位的 `LiveTurn` 发送。原生客户端确认后记录 `supplement_ids`。讨论与画布返工默认不限次数，尊重已保存的上限。画布恢复时由席位核对中断的工具调用。
 
+补充回执按执行步骤和席位核对。其他步骤引用补充只标「仅供参考」，沿用需求的重启保留原负责步骤的成功回执。撤回只处理待发部分，`events.superseded_by` 指向 `supplement_withdrawn` 事件。保留原记录和已发回执，构建请求、重试和历史查询都跳过已撤回的补充。
+
 工作流运行中只提供暂停。暂停或交付后，群聊输入框按 `stage_actions.continuations` 的首项接续，通常是最后实际执行的步骤。用户可以改选「直接改代码」。沿用消息接口，传入当前选项的 `continuation` 或原有的 `resume_task_id`。服务端在同一事务里校验停点、保存消息、派发任务。停点已变返回 409，人工确认和人工选线不自动推进。暂停或结束后点「重新开始」会从原图首块执行，保留群工作流编号和历史。启动、账号和测试步骤见[使用指南](GUIDE.md)。
 
 「智能接续」由 `backend/workflow_followup.py` 给本群对接人派发一次选块任务。候选只含运行快照里实际完成的业务块。提交时复核运行、停点、版本、对接人、唯一入口和理由，确认后在一个事务里发布理由并接续。失败或停止保留原交付，禁止关键词兜底或暗中重发。手动接续当前块或指定块直接执行。文件预览宽度只保存在浏览器本地。
@@ -103,7 +105,7 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 | 文件 | 处理方式 |
 | --- | --- |
-| `backend/`、`web/`、`native/`、`tests/`、`assets/`、启动入口、README.md、GUIDE.md、AGENT.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明。首页使用真实演示动图，指南中的订单示例截图由[模拟项目的浏览器回归](tests/verify_presets.cjs)生成 |
+| `backend/`、`web/`、`native/`、`tests/`、`assets/`、启动入口、README.md、GUIDE.md、AGENT.md | 随源码提交。保留 `native/discussion/.agents/` 下的角色说明。首页使用静态截图，标明真实运行与[模拟项目的浏览器回归](tests/verify_presets.cjs)生成的界面示例 |
 | 根目录的 `docs/` | 本地设计稿、接口草稿、验收记录和附件统一放在这里。整个目录留在本机，不强制添加，公开说明不依赖其中的文件 |
 | `docx/` | `AGENTS.md` 是代码实现步骤使用的默认公约，需要随源码分发。 |
 | `.runtime/` | 仅提交 `package.json` 和 `package-lock.json`。各家 CLI、安装包和依赖目录留在本机。新增客户端时更新 [环境依赖与下载](GUIDE.md#环境依赖与下载) |

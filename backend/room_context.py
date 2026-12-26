@@ -99,7 +99,9 @@ def excerpt(s, limit):
 HISTORY_PAGE_SIZE = 30
 PUBLIC_TURNS = ("visibility!='private' AND event_type IS NOT 'liaison_reply' "
                 "AND (kind IN ('user','message','contract') OR event_type='stage_advance')")
-PUBLIC_MESSAGES = PUBLIC_TURNS + " AND kind IN ('user','message')"
+NOT_WITHDRAWN = ("(superseded_by IS NULL OR NOT EXISTS (SELECT 1 FROM events w "
+                 "WHERE w.id=events.superseded_by AND w.event_type='supplement_withdrawn'))")
+PUBLIC_MESSAGES = PUBLIC_TURNS + " AND kind IN ('user','message') AND " + NOT_WITHDRAWN
 
 
 def list_messages(db, room_id, page):
@@ -142,7 +144,8 @@ def retry_error(role, error):
 
 def build_prompt(db, run, room, chat=None):
     records = db.execute(
-        "SELECT id,actor,text,kind,event_type,superseded_by FROM events WHERE room_id=? AND " + PUBLIC_TURNS + " ORDER BY id",
+        "SELECT id,actor,text,kind,event_type,superseded_by FROM events WHERE room_id=? AND "
+        + PUBLIC_TURNS + " AND " + NOT_WITHDRAWN + " ORDER BY id",
         (room["id"],),
     ).fetchall()
     by_id = {e["id"]: e for e in records if e["superseded_by"] is None or e["id"] == run["source_id"]}

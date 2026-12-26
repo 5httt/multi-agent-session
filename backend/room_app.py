@@ -254,6 +254,9 @@ class RoomService:
         self.library = library.Library(self, native_store)
         self.stop = threading.Event()
         self.active = {}
+        # A claimed prompt is frozen before the transport confirms request_sent.
+        # Keep the live request here, without publishing it as a delivery receipt.
+        self.claimed = {}
         self.next_exit_check = 0
         with self.tx() as db:
             self.framework.sources.ensure_account_agents()
@@ -731,7 +734,7 @@ class RoomService:
             return
         if command == "重新讨论":
             source = db.execute(
-                "SELECT id FROM events WHERE room_id=? AND kind='user' ORDER BY id DESC LIMIT 1",
+                "SELECT id FROM events WHERE room_id=? AND kind='user' AND superseded_by IS NULL ORDER BY id DESC LIMIT 1",
                 (rid,),
             ).fetchone()
             if source:
@@ -810,6 +813,7 @@ class RoomService:
                             continue
                         signal = threading.Event()
                         self.active[run["id"]] = signal
+                        self.claimed[run["id"]] = task[0]
                         return *task, signal
                     with self.db:
                         if json.loads(run["params"]).get("_after_alignment"):
@@ -871,21 +875,17 @@ class RoomService:
                         )
                     signal = threading.Event()
                     self.active[run["id"]] = signal
-                    return (
-                        dict(
-                            run,
-                            cutoff=cutoff,
-                            supplement_ids=json.dumps(json.loads(prompt.rsplit("\n", 1)[-1])["supplement_ids"]),
-                            chat_id=chat["id"],
-                            skill_injections=framework.config(room)["skill_injections"],
-                            native_client=chat["native_client"],
-                            legacy_dir=chat["legacy_dir"],
-                            settings=settings,
-                        ),
-                        prompt,
-                        chat["native"],
-                        signal,
+                    self.claimed[run["id"]] = dict(
+                        run,
+                        cutoff=cutoff,
+                        supplement_ids=json.dumps(json.loads(prompt.rsplit("\n", 1)[-1])["supplement_ids"]),
+                        chat_id=chat["id"],
+                        skill_injections=framework.config(room)["skill_injections"],
+                        native_client=chat["native_client"],
+                        legacy_dir=chat["legacy_dir"],
+                        settings=settings,
                     )
+                    return self.claimed[run["id"]], prompt, chat["native"], signal
                 self.condition.wait(timeout=exit_check_delay)
         return None
 
@@ -946,6 +946,7 @@ class RoomService:
             db.execute("UPDATE runs SET duration_ms=? WHERE id=?",
                        (int((time.monotonic() - started) * 1000), run["id"]))
             self.active.pop(run["id"], None)
+            self.claimed.pop(run["id"], None)
             if pausing:
                 self.workflows.adopt_at_pause(db, run["room_id"], eid)
             self.framework.finish_handoff(db, run["room_id"])
@@ -1243,9 +1244,7 @@ class RoomService:
                 "UPDATE runs SET status=?,error=? WHERE id=?",
                 ("skipped" if disposition == "skip" else status, error, run["id"]),
             )
-            source = db.execute(
-                "SELECT max(id) FROM events WHERE room_id=? AND kind='user'", (run["room_id"],)
-            ).fetchone()[0]
+            source = framework.late(db, run["room_id"], 0)
             self.enqueue(
                 db, run["room_id"], "synthesis" if disposition == "skip" else "intake", source or run["source_id"]
             )
@@ -1270,10 +1269,7 @@ class RoomService:
     def advance(self, db, run, source, marker, changes, scope, after):
         rid, role = run["room_id"], run["role"]
         room = self.find(db, rid)
-        late = db.execute(
-            "SELECT max(id) FROM events WHERE room_id=? AND kind='user' AND id>?",
-            (rid, framework.received_through(run)),
-        ).fetchone()[0]
+        late = framework.late(db, rid, framework.received_through(run))
         next_role = None
         phase = "ready"
         if changes is not None:
@@ -1671,7 +1667,7 @@ def make_server(service, port=8768):
                         (rid, after, participant) if participant else (rid, after),
                     ).fetchall()
                     deliveries = {r["id"]: framework.event_data(r, service.framework.native_approvals, db=service.db)
-                                  for r in batch if r["event_type"] == "workflow_completed"}
+                                  for r in batch if r["event_type"] == "workflow_completed" or r["superseded_by"]}
                     # Activity notifications have no SSE id and never advance the chat cursor.
                     latest = room[1]
                     changed = latest is not None and latest > activity

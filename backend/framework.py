@@ -19,7 +19,7 @@ from backend.agents import antigravity, drivers, model_providers, native_modes, 
 from backend.projects import chat_index, project_sync
 from backend.agents.agent_sources import OPTIONS, Sources
 from backend.projects import file_library
-from backend.room_context import HISTORY_INSTRUCTION, LIBRARY_COMMAND, PUBLIC_TURNS, VERIFICATION_HINT, WRITE_ROLES as WRITE, excerpt, question_instruction, retry_error, role_updates, split_reply, split_scope, write_failure
+from backend.room_context import HISTORY_INSTRUCTION, LIBRARY_COMMAND, NOT_WITHDRAWN, PUBLIC_TURNS, VERIFICATION_HINT, WRITE_ROLES as WRITE, excerpt, question_instruction, retry_error, role_updates, split_reply, split_scope, write_failure
 from backend.workbench import ATTENTION_EVENT, ApiError, fields, label
 
 DEFAULT = dict(
@@ -645,7 +645,7 @@ def outbound_prompt(db, room, run, prompt, *, classic=False):
 
 def late(db, rid, cutoff):
     return db.execute(
-        "SELECT max(id) FROM events WHERE room_id=? AND kind='user' AND id>?", (rid, cutoff)
+        "SELECT max(id) FROM events WHERE room_id=? AND kind='user' AND id>? AND superseded_by IS NULL", (rid, cutoff)
     ).fetchone()[0]
 
 
@@ -728,6 +728,8 @@ def event_data(row, native_approvals=None, *, db=None):
     for key in ("request_hash", "client_id", "room_id"):
         result.pop(key, None)
     result["event_type"] = result["event_type"] or result["kind"]
+    if db is not None and result.get("superseded_by"):
+        result["withdrawn"] = deliveries.is_withdrawal(db, result["superseded_by"])
     if db is not None and result["event_type"] == "workflow_completed":
         if timing := completion.delivery_timing(db, row["room_id"], row["id"]):
             result["timing"] = timing
@@ -826,6 +828,7 @@ def history_filter(run, room):
 
 def history_receipt(db, room, run, mid, page):
     where, args = history_filter(run, room)
+    where += " AND " + NOT_WITHDRAWN
     if mid is None:
         count = db.execute("SELECT count(*) FROM events WHERE " + where, args).fetchone()[0]
         n = (count + 29) // 30
@@ -1250,7 +1253,8 @@ class Framework:
         )
         db.execute("UPDATE events SET event_type='proposal',proposal_version=? WHERE id=?", (version, source))
         db.execute("UPDATE events SET kind='note',event_type='proposal_addendum',proposal_version=? "
-                   "WHERE room_id=? AND kind='user' AND visibility='public' AND id>?", (version, rid, cutoff))
+                   "WHERE room_id=? AND kind='user' AND visibility='public' AND id>? AND superseded_by IS NULL",
+                   (version, rid, cutoff))
         if board:
             db.execute(
                 "UPDATE proposals SET sections=? WHERE room_id=? AND version=?",
@@ -1437,6 +1441,69 @@ class Framework:
             if window.key[0] == rid and (entry == flow["current_entry_id"] if flow else not entry and window.broadcast):
                 window.offer(db, source)
 
+    def delivery_options(self, db, room, flow=None):
+        report = deliveries.workflow_report(db, flow["id"]) if flow else deliveries.stage_report(db, room)
+        pending = {m["id"] for m in report["pending_supplements"]}
+        if not pending:
+            return report
+        # Neither a native insert already taken from its queue, nor a frozen
+        # prompt awaiting its transport receipt can still be recalled safely.
+        rid = room["id"]
+        sending = {}
+        for window in self.live_turns.values():
+            if window.key[0] == rid and window.inflight in pending:
+                sending.setdefault(window.inflight, set()).add(window.run["id"])
+        for run in self.s.claimed.values():
+            if run["room_id"] == rid:
+                frozen = pending.intersection(json.loads(run["supplement_ids"] or "[]"))
+                for seq in frozen.difference(json.loads(run.get("_sent_ids", "[]"))):
+                    sending.setdefault(seq, set()).add(run["id"])
+        # A new task or an interruption can also be stored as a user_interjection.
+        # Withdrawing a supplement must never cancel the task itself.
+        sources = {r[0] for r in db.execute("SELECT source_id FROM runs WHERE room_id=? "
+                        "AND source_id IN (SELECT value FROM json_each(?))", (rid, json.dumps(list(pending))))}
+        sources.add(room["replacement_id"])
+        nodes = json.loads(flow["snapshot"])["nodes"] if flow and sending else {}
+        for item in report["supplement_deliveries"]:
+            if item["id"] in pending:
+                item["withdrawable"] = item["id"] not in sources and item["id"] not in sending
+                if item["id"] in sending:
+                    item["sending"] = True
+                    deliveries.mark_sending(db, item, sending[item["id"]], nodes)
+        return report
+
+    def withdraw_supplement(self, db, room, seq, data):
+        fields(data, ("workflow_run_id",))
+        wid = data.get("workflow_run_id")
+        if "workflow_run_id" in data and (type(wid) is not int or wid < 1):
+            raise ApiError(400, "工作流运行编号无效")
+        rid = room["id"]
+        note = db.execute("SELECT superseded_by FROM events WHERE id=? AND room_id=? AND actor='user' "
+                          "AND visibility!='private' AND event_type IN ('user_interjection','workflow_seat_note')",
+                          (seq, rid)).fetchone()
+        if not note:
+            raise ApiError(404, "找不到本群的这条补充")
+        result = dict(ok=True, seq=seq, withdrawn=True)
+        if note[0] and deliveries.is_withdrawal(db, note[0]):
+            return result
+        state = self.stage_options(db, room)
+        if wid != state.get("workflow_run_id"):
+            raise ApiError(409, "当前运行已变化，请刷新后核对投递状态")
+        item = next((m for m in state["supplement_deliveries"] if m["id"] == seq), {})
+        if item.get("sending"):
+            raise ApiError(409, "补充正在发送，无法拦回，请等待投递回执")
+        if not item.get("withdrawable"):
+            raise ApiError(409, "这条消息已发出、已被替代或属于任务本身，没有可撤回的投递")
+        if state.get("workflow_status") == "waiting_human" or not wid and room["phase"] == "paused":
+            # Commit the paused preview before withdrawing the last item, or an
+            # older discarded note would silently become the latest one again.
+            floor = json.loads(self.s.workflows.active(db, rid)["snapshot"])["input_cutoff"] if wid else room["contract_id"]
+            deliveries.keep_latest(db, rid, floor)
+        marker = tagged(db, rid, "progress", "system", f"已撤回 #{seq} 的待发补充，已发出的请求不受影响",
+                        event_type="supplement_withdrawn", refs=[seq])
+        db.execute("UPDATE events SET superseded_by=? WHERE id=? AND room_id=?", (marker, seq, rid))
+        return result
+
     def input(self, db, room, data, *, forward=None):
         rid = room["id"]
         ids = data.get("attachment_ids", [])
@@ -1491,6 +1558,8 @@ class Framework:
             if prior["request_hash"] != signature and not plain_replay:
                 raise ApiError(409, "消息 ID 已用于其他请求")
             if prior["superseded_by"] is not None:
+                if deliveries.is_withdrawal(db, prior["superseded_by"]):
+                    return dict(ok=True, seq=prior["id"], delivery="withdrawn", status_text="已撤回，不会自动重发")
                 return dict(ok=True, seq=prior["id"], delivery="superseded", status_text="仅保留记录，未重发")
             if prior["event_type"] == "user_prompt":
                 started = db.execute("SELECT id FROM workflow_runs WHERE room_id=? AND request_id=?",
@@ -1506,7 +1575,7 @@ class Framework:
             if prior["event_type"] == "user_interjection" and room["contract_id"] and prior["id"] > room["contract_id"]:
                 pending = any(m["id"] == prior["id"] for m in pending_supplements(db, room))
                 return dict(ok=True, seq=prior["id"], delivery_status="received" if pending else "delivered",
-                            status_text="已收到，待带入下一次请求" if pending else "已送达")
+                            status_text="补充已保存，待带入下一次请求" if pending else "已送达")
             return dict(ok=True, seq=prior["id"])
         if resume and self.s.workflows.resumable_task(db, self.s.workflows.active(db, rid)) != resume:
             raise ApiError(409, "工作流停点已变化，请刷新后再发送")
@@ -1695,7 +1764,7 @@ class Framework:
                 owner = current_stage_run(db, room)
                 if owner:
                     db.execute("UPDATE events SET owner_run_id=? WHERE id=?", (owner["id"], source))
-                return dict(ok=True, seq=source, delivery_status="received", status_text="已收到，待带入下一次请求")
+                return dict(ok=True, seq=source, delivery_status="received", status_text="补充已保存，待带入下一次请求")
             elif not board and room["phase"] not in (
                 "backend",
                 "frontend",
@@ -2413,7 +2482,7 @@ class Framework:
             # Regenerate review instructions so retries cannot retain obsolete read requirements.
             if (contact or row["role"] == "review" or old.get("context_origin") != opts["context_origin"]
                     or type(length) is not int or not 0 <= length <= len(prompt)
-                    or db.execute("SELECT 1 FROM events WHERE room_id=? AND id>=? AND event_type='user_interjection' "
+                    or db.execute("SELECT 1 FROM events WHERE room_id=? AND id>=? AND event_type IN ('user_interjection','workflow_seat_note') "
                                   "AND superseded_by IS NOT NULL LIMIT 1", (room["id"], room["history_floor"] or 0)).fetchone()):
                 prompt = None
             else:
@@ -3128,19 +3197,19 @@ class Framework:
                         continuations=self.s.workflows.group_continuations(db, flow),
                         workflow_status=flow["status"], resume_task_id=self.s.workflows.resumable_task(db, flow),
                         wait_reason=workflow_status.wait_reason(db, flow),
-                        **deliveries.workflow_report(db, flow["id"]))
+                        **self.delivery_options(db, room, flow))
         if revision := self.s.workflows.start_revision(db, room):
             return dict(phase=phase, actions=[], stopping=[], status_text="", continuations=[],
-                        start_workflow_revision=revision, **deliveries.stage_report(db, room))
+                        start_workflow_revision=revision, **self.delivery_options(db, room))
         if (completed := self.s.workflows.completed(db, room)) and completed["revision"]:
             return dict(phase=phase, actions=[], stopping=[], status_text="", workflow_status="completed",
                         continuations=self.s.workflows.group_continuations(db, completed),
-                        **deliveries.workflow_report(db, completed["id"]))
+                        **self.delivery_options(db, room, completed))
         cfg = config(room)
         board = current_round(db, rid)
         result = dict(phase=phase, actions=[], stopping=[], status_text="", alignment=self.alignment_action(db, room),
                       continuations=self.group_continuations(db, room),
-                      **deliveries.stage_report(db, room))
+                      **self.delivery_options(db, room))
         notes = result["pending_supplements"]
 
         def offer(target, label_text, origin, recipients, skipped=(), **extra):
@@ -3748,7 +3817,7 @@ class Framework:
             if board:
                 db.execute("UPDATE discussion_rounds SET status='interrupted' WHERE id=?", (board["id"],))
             db.execute("UPDATE proposals SET status='superseded' WHERE room_id=? AND status='pending'", (rid,))
-            source = db.execute("SELECT max(id) FROM events WHERE room_id=? AND kind='user'", (rid,)).fetchone()[0]
+            source = late(db, rid, 0)
             if not source:
                 raise ApiError(409, "请先输入题目")
             self.s.reset_plan(db, rid)
@@ -3976,9 +4045,12 @@ class Framework:
                 view["events"] = history_previews(view["events"], view["runs"])
             # Addenda and deferred questions can be reclassified after insertion.
             # Native decisions also expire without changing the original event id.
-            updates = [event_data(e, self.native_approvals) for e in db.execute(
+            updates = [event_data(e, self.native_approvals, db=db) for e in db.execute(
                 "SELECT * FROM events WHERE room_id=? AND id<=? AND visibility!='private' "
-                "AND event_type IN ('native_approval','question_deferred','proposal_addendum') ORDER BY id", (rid, after)
+                "AND event_type IN ('native_approval','question_deferred','proposal_addendum') "
+                "UNION ALL SELECT * FROM events WHERE room_id=? AND id<=? AND visibility!='private' "
+                "AND event_type IN ('user_interjection','workflow_seat_note') AND superseded_by>? ORDER BY id",
+                (rid, after, rid, after, after)
             )] if after else []
             return dict(view, after=after, updates=updates, history_before=history_before, compact=compact,
                         cursor=cursor, **trigger_presets.summary(db, rid),
@@ -4037,6 +4109,8 @@ class Framework:
                 return 200, self.input(db, room, data)
             if method == "GET" and tail == ["stage-actions"]:
                 return 200, self.stage_options(db, room)
+            if method == "POST" and len(tail) == 3 and tail[0] == "events" and tail[2] == "withdraw":
+                return 200, self.withdraw_supplement(db, room, event_cursor(tail[1]), data)
             if flow := self.s.workflows.active(db, rid):
                 if method == "POST" and tail == ["messages"]:
                     if not data.get("targets") and str(data.get("text", "")).strip() in ("停止", "暂停"):

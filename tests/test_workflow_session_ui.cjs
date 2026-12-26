@@ -137,7 +137,7 @@ test('only the current returned review offers its server-supplied destinations i
     assert.match(html, /data-review-command="重新讨论" data-review-run="284">重新讨论</);
     assert.equal(runActions(review).retry, false);
     state.chatData.chat = {phase:'frontend', review_decision:null};
-    assert.equal(pendingSupplementLabel(state.chatData.chat.review_decision), '已收到，待带入下一次请求');
+    assert.equal(pendingSupplementLabel(state.chatData.chat.review_decision), '补充已保存，待带入下一次请求');
     assert.equal(reviewDecisionButtonsHtml(runActions(review).reviewDecision), '');
     const authFailure = {...review, id:285, review_action_required:0};
     state.chatData.chat = {phase:'paused', review_decision:null};

@@ -18,7 +18,7 @@ FILES = (".gitattributes", ".gitignore", ".runtime/package.json", ".runtime/pack
          "AGENT.md", "AGENTS.md", "LICENSE", "README.md", "GUIDE.md", "docx/AGENTS.md", "main.py",
          "workbench", "workbench.cmd", "native/discussion/.agents/agents/workbench-discussion.md")
 TYPES = {"backend": {".py", ".mjs"}, "web": {".js", ".html", ".css"},
-         "tests": {".py", ".cjs"}, "assets": {".png", ".gif", ".svg", ".webp"}}
+         "tests": {".py", ".cjs"}, "assets": {".png", ".jpg", ".gif", ".svg", ".webp"}}
 
 
 def runtime(launcher):

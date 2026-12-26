@@ -1825,6 +1825,9 @@ button.meta-tag:hover {
   font-size: 12px;
 }
 .running-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.supplement-item { display: flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap; overflow-wrap: anywhere; }
+.supplement-item .mono { font-weight: 600; color: var(--gemini); }
+.supplement-body { flex-basis: 100%; white-space: pre-wrap; }
 .running-bar .wait-reason { flex: 1 1 360px; }
 .wait-reason {
   min-width: 0;

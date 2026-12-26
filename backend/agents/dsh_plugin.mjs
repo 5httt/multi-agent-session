@@ -1,7 +1,9 @@
 // This plugin runs inside the selected dsh installation, with its own providers and history.
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
@@ -26,26 +28,72 @@ function text(message) {
   return (message?.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('');
 }
 
+// The desktop and headless profiles share a home, but not their provider rows.
+// Only register missing routes in this process. Never apply the whole desktop patch.
+function desktopModels(ctx, resolver, request) {
+  const saved = new Map();
+  const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh');
+  let rows;
+  try {
+    const yaml = readFileSync(join(home, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8');
+    rows = resolver('yaml').parse(yaml, {logLevel: 'silent'});
+  } catch {
+    return saved; // An independent CLI may not have a readable desktop profile.
+  }
+  if (!Array.isArray(rows)) return saved;
+  const settings = id => rows.find(row => row?.id === id && !row.disabled)?.config;
+  const native = new Set(ctx.llm.listProviders().map(p => p.id));
+  const registry = ctx.get('piAiProviders');
+  for (const [id, profile] of Object.entries(settings('llm-pi-ai')?.providers ?? {})) {
+    if (!registry || native.has(id) || (!request.catalog && request.model?.split('/', 1)[0] !== id)) continue;
+    try {
+      registry.register(id, profile);
+      if (Array.isArray(profile.models)) saved.set(id, profile.models);
+    } catch { /* One invalid profile must not hide the other routes. */ }
+  }
+  const official = settings('llm-deepseek');
+  if (Array.isArray(official?.models) && !official.baseURL && !official.apiKeyEnv) {
+    saved.set('deepseek-official', official.models);
+  }
+  const selected = settings('agent-default-model');
+  if (selected?.model && !saved.has(selected.provider) &&
+      (selected.provider === 'deepseek-account' || (selected.provider === 'deepseek-official' && !official))) {
+    saved.set(selected.provider, [{id: selected.model}]);
+  }
+  return saved;
+}
+
 async function run(ctx) {
   await ctx.get('loader')?.await();
   const request = await receive();
+  const resolver = createRequire(realpathSync(process.argv[1]));
+  const saved = desktopModels(ctx, resolver, request);
   if (request.catalog) {
     const models = [];
     for (const provider of ctx.llm.listProviders()) {
-      for (const model of await ctx.llm.listModels(provider.id)) {
+      let listed;
+      try {
+        listed = await ctx.llm.listModels(provider.id);
+      } catch { /* Keep independently configured routes when discovery fails. */ }
+      const local = !listed?.length;
+      for (const model of local ? saved.get(provider.id) ?? [] : listed) {
+        if (typeof model?.id !== 'string' || !model.id) continue;
         let efforts = [];
-        try {
-          const info = await ctx.llm.resolveModelInfo(provider.id, model.id);
-          efforts = info.reasoning?.efforts?.map(level => level.id) ?? [];
-        } catch { /* Some providers publish model names only. */ }
-        models.push({id: provider.id + '/' + model.id, name: model.name, provider: provider.name || provider.id, efforts});
+        if (!local) {
+          try {
+            const info = await ctx.llm.resolveModelInfo(provider.id, model.id);
+            efforts = info.reasoning?.efforts?.map(level => level.id) ?? [];
+          } catch { /* Some providers publish model names only. */ }
+        }
+        const name = typeof model.name === 'string' && model.name ? model.name : model.id;
+        models.push({id: provider.id + '/' + model.id, name: local ? name + '（桌面配置，待验证）' : name,
+                     provider: provider.name || provider.id, efforts});
       }
     }
     send('catalog', {models});
     return;
   }
 
-  const resolver = createRequire(realpathSync(process.argv[1]));
   const load = id => import(pathToFileURL(resolver.resolve('@deepseek-ai/' + id)).href);
   const {installModelSelection} = await load('dsh-agent');
   const {createUserMessage} = await load('dsh-llm');

@@ -332,6 +332,13 @@ export const api = {
     request(`/api/chats/${enc(cid)}/view${qs({ after, limit, before, include, compact:limit || before ? 1 : undefined })}`),
   runActivity: (cid, runId) => request(`/api/chats/${enc(cid)}/runs/${enc(runId)}/activity`),
   postMessage: (cid, payload) => sendMessage(`/api/chats/${enc(cid)}/messages`, payload, true),
+  async withdrawSupplement(cid, seq, workflowId) {
+    const result = await request(`/api/chats/${enc(cid)}/events/${enc(seq)}/withdraw`, {
+      method:'POST', body:workflowId ? {workflow_run_id:workflowId} : {},
+    });
+    if (!result?.ok || result.seq !== seq || !result.withdrawn) throw new Error('服务未确认撤回，请刷新后核对');
+    return result;
+  },
 
   // Discussion & Execution
   getDiscussion: (cid) => request(`/api/chats/${enc(cid)}/discussion`),

@@ -182,6 +182,24 @@ module.exports = async (page, cfg, shot) => {
     return view.stage_actions.wait_reason?.code === 'human_confirmation';
   }, basic);
   assert.ok(messages.at(-1).continuation);
+  // A note waiting at a human gate can be withdrawn without resuming or deleting it.
+  const note = await page.evaluate(async id => (await import('/js/api.js')).api.postMessage(id,
+    {text:'撤回这条待投递的补充',client_request_id:'withdraw-at-gate'}), basic);
+  const withdraw = `[data-withdraw-supplement="${note.seq}"]`;
+  await page.click('#running-bar ' + withdraw);
+  assert.match(await page.innerText('#confirm-message'), /已发出的请求会继续执行/);
+  await page.click('#action-confirm [value="cancel"]');
+  await page.click('#timeline ' + withdraw);
+  await page.click('#confirm-submit');
+  const original = page.locator('#message-' + note.seq);
+  await original.getByText('已撤回', {exact:true}).waitFor();
+  await page.locator(`.handoff-pill a[data-ref="${note.seq}"]`).filter({hasText:'#' + note.seq}).first().waitFor();
+  assert.equal(await page.locator(withdraw).count(), 0);
+  await page.reload();
+  await original.getByText('已撤回', {exact:true}).waitFor();
+  const retained = await page.evaluate(async id => (await import('/js/api.js')).api.chatView(id), basic);
+  assert.equal(retained.stage_actions.wait_reason.code, 'human_confirmation');
+  assert.ok(retained.events.some(e => e.id === note.seq && e.withdrawn));
   for (const resumeWithMessage of [false, true]) {
     await page.click('[data-new-chat="' + cfg.pid + '"]');
     await page.waitForFunction(() => document.querySelector('#crumb-chat').textContent === '新题目' &&

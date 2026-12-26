@@ -139,6 +139,11 @@ def keep_latest(db, rid, floor):
         db.executemany("UPDATE events SET superseded_by=? WHERE id=? AND superseded_by IS NULL", updates)
 
 
+def is_withdrawal(db, marker):
+    return bool(db.execute("SELECT 1 FROM events WHERE id=? AND event_type='supplement_withdrawn'",
+                           (marker,)).fetchone())
+
+
 def bind_workflow_owner(db, flow, seq):
     """Pin a late requirement to the executing block before the next block is queued."""
     entry = db.execute("SELECT task_id,node_id FROM workflow_entries WHERE id=?",
@@ -158,14 +163,23 @@ def bind_workflow_owner(db, flow, seq):
 
 def _receipts(db, rid, floor, wid):
     result = {}
+    # An explicit restart keeps the original requirements. Keep their successful
+    # receipts too, but never borrow a receipt from an unrelated room or run.
     for r in db.execute(
+        "WITH RECURSIVE chain(id) AS (SELECT ? UNION ALL "
+        "SELECT json_extract(f.snapshot,'$.start_request.restart_from') FROM chain "
+        "JOIN workflow_runs f ON f.id=chain.id WHERE f.room_id=? "
+        "AND json_extract(f.snapshot,'$.start_request.restart_from')<f.id) "
         "SELECT r.id,coalesce(r.participant_id,r.actor) seat,r.role,r.status,r.marker,w.node_id,j.value mid,"
+        "w.workflow_run_id IS NOT ? previous,"
         "json_extract(r.params,'$._original_seat') original FROM runs r "
         "LEFT JOIN workflow_entries w ON w.id=r.workflow_entry_id JOIN json_each(r.supplement_ids) j "
         "WHERE r.room_id=? AND r.invoked_ms IS NOT NULL AND r.visibility!='private' AND j.value>? "
-        "AND w.workflow_run_id IS ? AND r.role IN ('backend','frontend','single','worktree','review') "
+        "AND (w.workflow_run_id IS ? OR (w.workflow_run_id IN (SELECT id FROM chain) "
+        "AND r.status IN ('completed','succeeded') AND coalesce(r.marker,'') NOT IN ('invalid_result','stale_review'))) "
+        "AND r.role IN ('backend','frontend','single','worktree','review') "
         "AND coalesce(json_extract(r.params,'$._side_assignment'),0)=0 "
-        "ORDER BY r.id", (rid, floor, wid)
+        "ORDER BY r.id", (wid, rid, wid, rid, floor, wid)
     ):
         result.setdefault(r["mid"], []).append(r)
     return result
@@ -174,7 +188,8 @@ def _receipts(db, rid, floor, wid):
 def _report(db, rid, floor, wid=None, nodes=None, *, paused=False):
     notes = db.execute(
         "SELECT e.id,e.text,e.owner_run_id,e.targets,e.superseded_by,r.actor,r.role,r.source_id,w.node_id,w.members,"
-        "r.advance_id FROM events e LEFT JOIN runs r ON r.id=e.owner_run_id "
+        "r.advance_id,s.event_type='supplement_withdrawn' withdrawn "
+        "FROM events e LEFT JOIN runs r ON r.id=e.owner_run_id LEFT JOIN events s ON s.id=e.superseded_by "
         "LEFT JOIN workflow_entries w ON w.id=r.workflow_entry_id "
         "WHERE e.room_id=? AND e.id>? AND e.visibility!='private' AND "
         "e.event_type IN ('user_interjection','workflow_seat_note') AND (? IS NOT NULL OR e.event_type='user_interjection') "
@@ -191,21 +206,32 @@ def _report(db, rid, floor, wid=None, nodes=None, *, paused=False):
                 targets = (json.loads(item["members"]) if wid else
                            [r[0] for r in db.execute("SELECT DISTINCT actor FROM runs WHERE room_id=? "
                             "AND role='worktree' AND source_id=?", (rid, item["source_id"]))])
-        recipients = {}
+        recipients, context = {}, {}
         received = set()
+        target_name = (nodes or {}).get(item["node_id"], {}).get("name")
         for r in attempts.get(item["id"], []):
             status = ("failed" if r["marker"] in ("invalid_result", "stale_review") else
                       "replied" if r["status"] in ("completed", "succeeded") else
                       "included" if r["status"] in ("running", "stopping", "waiting_user") else "failed")
             seat = r["seat"]
             responsible = not item["role"] or (item["role"] == r["role"] and item["node_id"] == r["node_id"])
-            # A seat can occupy more than one block. Its review acknowledgement
-            # must not supersede a pending write on the same native session.
-            if not responsible and seat in targets and not item["advance_id"]:
-                continue
-            recipients[seat] = dict(seat=seat, run_id=r["id"], status=status)
+            # A discussion/review can carry the note as context even when the
+            # very same seat still owes a turn in the implementation block.
+            receipt = dict(seat=seat, run_id=r["id"], status=status)
+            node_name = (nodes or {}).get(r["node_id"], {}).get("name")
+            if node_name:
+                receipt["node_name"] = node_name
             if status == "failed":
-                recipients[seat]["run_status"] = r["status"]
+                receipt["run_status"] = r["status"]
+            if not responsible and not item["advance_id"]:
+                if not r["previous"]:
+                    context[seat] = dict(receipt, context_only=True)
+                continue
+            if r["previous"]:
+                receipt["previous"] = True
+            if status != "failed" or seat not in received:
+                recipients[seat] = receipt
+            if status == "failed":
                 continue
             if item["advance_id"] and r["id"] > item["owner_run_id"]:
                 # An explicit skip hands the outstanding notes to the selected successor.
@@ -215,19 +241,44 @@ def _report(db, rid, floor, wid=None, nodes=None, *, paused=False):
                 if item["actor"] and r["original"]:
                     received.add(r["original"])
         missing = [pid for pid in targets if pid not in received]
-        if item["superseded_by"] is not None or item["id"] in retired:
-            deliveries.append(dict(id=item["id"], targets=targets, recipients=list(recipients.values()), superseded=True))
+        delivery = dict(id=item["id"], targets=targets, target_name=target_name)
+        deliveries.append(delivery)
+        if not item["withdrawn"] and (item["superseded_by"] is not None or item["id"] in retired):
+            delivery.update(recipients=[*context.values(), *recipients.values()], superseded=True)
             continue
         for seat in missing:
-            recipients.setdefault(seat, dict(seat=seat, status="pending"))
-        deliveries.append(dict(id=item["id"], targets=targets, recipients=list(recipients.values())))
+            recipients.setdefault(seat, dict(seat=seat, status="withdrawn" if item["withdrawn"] else "pending"))
+        delivery["recipients"] = [*context.values(), *recipients.values()]
+        if item["withdrawn"]:
+            delivery["withdrawn"] = True
+            continue
         if missing or not targets and not received:
             nid = item["node_id"]
             if nodes and not nid and missing:
                 nid = next((k for k, n in nodes.items() if missing[0] in n.get("agents", ())), None)
             pending.append(dict(id=item["id"], text=item["text"], owner_run_id=item["owner_run_id"],
-                                targets=missing, node_id=nid))
+                                targets=missing, node_id=nid, node_name=(nodes or {}).get(nid, {}).get("name")))
     return dict(pending_supplements=pending, supplement_deliveries=deliveries)
+
+
+def mark_sending(db, item, run_ids, nodes):
+    """Show the actual in-flight step without turning it into an acknowledged receipt."""
+    for row in db.execute(
+        "SELECT r.id,coalesce(r.participant_id,r.actor) seat,w.node_id, "
+        "o.id IS NOT NULL AND o.advance_id IS NULL AND (o.role!=r.role OR ow.node_id IS NOT w.node_id) reference "
+        "FROM runs r JOIN events e ON e.room_id=r.room_id AND e.id=? "
+        "LEFT JOIN runs o ON o.id=e.owner_run_id LEFT JOIN workflow_entries ow ON ow.id=o.workflow_entry_id "
+        "LEFT JOIN workflow_entries w ON w.id=r.workflow_entry_id "
+        "WHERE r.id IN (SELECT value FROM json_each(?)) AND r.visibility!='private' ORDER BY r.id",
+        (item["id"], json.dumps(sorted(run_ids)))
+    ):
+        reference = bool(row["reference"])
+        seat = row["seat"]
+        recipients = item["recipients"]
+        recipients[:] = [r for r in recipients if r["seat"] != seat or r.get("previous")
+                         or bool(r.get("context_only")) != reference or r["status"] not in ("pending", "failed")]
+        recipients.append(dict(seat=seat, run_id=row["id"], status="sending", context_only=reference,
+                               node_name=nodes.get(row["node_id"], {}).get("name")))
 
 
 def stage_report(db, room):

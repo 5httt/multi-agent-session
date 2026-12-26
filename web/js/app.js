@@ -92,10 +92,10 @@ import {
   chatTimelineEvents,
   nativeApprovalHtml,
   parseToolEvent,
-  pendingSupplementLabel,
   supplementDeliveryIndex,
   supplementRecipients,
   supplementReceiptBadges,
+  supplementWithdrawalButton,
   reviewDecisionButtonsHtml,
   showPausedRunControls,
   runActions,
@@ -1129,6 +1129,20 @@ async function selectProject(pid, cid = null, prepared = null) {
 }
 
 // ==================== WORKSPACE TOPBAR, ARENA STRIP & COMPOSER TARGETS ====================
+function pendingSupplementsHtml(stage, chat, showText = false) {
+  const pending = stage?.pending_supplements;
+  if (!pending?.length) return '';
+  const ledger = stage.supplement_deliveries;
+  const receipts = new Map((ledger || []).map(item => [item.id, item]));
+  const recipients = supplementRecipients(state.chatData.runs, ledger, pending);
+  return pending.map(m => `<div class="supplement-item">
+    <a class="mono" href="#message-${m.id}" data-ref="${m.id}" title="${escapeHtml(m.text)}">#${m.id}</a>
+    ${supplementReceiptBadges(receipts.get(m.id)?.sending ? 'sending' : 'pending', recipients.get(m.id), chat.review_decision)}
+    ${supplementWithdrawalButton(receipts.get(m.id))}
+    ${showText ? `<span class="supplement-body">${escapeHtml(m.text)}</span>` : ''}
+  </div>`).join('');
+}
+
 function renderWorkspaceChrome() {
   renderRulesButton();
   const proj =
@@ -1382,15 +1396,6 @@ function renderWorkspaceChrome() {
       })
       .join('');
     const canResume = paused && stageState.resume_task_id && (pendingSupps.length || reason);
-    const pendingLabel = paused ? '已保存' : pendingSupplementLabel(chat.review_decision);
-    const suppBadges = pendingSupps
-      .slice(-2)
-      .map(
-        (m) =>
-          `<a class="pill stance-refine" href="#message-${m.id}" data-ref="${m.id}" title="${escapeHtml(m.text)}">#${m.id} · ${pendingLabel}</a>`,
-      )
-      .join('');
-    const extraSupp = pendingSupps.length > 2 ? `<span class="pill stance-refine">+${pendingSupps.length - 2} 条待处理</span>` : '';
     const waitKey = reason ? [chat.id, stageState.current_entry_id, reason.code, reason.task_id].join('/') : '';
     const keepOpen = waitKey && runBar.dataset.waitKey === waitKey && runBar.querySelector('.wait-reason details[open]');
     runBar.dataset.waitKey = waitKey;
@@ -1421,7 +1426,7 @@ function renderWorkspaceChrome() {
             </span>`;
           })
           .join('')}
-        ${chat.phase !== 'done' ? suppBadges + extraSupp : ''}
+        ${chat.phase !== 'done' ? pendingSupplementsHtml(stageState, chat) : ''}
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
         ${active.length ? '<button type="button" class="btn btn-secondary btn-xs" data-open-code-view>查看运行 →</button>' : ''}
@@ -1942,7 +1947,7 @@ function renderMessageAttachmentsHtml(event, deliveriesByEvent, deliveryStatus) 
 }
 
 // ==================== SHARED TIMELINE RENDERING ====================
-function buildEventElement(event, runById, contractId, actions, qMeta, deliveriesByEvent, deliveryStatus, recipients) {
+function buildEventElement(event, runById, contractId, actions, qMeta, deliveriesByEvent, deliveryStatus, recipients, withdrawal) {
   if (event.event_type === 'workflow_completed') return completionCard(event);
   const actor = String(event.author_id || event.actor || 'system');
   const tag = event.author_tag || actor;
@@ -2104,8 +2109,9 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
                 }</span>`
               : ''
           }
-          ${isInterject && !deliveryStatus ? '<span class="pill stance-refine">实时补充</span>' : ''}
+          ${isInterject && !deliveryStatus ? '<span class="pill">补充</span>' : ''}
           ${supplementReceiptBadges(deliveryStatus, recipients, state.chatData?.chat?.review_decision)}
+          ${withdrawal}
           ${isNote ? '<span class="pill">旁白材料</span>' : ''}
           ${isReject ? `<span class="pill stance-block">❌ 否认方案 v${event.proposal_version || ''}</span>` : ''}
           ${event.event_type === 'liaison_question'
@@ -2258,7 +2264,7 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
   }
 
   if (event.kind === 'tool' || event.kind === 'progress') {
-    if (event.event_type === 'member_status' || event.event_type === 'supplement_delivered') {
+    if (['member_status', 'supplement_delivered', 'supplement_withdrawn'].includes(event.event_type)) {
       const el = document.createElement('div');
       el.className = 'handoff-divider';
       const text = event.event_type === 'supplement_delivered'
@@ -2323,7 +2329,7 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
   const bodyHtml = isUndelivered
     ? escapeHtml(event.text || '').replace(/#(\d+)/g, '<a href="#message-$1" data-ref="$1">#$1</a>').replace(/\n/g, '<br>')
     : escapeHtml(event.text || '');
-  el.innerHTML = `<div class="system-note-head">${isUndelivered ? '交付提醒 · 未送达补充' : '系统记录'} · ${escapeHtml(time)}</div><div>${bodyHtml}</div>`;
+  el.innerHTML = `<div class="system-note-head">${isUndelivered ? '交付时的未送达记录' : '系统记录'} · ${escapeHtml(time)}</div><div>${bodyHtml}</div>`;
   return el;
 }
 
@@ -2334,7 +2340,7 @@ function isFoldableToolEvent(ev) {
     !['liaison_accepted','liaison_uncertain'].includes(ev.event_type) &&
     ev.event_type !== 'exec_report' &&
     ev.event_type !== 'member_status' &&
-    ev.event_type !== 'supplement_delivered' &&
+    !['supplement_delivered','supplement_withdrawn'].includes(ev.event_type) &&
     ev.event_type !== 'workflow_status'
   ) {
     return true;
@@ -2582,6 +2588,7 @@ function renderTimeline() {
   const ledger = state.stageActions?.supplement_deliveries;
   const deliveryFor = supplementDeliveryIndex(runs, pending, contractId, composerInWorkflow(), ledger);
   const recipients = supplementRecipients(runs, ledger, pending);
+  const withdrawals = new Map((ledger || []).map(item => [item.id, supplementWithdrawalButton(item)]));
   const contactStatus = contactDeliveries(allEvents, runs, contactApprovals);
   const activeRunIds = new Set(getActiveRuns(runs).map((r) => r.id));
 
@@ -2728,6 +2735,7 @@ function renderTimeline() {
       const run = ev.run_id ? runById.get(ev.run_id) : null;
       const actions = ev.kind === 'error' ? runActions(run) : null;
       const deliveryStatus = contactStatus.get(seq) || deliveryFor(ev);
+      const withdrawal = deliveryStatus === 'pending' ? withdrawals.get(seq) || '' : '';
       const nativeApproval = ev.event_type === 'native_approval';
       const qAnswer = answerByQuestion.get(seq) || null;
       const qJoined = ev.event_type === 'agent_question' ? joinedByQuestion.get(Number(seq)) || [] : [];
@@ -2755,6 +2763,7 @@ function renderTimeline() {
         seq === contractId,
         deliveryStatus,
         recipients.get(seq),
+        withdrawal,
         deliveryStatus === 'pending' && Boolean(state.chatData?.chat?.review_decision),
         qStatus,
         qJoined,
@@ -2781,6 +2790,7 @@ function renderTimeline() {
           deliveriesByEvent,
           deliveryStatus,
           recipients.get(seq),
+          withdrawal,
         );
     }
 
@@ -2870,7 +2880,7 @@ function renderDecisionGate() {
     mergeBox.innerHTML = `
       <div class="gate-card undelivered">
         <div class="gate-head">
-          <div class="gate-title">📌 交付时仍有 ${pendingSupps.length} 条未送达补充</div>
+          <div class="gate-title">📌 交付时仍有 ${pendingSupps.length} 条补充待投递</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${Array.from(blocks, ([node, owners]) => !node && owners.size
               ? `<span class="pill stance-refine">${escapeHtml(Array.from(owners).join('、'))} 未分配工作流步骤</span>`
@@ -2888,12 +2898,7 @@ function renderDecisionGate() {
         </div>
         <div class="gate-body" style="font-size:12.5px">
           <div class="gate-addenda-list">
-            ${pendingSupps
-              .map(
-                (m) =>
-                  `<div class="gate-addenda-item"><a class="mono" href="#message-${m.id}" data-ref="${m.id}">#${m.id}</a><span>${escapeHtml(m.text)}</span></div>`,
-              )
-              .join('')}
+            ${pendingSupplementsHtml(state.stageActions, chat, true)}
           </div>
         </div>
       </div>
@@ -3215,8 +3220,33 @@ function renderDecisionGate() {
   };
 }
 
+const withdrawing = new Set();
+async function withdrawSupplement(seq) {
+  const cid = state.activeChatId;
+  const stage = state.stageActions;
+  const note = stage?.pending_supplements?.find(m => m.id === seq);
+  if (!note || withdrawing.has(seq)) return;
+  const scope = [note.node_name, ...(note.targets || []).map(id => '@' + id)].filter(Boolean).join(' · ');
+  const confirmed = await confirmAction(`撤回补充 #${seq}？`,
+    `只撤回${scope ? '「' + scope + '」' : ''}尚未投递的部分。已发出的请求会继续执行，聊天记录和已有回复会保留。`,
+    '撤回待投递部分');
+  if (!confirmed || state.activeChatId !== cid) return;
+  withdrawing.add(seq);
+  try {
+    await api.withdrawSupplement(cid, seq, stage.workflow_run_id);
+    if (state.activeChatId === cid) toast(`已撤回 #${seq} 尚未投递的部分`);
+  } catch (err) {
+    if (state.activeChatId === cid) toast(err.message);
+  } finally {
+    withdrawing.delete(seq);
+    if (state.activeChatId === cid) await refreshChat();
+  }
+}
+
 // ==================== GLOBAL DELEGATED CLICK HANDLERS ====================
 document.addEventListener('click', (e) => {
+  const withdrawal = e.target.closest('button[data-withdraw-supplement]');
+  if (withdrawal) return void withdrawSupplement(Number(withdrawal.dataset.withdrawSupplement));
   const processLink = e.target.closest('button[data-show-run-process]');
   if (processLink) return openCodeRun(Number(processLink.dataset.showRunProcess));
   const settings = e.target.closest('button[data-seat-permissions], button[data-permission-seats]');

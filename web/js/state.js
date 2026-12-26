@@ -517,23 +517,33 @@ export function reviewDecisionButtonsHtml(decision) {
 }
 
 export function pendingSupplementLabel(decision) {
-  return decision ? '补充已保存，等待处理审查意见' : '已收到，待带入下一次请求';
+  return decision ? '补充已保存，等待处理审查意见' : '补充已保存，待带入下一次请求';
 }
 
-export function supplementDeliveryIndex(runs, pending, contractId, workflowActive, ledger = []) {
+export function supplementWithdrawalButton(item) {
+  if (!item?.withdrawable || item.sending || item.withdrawn || item.superseded) return '';
+  return `<button type="button" class="link-btn" data-withdraw-supplement="${escapeHtml(item.id)}"
+    aria-label="撤回 #${escapeHtml(item.id)} 尚未投递的补充" title="只撤回尚未投递的部分，不影响已经发出的请求">撤回</button>`;
+}
+
+export function supplementDeliveryIndex(runs, pending, contractId, workflowActive, ledger) {
   const sent = new Set();
   for (const run of runs) {
     if (run.visibility === 'private' || run.invoked_ms == null) continue;
     for (const id of run.supplement_ids || []) sent.add(id);
   }
   const waiting = new Set(pending.map((message) => message.id));
-  const superseded = new Set(ledger.filter(item => item.superseded).map(item => item.id));
+  const receipts = new Map((ledger || []).map(item => [item.id,item]));
   return (event) => {
     if (!['user_interjection', 'workflow_seat_note'].includes(event.event_type)) return '';
     const id = event.seq || event.id;
-    if (superseded.has(id)) return 'superseded';
-    if (waiting.has(id)) return 'pending';
-    if (sent.has(id)) return 'delivered';
+    const receipt = receipts.get(id);
+    if (event.withdrawn || receipt?.withdrawn) return 'withdrawn';
+    if (receipt?.superseded) return 'superseded';
+    if (waiting.has(id)) return receipt?.sending ? 'sending' : 'pending';
+    if (sent.has(id) || receipt?.recipients?.length) return 'delivered';
+    // A new run must not make all historical notes appear to be pending again.
+    if (ledger) return '';
     return workflowActive || (contractId && id > contractId) ? 'pending' : '';
   };
 }
@@ -557,15 +567,17 @@ export function supplementRecipients(runs, ledger = [], pending = []) {
   }
   const byMessage = new Map(Array.from(seats, ([id, entries]) => [id, Array.from(entries.values())]));
   for (const item of ledger) {
-    byMessage.set(item.id, item.recipients.map(r => ({...r, run_status:r.run_status || runStatus.get(r.run_id)})));
+    byMessage.set(item.id, item.recipients.map(r => ({...r, run_status:r.run_status || runStatus.get(r.run_id),
+      node_name:r.node_name || (r.context_only || r.previous ? '' : item.target_name)})));
   }
-  for (const {id, targets} of pending) {
+  for (const {id, targets, node_name} of pending) {
     const entries = byMessage.get(id) || [];
     for (const entry of entries) {
-      if (entry.status === 'failed') entry.retry = !targets?.length || targets.includes(entry.seat);
+      if (entry.status === 'failed') entry.retry = !entry.context_only && !entry.previous &&
+        (!targets?.length || targets.includes(entry.seat));
     }
     for (const seat of targets || []) {
-      if (!entries.some(r => r.seat === seat)) entries.push({seat, status:'pending'});
+      if (!entries.some(r => r.seat === seat && !r.context_only && !r.previous)) entries.push({seat, status:'pending', node_name});
     }
     byMessage.set(id, entries);
   }
@@ -576,15 +588,22 @@ export function supplementReceiptBadges(deliveryStatus, recipients, decision) {
   if (deliveryStatus === 'superseded') {
     return '<span class="pill" title="重试只带最新一条补充。如需再次发送，请重新输入。">仅保留记录</span>';
   }
-  if (!['pending', 'delivered'].includes(deliveryStatus)) return '';
+  if (!['pending', 'delivered', 'withdrawn', 'sending'].includes(deliveryStatus)) return '';
+  const sending = deliveryStatus === 'sending';
+  const sendingBadge = '<span class="pill stance-propose">发送中，等待回执</span>';
+  const withdrawn = deliveryStatus === 'withdrawn';
   if (!recipients?.length) {
+    if (withdrawn) return '<span class="pill">已撤回</span>';
+    if (sending) return sendingBadge;
     return deliveryStatus === 'pending'
       ? `<span class="pill stance-refine">${pendingSupplementLabel(decision)}</span>`
       : '<span class="pill stance-propose">已加入请求</span>';
   }
-  return recipients.map(({seat, status, run_id, run_status, retry}) => {
-    let label = {pending:'等待投递', included:'已加入请求', replied:'已回复'}[status];
-    let cls = status === 'pending' ? 'stance-refine' : status === 'replied' ? 'stance-agree' : 'stance-propose';
+  const badges = recipients.map(({seat, status, run_id, run_status, retry, node_name, context_only, previous}) => {
+    if (withdrawn && status === 'pending') status = 'withdrawn';
+    let label = {pending:'等待投递', sending:'发送中', included:'已加入请求', replied:'已回复', withdrawn:'已撤回'}[status];
+    let cls = status === 'withdrawn' ? '' : status === 'pending' ? 'stance-refine' : status === 'replied' ? 'stance-agree' : 'stance-propose';
+    if (context_only) cls = 'stance-propose';
     if (status === 'failed') {
       const resend = deliveryStatus === 'pending' && retry !== false;
       const interrupted = ['interrupted', 'cancelled'].includes(run_status);
@@ -594,9 +613,21 @@ export function supplementReceiptBadges(deliveryStatus, recipients, decision) {
       if (resend) label += '，待重送';
       cls = interrupted || resend ? 'stance-refine' : 'stance-block';
     }
-    const title = run_id ? '派发 #' + run_id : '等待该席位的下一次请求';
-    return `<span class="pill ${cls}" title="${escapeHtml(title)}">@${escapeHtml(seat)} · ${escapeHtml(label)}</span>`;
+    const title = status === 'withdrawn' ? '不会再自动投递，已经发出的请求不受影响'
+      : status === 'sending' ? '正在发送，等待客户端回执'
+      : run_id ? '派发 #' + run_id + (context_only ? ' · 仅作为这一步的参考资料' : '') + ' · 投递记录无法确认是否逐条阅读'
+      : '等待该席位的下一次请求';
+    const scope = [previous && '上次运行', node_name, context_only && '仅供参考', label].filter(Boolean).join(' · ');
+    return `<span class="pill ${cls}" title="${escapeHtml(title)}">@${escapeHtml(seat)} · ${escapeHtml(scope)}</span>`;
   }).join('');
+  if (sending && !recipients.some(r => r.status === 'sending')) return badges + sendingBadge;
+  if (withdrawn && !recipients.some(r => ['pending','withdrawn'].includes(r.status))) {
+    return badges + '<span class="pill">已撤回后续投递</span>';
+  }
+  if (deliveryStatus === 'pending' && recipients.every(r => r.context_only || r.previous)) {
+    return badges + `<span class="pill stance-refine">${pendingSupplementLabel(decision)}</span>`;
+  }
+  return badges;
 }
 
 export function attachmentReceiptBadges(deliveries, deliveryStatus) {
@@ -604,7 +635,7 @@ export function attachmentReceiptBadges(deliveries, deliveryStatus) {
   for (const d of deliveries) {
     if (!bySeat.has(d.participant_id)) bySeat.set(d.participant_id, []);
     let [label, cls] = DELIVERY_STATUS_META[d.status] || [d.status, ''];
-    if (d.status === 'pending' && deliveryStatus === 'superseded') label = '未发送';
+    if (d.status === 'pending' && ['superseded','withdrawn'].includes(deliveryStatus)) label = '未发送';
     if (d.status === 'referenced') label = '已附资料编号';
     if (d.status === 'failed') label = '引用失败';
     const interrupted = ['interrupted', 'cancelled'].includes(d.run_status);
