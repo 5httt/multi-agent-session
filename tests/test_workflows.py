@@ -101,17 +101,20 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         def discuss(actor, role, prompt, native, *args, **kw):
             number = len(self.calls) + 1
             self.calls.append(prompt)
-            version = (number - 1) // 3 + 1
-            vote = dict(outcome="agree", proposal_version=version)
+            vote = dict(outcome="agree")
             if number == 2:
-                vote.update(outcome="refine", proposal="revised version")
+                vote.update(outcome="refine", proposal="revised version", proposal_version=3)
             return f"statement-{number}\n[[WORKFLOW_RESULT {json.dumps(vote)}]]", native or str(uuid.uuid4())
         self.service.runner = discuss
-        self.done(self.start())
+        entry, = self.done(self.start())["entries"]
+        self.assertEqual((entry["proposal_version"], entry["corrections"]), (2, 0))
+        self.assertEqual([vote["proposal_version"] for vote in entry["votes"]], [2, 2, 2])
         self.assertEqual(len(self.calls), 6)
         for i, (prompt, expected) in enumerate(zip(self.calls, [[], [1], [1,2], [2,3], [3,4], [4,5]])):
+            self.assertNotIn("proposal_version", prompt)
             self.assertEqual([n for n in range(1,7) if f"statement-{n}" in prompt], expected)
             self.assertEqual(prompt.count("initial brief"), int(i < 3))
+            self.assertEqual(prompt.count("本块讨论席位 @gemini、@gpt、@claude"), int(i < 3))
             self.assertEqual(prompt.count("只补充新证据或修订"), int(i < 3))
             if i >= 3:
                 self.assertIn("无实质分歧用 agree", prompt)
@@ -120,6 +123,89 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertNotIn("revised version", self.calls[4])
         self.assertIn("revised version", self.calls[2])
         self.assertIn("revised version", self.calls[3])
+
+    def test_discussion_seats_share_a_card_without_global_roles_or_graph_changes(self):
+        self.use_http()
+        self.api("PATCH", "/api/agents/gpt", {"role_prompt": "建构者全局指引"})
+        self.api("PATCH", "/api/agents/gemini", {"role_prompt": "审视者全局指引"})
+        self.api("POST", "/participants", {"id": "pi-2", "agent_id": "claude", "role_in_chat": "核对边界"})
+        seats = ["gemini", "gpt", "pi-2"]
+        self.save(dict(nodes=[dict(id="start", kind="start"), dict(id="end", kind="end"),
+                              dict(id="talk", module="discussion", agents=seats, task="只讨论验收条件")],
+                       edges=[dict(id="a", source="start", outcome="next", target="talk"),
+                              dict(id="b", source="talk", outcome="consensus", target="end")]))
+        draft = self.api("GET", "/workflow")
+        def discuss(actor, role, prompt, native, *args, **kw):
+            self.calls.append(prompt)
+            return self.result("agree"), native or str(uuid.uuid4())
+        self.service.runner = discuss
+        state = self.done(self.start())
+        self.assertEqual(state["entries"][0]["members"], seats)
+        self.assertEqual(self.api("GET", "/workflow")["graph"], draft["graph"])
+        self.assertFalse(state["nodes"]["talk"].get("agent_overrides"))
+        with self.service.tx() as db:
+            cards = [json.loads(r[0])["stage_role_card"] for r in db.execute(
+                "SELECT effective_params FROM runs WHERE workflow_entry_id=? ORDER BY id", (state["entries"][0]["id"],))]
+        self.assertEqual(len(set(cards)), 1)
+        self.assertIn("本块讨论席位 @gemini、@gpt、@pi-2", cards[0])
+        self.assertIn("验收条件", cards[0])
+        self.assertIn("反例", cards[0])
+        for seat, prompt in zip(seats, self.calls):
+            self.assertIn(f"本块 @{seat} 的阶段角色卡", prompt)
+            self.assertEqual(prompt.count(cards[0]), 1)
+        self.assertIn("审视者全局指引", self.calls[0])
+        self.assertIn("建构者全局指引", self.calls[1])
+        self.assertNotIn("全局指引", self.calls[2])
+        self.assertIn("核对边界", self.calls[2])
+
+    def test_clearing_a_live_role_restores_the_block_default_on_the_same_session(self):
+        self.save(dict(nodes=[dict(id="start", kind="start"), dict(id="end", kind="end"),
+                              dict(id="talk", module="discussion", agents=["gpt"],
+                                   agent_overrides={"gpt": {"role_card": "核对附件样例"}})],
+                       edges=[dict(id="a", source="start", outcome="next", target="talk"),
+                              dict(id="b", source="talk", outcome="consensus", target="end")]))
+        def discuss(actor, role, prompt, native, *args, **kw):
+            self.calls.append((prompt, native))
+            if len(self.calls) == 1:
+                return self.result("refine", proposal="约定空文件处理方式"), str(uuid.uuid4())
+            if len(self.calls) == 2:
+                raise RuntimeError("暂停修改本席角色卡")
+            return self.result("agree"), native
+        self.service.runner = discuss
+        run = self.start()
+        self.done(run, "waiting_human")
+        self.api("PUT", f"/workflow/runs/{run['id']}/role-card", dict(node_id="talk", seat_id="gpt", role_card=""))
+        self.act(run, "resume")
+        self.done(run)
+        initial, paused, resumed = self.calls
+        self.assertTrue(paused[1])
+        self.assertEqual(paused[1], resumed[1])
+        self.assertIn("核对附件样例", initial[0])
+        self.assertNotIn("本块只有你一个讨论席位", initial[0])
+        self.assertNotIn("核对附件样例", resumed[0])
+        self.assertIn("本块只有你一个讨论席位", resumed[0])
+
+    def test_stale_discussion_dispatch_cannot_vote_for_a_newer_round(self):
+        self.save(dict(nodes=[dict(id="start", kind="start"), dict(id="end", kind="end"),
+                              dict(id="talk", module="discussion", agents=["gpt"])],
+                       edges=[dict(id="a", source="start", outcome="next", target="talk"),
+                              dict(id="b", source="talk", outcome="consensus", target="end")]))
+        def delayed(actor, role, prompt, *args, **kw):
+            self.calls.append(prompt)
+            if len(self.calls) == 1:
+                with self.service.tx() as db:
+                    db.execute("UPDATE workflow_entries SET proposal_version=2,round_no=2 WHERE node_id='talk'")
+            return self.result("agree", proposal_version=2), str(uuid.uuid4())
+        self.service.runner = delayed
+        run = self.start()
+        self.wait(lambda _: self.state(run)["status"] != "running")
+        held = self.state(run)
+        self.assertEqual(held["status"], "waiting_human")
+        self.assertEqual(held["entries"][0]["votes"], [])
+        self.assertEqual(len(self.calls), 1)
+        self.act(run, "resume")
+        entry, = self.done(run)["entries"]
+        self.assertEqual(entry["votes"][0]["proposal_version"], 2)
 
     def test_final_revision_reaches_new_writer_without_replaying_to_an_existing_seat(self):
         value = graph()
@@ -193,6 +279,8 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
             self.assertNotIn("上次审查执行结果", prompt)
         self.assertIn("additional acceptance criterion", self.calls[4])
         self.assertIn("verify edge cases", self.calls[4])
+        self.assertNotIn("本块讨论席位", self.calls[4])
+        self.assertNotIn("本块讨论席位", self.calls[5])
         for text in ("peer-note-1", "peer-note-3", "original brief", "additional acceptance criterion", "current draft"):
             self.assertEqual(self.calls[5].count(text), 1, text)
 
@@ -1236,7 +1324,7 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
 
     def test_review_peers_get_the_verdict_without_a_dump_of_completed_tools(self):
         value = graph()
-        value["nodes"][2]["agents"] = ["gemini", "claude"]
+        value["nodes"][2].update(agents=["gemini", "claude"], route_agent="claude")
         self.save(value)
         def runner(actor, role, prompt, native, cwd, notify, cancel, **kw):
             if actor == "gemini":

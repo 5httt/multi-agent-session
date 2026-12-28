@@ -90,7 +90,7 @@ def module_body(raw):
     for key in ("builtin", "customized", "updated_at"):
         body.pop(key, None)
     fields(body, ("name", "mode", "agents", "prompt", "task", "default_task", "outputs", "output_labels",
-                  "output_conditions", "route_policy", "route_agent",
+                  "output_conditions", "route_policy", "route_agent", "merge_agent",
                   "pause_outputs", "max_rounds", "permissions", "parameters", "exclude_previous_writer", "agent_overrides"))
     body["name"] = text(body.get("name"), "步骤名称", 60, required=True)
     mode = body.setdefault("mode", "single")
@@ -116,6 +116,8 @@ def module_body(raw):
         raise ApiError(400, str(exc)) from None
     if mode == "human" and body["agents"] or mode == "single" and len(body["agents"]) > 1:
         raise ApiError(400, "人工节点不能绑定 Agent，single 节点最多一位主执行者")
+    if body.get("merge_agent") is not None and (mode != "worktree" or body["merge_agent"] not in body["agents"]):
+        raise ApiError(400, "合并负责人须为并行步骤的执行席位")
     limit = body.get("max_rounds")
     if limit is not None and (type(limit) is not int or not 1 <= limit <= 100):
         raise ApiError(400, "max_rounds 必须为 1 到 100 的整数，或用 null 表示不限轮次")
@@ -252,6 +254,9 @@ class WorkflowAssets:
                 if not isinstance(agents, list) or any(not isinstance(pid, str) for pid in agents):
                     raise ApiError(400, "节点 agents 必须是席位 ID 列表")
                 node["agents"] = [pid for pid in agents if pid in valid]
+                merger = node.get("merge_agent", module.get("merge_agent"))
+                if merger is not None and merger not in node["agents"]:
+                    node["merge_agent"] = None
                 if "agent_overrides" in node or "agent_overrides" in module:
                     overrides = node.get("agent_overrides", module.get("agent_overrides", {}))
                     if not isinstance(overrides, dict):

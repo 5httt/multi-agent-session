@@ -3,7 +3,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { state, toast } = require('../web/js/state.js');
 const { api } = require('../web/js/api.js');
-const { resetWorkflowForChat, loadWorkflowForChat, codeWorkflowOverview, initWorkflowCanvas, refreshWorkflowRun } = require('../web/js/workflow_canvas.js');
+const { resetWorkflowForChat, loadWorkflowForChat, codeWorkflowOverview, initWorkflowCanvas, refreshWorkflowRun,
+  openWorkflowMergeReview, submitWorkflowAction, mergeCountdownHtml, workflowPlaybackHtml } = require('../web/js/workflow_canvas.js');
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function sample(name, revision = 3) {
@@ -17,17 +18,20 @@ function editor(t, methods = {}) {
   const node = { dataset: { wfNode: 'work' } };
   const template = { dataset: { wfEmptyApply: 'starter' } };
   const agent = { dataset: { wfiJoinAgent: 'gpt' } };
+  const removed = { dataset: { wfiRemoveMissing: 'workbuddy' } };
   const listeners = {};
   const root = {
-    querySelectorAll: selector => ({ '[data-wf-node]': [node], '[data-wf-empty-apply]': [template], '[data-wfi-join-agent]': [agent] }[selector] || []),
+    querySelectorAll: selector => ({ '[data-wf-node]': [node], '[data-wf-empty-apply]': [template], '[data-wfi-join-agent]': [agent],
+      '[data-wfi-remove-missing]': [removed] }[selector] || []),
     querySelector(selector) {
       if (selector === '#wf-inspector') return this;
-      return ['#wfi-task', '#wf-btn-save', '#wf-btn-apply', '#wf-btn-start', '#wf-btn-new', '#wf-btn-reload', '#wfi-add-chat-seat'].includes(selector)
+      return ['#wfi-task', '#wfi-merge-agent', '#wf-btn-save', '#wf-btn-apply', '#wf-btn-start', '#wf-btn-new', '#wf-btn-reload', '#wfi-add-chat-seat'].includes(selector)
         ? { addEventListener: (_, handle) => { listeners[selector] = handle; } } : null;
     },
   };
   const toastBox = {}, badge = {}, backdrop = {}, cancel = {};
-  const fields = { '#wfs-form': {}, '#wfs-err': {}, '#wfs-submit': {}, '#wfs-ref-mode': {}, '#wfs-input': { value: '' } };
+  const fields = { '#wfs-form': {}, '#wfs-err': {}, '#wfs-submit': {}, '#wfs-ref-mode': {}, '#wfs-input': { value: '' },
+    '#wf-merge-confirm': {}, '#wf-merge-error': {}, '#wf-merge-hold': {}, '#wf-merge-form': { isConnected: true } };
   const dialog = {
     querySelector: selector => fields[selector] || null,
     querySelectorAll: selector => selector === '[data-close-modal]' ? [cancel] : [],
@@ -58,9 +62,10 @@ function editor(t, methods = {}) {
   for (const [method, fn] of Object.entries(mocks)) t.mock.method(api, method, fn);
   state.workspaceMode = 'workflow';
   return {
-    requests, root, template, agent, badge, dialog, fields,
+    requests, root, template, agent, removed, badge, dialog, fields,
     cancel: () => cancel.onclick(),
     submit: () => fields['#wfs-form'].onsubmit({ preventDefault() {} }),
+    mergeAgent: value => listeners['#wfi-merge-agent']({currentTarget:{value}}),
     addAnother: () => listeners['#wfi-add-chat-seat'](),
     async select(cid) {
       state.activeChatId = cid;
@@ -172,6 +177,280 @@ test('first one-off run has no saved version and setting a default does not repl
   assert.equal(actions[0].action, 'apply_draft');
   assert.equal(actions[0].run_revision, 0);
   assert.equal(actions[0].revision, 1);
+});
+
+test('已移出的工作树失败只作历史记录，当前两席完成后提示合并', async t => {
+  const members = ['gpt','gemini'];
+  const run = {id:5,current_entry_id:40,revision:4,status:'waiting_human',graph:sample('并行').graph,
+    nodes:{work:{id:'work',name:'并行',mode:'worktree',agents:members}},
+    entries:[{id:40,node_id:'work',status:'waiting_human',members,base_commit:'abc',
+      tasks:[{id:1,participant_id:'workbuddy',status:'failed'}, {id:2,participant_id:'gpt',status:'interrupted'},
+        {id:3,participant_id:'gemini',status:'succeeded'}, {id:4,participant_id:'gpt',status:'succeeded'}]}]};
+  const ui = editor(t, {listWorkflowRuns:async () => ({runs:[run]}),getWorkflowRun:async () => run});
+  await ui.select('A');
+  assert.match(ui.root.innerHTML, /@workbuddy[\s\S]*已移出本块/);
+  assert.match(ui.root.innerHTML, /合并并继续/);
+  assert.doesNotMatch(ui.root.innerHTML, /仅重试未成功席位/);
+});
+
+test('合并 Agent 默认跟随本块首席，可指定本块其他席位，移除后回到默认', async t => {
+  const draft = sample('并行');
+  Object.assign(draft.graph.nodes[0], {mode:'worktree', agents:['gemini','gpt','workbuddy']});
+  const ui = editor(t, {getWorkflowDraft:async () => draft});
+  await ui.select('merge-seats');
+  state.chatData.participants = ['gpt','extra','gemini','workbuddy'].map(id => ({id}));
+  ui.edit('并行');
+  const picker = ui.root.innerHTML.match(/id="wfi-merge-agent"[^>]*>([\s\S]*?)<\/select>/)[1];
+  assert.match(picker, /本块第一席 · @gemini/);
+  assert.match(picker, /value="workbuddy"/);
+  assert.doesNotMatch(picker, /@extra/);
+  ui.mergeAgent('workbuddy');
+  ui.click('save');
+  await tick();
+  assert.equal(ui.requests[0].graph.nodes[0].merge_agent,'workbuddy');
+  state.chatData.participants.pop();
+  ui.removed.onclick();
+  ui.click('save');
+  await tick();
+  assert.equal(ui.requests[1].graph.nodes[0].merge_agent,undefined);
+});
+
+test('合并席位只随席位配置一起保存，画布能清除步骤库的指定合并人', async t => {
+  const {buildModulePayloadFromNode, toggleModuleSeat} = require('../web/js/workflow_canvas.js');
+  const draft = sample('并行');
+  draft.graph.nodes[0].module = 'build';
+  const mod = {id:'build', mode:'worktree', agents:['a','b','c'], merge_agent:'b'};
+  const ui = editor(t, {getWorkflowDraft:async () => draft, listWorkflowModules:async () => ({modules:[mod]})});
+  await ui.select('merge-module');
+  state.chatData.participants = mod.agents.map(id => ({id}));
+  ui.edit('并行');
+  assert.match(ui.root.innerHTML, /id="wfi-merge-agent"[\s\S]*?value="b" selected/);
+  ui.mergeAgent('');
+  ui.click('save');
+  await tick();
+  assert.equal(ui.requests[0].graph.nodes[0].merge_agent,null);
+  assert.equal(buildModulePayloadFromNode(mod,null,'并行').merge_agent,undefined);
+  const saved = buildModulePayloadFromNode(mod,null,'并行',{includeSeats:true});
+  assert.equal(saved.merge_agent,'b');
+  toggleModuleSeat(saved,'b');
+  assert.equal(saved.merge_agent,undefined);
+});
+
+test('快照冲突只允许确认后选整棵树，网络重试沿用决定编号，过期选择不可重放', async t => {
+  const review = {state:'decision', agent:'gpt', base:'a'.repeat(40), current:'b'.repeat(40), kind:'external',
+    left:'b'.repeat(40), right:'c'.repeat(40), left_label:'主目录', right_label:'并行实现',
+    left_branch:'merge/main', right_branch:'merge/result', key:'review-99', explanation:'冲突 <script>',
+    conflicts:['src/a&b.js'], files:['src/b.js']};
+  const entry = {id:40,node_id:'work',status:'waiting_human',members:['gpt','gemini'],merge_review:review,merge_worktree:'staging'};
+  const run = {id:5,current_entry_id:40,revision:1,status:'waiting_human',graph:sample('并行').graph,
+    nodes:{work:{id:'work',mode:'worktree',agents:entry.members}}, entries:[entry]};
+  const actions = [];
+  const ui = editor(t, {listWorkflowRuns:async () => ({runs:[run]}), getWorkflowRun:async () => run,
+    workflowRunAction:async (cid, wid, body) => {
+      actions.push({cid,wid,...body});
+      if (actions.length === 1) throw new Error('连接中断');
+      run.status = entry.status = 'completed';
+      entry.merge_commit = review.right;
+      entry.merge_review = {...review, state:'published',choice:'right'};
+      return run;
+    }});
+  await ui.select('merge-test');
+  assert.match(ui.root.innerHTML, /data-wf-merge-review/);
+  assert.match(ui.root.innerHTML, /初始[\s\S]*?#aaaaaaaaaa[\s\S]*?主目录[\s\S]*?#bbbbbbbbbb/);
+  assert.doesNotMatch(ui.root.innerHTML, /wf-act-merge-only|wf-act-retry|data-wf-select=|data-wf-play=|id="wf-btn-apply"/);
+  for (const action of ['resume','retry','restart','select','merge_only','apply_draft']) {
+    await submitWorkflowAction({action}, {id:5,current_entry_id:40});
+  }
+  const button = {dataset:{flowId:'5',flowEntry:'40',wfMergeReview:review.key}};
+  openWorkflowMergeReview(button);
+  for (const value of [review.base,review.left,review.right,'merge/main','merge/result','冲突 &lt;script&gt;',
+    'src/a&amp;b.js','src/b.js','主目录','并行实现','重新设计','覆盖']) assert.ok(ui.dialog.innerHTML.includes(value), value);
+  assert.doesNotMatch(ui.dialog.innerHTML, /<script>/);
+  assert.match(ui.dialog.innerHTML, /id="wf-merge-confirm"[^>]*disabled/);
+  const form = ui.fields['#wf-merge-form'];
+  const submit = () => form.onsubmit({preventDefault() {}});
+  await submit();
+  assert.equal(actions.length,0);
+  form.onchange({target:{value:'right'}});
+  await submit();
+  assert.match(ui.fields['#wf-merge-error'].textContent,/连接中断/);
+  await submit();
+  assert.equal(actions.length,2);
+  assert.ok(actions[0].request_id);
+  assert.deepEqual(actions[0], {cid:'merge-test',wid:5,entry_id:40,action:'resolve_merge',key:review.key,
+    choice:'right',request_id:actions[0].request_id});
+  assert.deepEqual(actions[0],actions[1]);
+  assert.match(ui.root.innerHTML, /#cccccccccc/);
+  await submit();
+  assert.equal(actions.length,2);
+  openWorkflowMergeReview(button);
+  assert.doesNotMatch(ui.dialog.innerHTML, /wf-merge-confirm/);
+});
+
+function mergeHistory(t, status, review, handle) {
+  const entry = {id:44,node_id:'work',status,merge_review:review};
+  const run = {id:7,current_entry_id:44,status,graph:sample('并行').graph,
+    nodes:{work:{id:'work',mode:'worktree',agents:['a','qa']}},entries:[entry]};
+  const actions = [];
+  const ui = editor(t, {listWorkflowRuns:async () => ({runs:[run]}),getWorkflowRun:async () => run,
+    workflowRunAction:async (_cid,_wid,body) => {
+      actions.push(body);
+      handle?.(entry);
+      return run;
+    }});
+  return {ui, actions, entry, run, open:() => openWorkflowMergeReview({dataset:{flowId:'7',flowEntry:'44'}})};
+}
+
+test('合并倒计时按服务器剩余时间显示，到期只刷新一次，不代替服务端选边', async t => {
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:500000});
+  const review = {state:'decision',agent:'qa',kind:'external',key:'k',base:'base',left:'left',right:'right',
+    server_ms:20000,deadline_ms:50000,auto_choice:'right',right_label:'并行实现'};
+  const {ui,actions,open} = mergeHistory(t,'waiting_human',review);
+  const counter = {dataset:{wfCountdown:'k'}};
+  global.document.querySelectorAll = () => [counter];
+  await ui.select('clock');
+  open();
+  assert.match(ui.dialog.innerHTML,/30 秒后自动采用「并行实现」/);
+  assert.match(ui.dialog.innerHTML,/停止倒计时/);
+  t.mock.timers.tick(12000);
+  assert.match(counter.textContent,/18 秒后/);
+  await refreshWorkflowRun();
+  assert.match(mergeCountdownHtml(review),/18 秒后/);
+  const reads = api.getWorkflowRun.mock.callCount();
+  t.mock.timers.tick(18000);
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.match(counter.textContent,/倒计时结束/);
+  assert.equal(api.getWorkflowRun.mock.callCount(),reads+1);
+  t.mock.timers.tick(30000);
+  assert.equal(api.getWorkflowRun.mock.callCount(),reads+1);
+  assert.equal(actions.length,0);
+});
+
+test('可手动停止合并倒计时并保留 Git 树选项', async t => {
+  const review = {state:'decision',agent:'qa',kind:'external',key:'k',base:'base',left:'left',right:'right',
+    deadline_ms:Date.now()+30000,auto_choice:'right'};
+  const {ui,actions,open} = mergeHistory(t,'waiting_human',review, entry => {
+    entry.merge_review = {...review,deadline_ms:null,hold_reason:'已手动暂停'};
+  });
+  await ui.select('hold');
+  open();
+  await ui.fields['#wf-merge-hold'].onclick();
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].action,'hold_merge');
+  assert.equal(actions[0].key,'k');
+  assert.equal(actions[0].choice,undefined);
+  assert.match(ui.dialog.innerHTML,/已手动暂停/);
+  assert.match(ui.dialog.innerHTML,/name="tree" value="right"/);
+  assert.doesNotMatch(ui.dialog.innerHTML,/停止倒计时/);
+});
+
+test('Git 树按初始、分支、写回排列，回退绑定历史步骤和当前步骤，过期或运行中均不派发', async t => {
+  const review = {state:'published',agent:'qa',kind:'external',key:'k',base:'base',left:'left',right:'right',
+    merged:'merged',can_restore:true,backup_branch:'saved',backup:'saved-oid',restored_from:15,
+    source_tips:[{participant_id:'a',tip:'aabbccddeeff'}]};
+  const {ui,actions,open,run} = mergeHistory(t,'completed',review);
+  run.current_entry_id = 49;
+  run.entries.push({id:49,node_id:'review',status:'completed'});
+  await ui.select('restore');
+  assert.match(ui.root.innerHTML,/Git 树与回退/);
+  open();
+  assert.match(ui.dialog.innerHTML,/从执行 #15 回退/);
+  assert.match(ui.dialog.innerHTML,/初始快照[\s\S]*?#left[\s\S]*?#aabbccddee[\s\S]*?#right[\s\S]*?#merged/);
+  assert.match(ui.dialog.innerHTML,/value="backup"/);
+  const form = ui.fields['#wf-merge-form'];
+  await form.onsubmit({preventDefault() {}});
+  assert.equal(actions.length,0);
+  form.onchange({target:{value:'left'}});
+  await form.onsubmit({preventDefault() {}});
+  assert.ok(actions[0].request_id);
+  assert.deepEqual(actions[0],{action:'restore_merge',entry_id:44,current_entry_id:49,key:'k',choice:'left',request_id:actions[0].request_id});
+  run.current_entry_id = 50;
+  await form.onsubmit({preventDefault() {}});
+  assert.equal(actions.length,1);
+  assert.match(ui.fields['#wf-merge-error'].textContent,/运行状态已变化/);
+  run.status = 'running';
+  open();
+  assert.doesNotMatch(ui.dialog.innerHTML,/name="tree"/);
+  assert.match(ui.dialog.innerHTML,/暂停/);
+});
+
+test('已完成的普通并行块也可查看 Git 树，切换群后旧选择无效', async t => {
+  const review = {state:'published',key:'k',base:'base',merged:'result',can_restore:true};
+  const {ui,actions,open,run,entry} = mergeHistory(t,'completed',review);
+  entry.tasks = [{participant_id:'a',tip:'aabbccddeeff',status:'succeeded'},{participant_id:'b',tip:'wrong',status:'failed'}];
+  await ui.select('normal');
+  state.workspaceMode = 'chat';
+  assert.match(workflowPlaybackHtml(run),/Git 树与回退/);
+  open();
+  assert.match(ui.dialog.innerHTML,/value="redesign"[\s\S]*?#aabbccddee[\s\S]*?value="merged"/);
+  assert.doesNotMatch(ui.dialog.innerHTML,/value="(left|right|backup)"|wrong/);
+  const form = ui.fields['#wf-merge-form'];
+  form.onchange({target:{value:'merged'}});
+  await ui.select('different');
+  await form.onsubmit({preventDefault() {}});
+  assert.equal(actions.length,0);
+});
+
+test('主目录再次变化时保留说明，可重新核对，新一轮只接受新编号', async t => {
+  const review = {state:'decision',agent:'qa',kind:'seats',key:'merge-1',base:'base',current:'current',left:'a',right:'b'};
+  const entry = {id:44,node_id:'work',status:'waiting_human',members:['a','qa'],merge_review:review};
+  const run = {id:7,current_entry_id:44,status:'waiting_human',graph:sample('并行').graph,
+    nodes:{work:{id:'work',mode:'worktree',agents:entry.members}},entries:[entry]};
+  const actions = [];
+  const ui = editor(t, {listWorkflowRuns:async () => ({runs:[run]}),getWorkflowRun:async () => run,
+    workflowRunAction:async (_cid,_wid,body) => {
+      actions.push(body);
+      if (body.choice === 'left') throw Object.assign(new Error('主目录已再次变化'),{status:409});
+      entry.merge_review = {...review, key:'merge-2',kind:'external'};
+      return run;
+    }});
+  await ui.select('merge-new');
+  const button = {dataset:{flowId:'7',flowEntry:'44'}};
+  openWorkflowMergeReview(button);
+  assert.match(ui.dialog.innerHTML,/其余席位/);
+  ui.cancel();
+  assert.equal(actions.length,0);
+  openWorkflowMergeReview(button);
+  const form = ui.fields['#wf-merge-form'];
+  const choose = value => {
+    form.onchange({target:{value}});
+    return form.onsubmit({preventDefault() {}});
+  };
+  await choose('left');
+  assert.match(ui.fields['#wf-merge-error'].textContent,/主目录已再次变化/);
+  await choose('recheck');
+  assert.equal(actions[1].action,'recheck_merge');
+  assert.equal(actions[1].key,'merge-1');
+  assert.equal(actions[1].choice,undefined);
+  await choose('redesign');
+  assert.equal(actions.length,2);
+  openWorkflowMergeReview(button);
+  await choose('redesign');
+  assert.equal(actions[2].key,'merge-2');
+  assert.equal(actions[2].choice,'redesign');
+  assert.notEqual(actions[2].request_id,actions[0].request_id);
+});
+
+test('合并核对暂停与 Agent 出错时，只提供恢复核对，不允许提前采用分支', async t => {
+  const review = {state:'reviewing',agent:'qa',kind:'external',key:'merge-1',base:'base',current:'current',left:'a',right:'b'};
+  const entry = {id:44,node_id:'work',status:'waiting_human',merge_worktree:'stage',merge_review:review};
+  const run = {id:7,current_entry_id:44,status:'waiting_human',graph:sample('并行').graph,
+    nodes:{work:{id:'work',mode:'worktree',agents:['a','qa']}},entries:[entry]};
+  const ui = editor(t, {listWorkflowRuns:async () => ({runs:[run]}),getWorkflowRun:async () => run});
+  await ui.select('merge-pause');
+  assert.match(ui.root.innerHTML,/继续合并核对/);
+  assert.doesNotMatch(ui.root.innerHTML,/wf-act-merge-only|wf-btn-apply|wf-act-retry/);
+  const button = {dataset:{flowId:'7',flowEntry:'44'}};
+  openWorkflowMergeReview(button);
+  assert.doesNotMatch(ui.dialog.innerHTML, /name="tree"/);
+  review.state = 'error';
+  review.explanation = '连接中断';
+  await refreshWorkflowRun();
+  openWorkflowMergeReview(button);
+  assert.match(ui.dialog.innerHTML,/连接中断/);
+  assert.match(ui.dialog.innerHTML,/value="recheck"/);
+  assert.doesNotMatch(ui.dialog.innerHTML,/value="(left|right|redesign)"/);
 });
 
 test('only the stopped step shows the cause, recovery action and escaped technical detail', async t => {
@@ -298,6 +577,50 @@ test('Codex joins as the legacy gpt agent and the new seat is immediately bound 
   assert.equal(saved.task, 'keep my draft');
   assert.deepEqual(saved.agents, ['gpt','gpt-2']);
   assert.equal(saved.mode,'worktree');
+});
+
+test('离群席位仍可从并行块移除，清掉失效的选线人与分工，保留在群席位顺序', async t => {
+  const draft = sample('整理文稿');
+  Object.assign(draft.graph.nodes[0], {mode:'worktree', agents:['workbuddy','gpt','gemini'],
+    route_policy:'reviewer', route_agent:'workbuddy', agent_overrides:{workbuddy:{task:'旧分工'}, gpt:{task:'保留'}}});
+  const ui = editor(t,{getWorkflowDraft:async () => draft});
+  await ui.select('docs');
+  state.chatData.participants = [{id:'gemini'}, {id:'gpt'}];
+  ui.edit('整理文稿');
+  assert.match(ui.root.innerHTML, /data-wfi-remove-missing="workbuddy"[^>]*>[^<]*移除/);
+  assert.match(ui.root.innerHTML, /已离群/);
+  const staleClick = ui.removed.onclick;
+  staleClick();
+  staleClick();
+  assert.doesNotMatch(ui.root.innerHTML, /data-wfi-remove-missing=|@workbuddy/);
+  assert.match(ui.root.innerHTML, /data-wfi-toggle-seat="gpt"[^>]*><span class="mono">1\./);
+  assert.match(ui.root.innerHTML, /data-wfi-toggle-seat="gemini"[^>]*><span class="mono">2\./);
+  ui.click('save');
+  await tick();
+  const saved = ui.requests[0].graph.nodes[0];
+  assert.deepEqual(saved.agents, ['gpt','gemini']);
+  assert.equal(saved.mode,'worktree');
+  assert.equal(saved.route_agent,null);
+  assert.deepEqual(saved.agent_overrides,{gpt:{task:'保留'}});
+});
+
+test('移除模块继承的离群席位后回到单席，保留独立指定的在群选线人', async t => {
+  const draft = sample('整理文稿');
+  draft.graph.nodes[0].module = 'compose';
+  const mod = {id:'compose', mode:'worktree', agents:['workbuddy','gpt'], route_agent:'gemini'};
+  const ui = editor(t,{getWorkflowDraft:async () => draft, listWorkflowModules:async () => ({modules:[mod]})});
+  await ui.select('docs');
+  state.chatData.participants = [{id:'gemini'}, {id:'gpt'}];
+  ui.edit('整理文稿');
+  assert.match(ui.root.innerHTML, /data-wfi-remove-missing="workbuddy"/);
+  ui.removed.onclick();
+  ui.click('save');
+  await tick();
+  const saved = ui.requests[0].graph.nodes[0];
+  assert.deepEqual(saved.agents, ['gpt']);
+  assert.equal(saved.mode,'single');
+  assert.equal(saved.route_agent,undefined);
+  assert.deepEqual(mod.agents,['workbuddy','gpt']);
 });
 
 test('a late add-seat callback cannot bind the identically named node in a different chat', async t => {

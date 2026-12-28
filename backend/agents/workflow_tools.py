@@ -20,7 +20,6 @@ FIELDS = {
     "edge_id": {"type": "string", "minLength": 1},
     "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
     "handoff": {"type": "string", "maxLength": 4000},
-    "proposal_version": {"type": "integer", "description": "Required for discussion votes."},
     "completion": {"type": "object", "description": "Required for a terminal review.",
                    "required": ["reason", "evidence", "remaining", "unverified"],
                    "properties": {"reason": {"type": "string"}, **{
@@ -28,7 +27,7 @@ FIELDS = {
                        for key in ("evidence", "remaining", "unverified")}}},
 }
 TOOLS = [
-    dict(name=LIST, description="List only this dispatch's selectable outgoing edges and discussion version.",
+    dict(name=LIST, description="List only this dispatch's selectable outgoing edges.",
          inputSchema=dict(type="object", properties={}, additionalProperties=False),
          annotations=dict(readOnlyHint=True, openWorldHint=False)),
     dict(name=SELECT, description="Select exactly one edge as the final action. Then give a public reply without a "
@@ -39,21 +38,20 @@ TOOLS = [
 
 
 def choice(context, args):
-    if not isinstance(args, dict) or args.keys() - FIELDS.keys():
+    if not isinstance(args, dict):
+        raise ValueError("请只提交一条连线及其说明")
+    mode = context["mode"]
+    result = dict(args)
+    if mode == "round_robin":
+        # Old clients may echo a version. Only the workflow runner binds it.
+        result.pop("proposal_version", None)
+    if result.keys() - FIELDS.keys():
         raise ValueError("请只提交一条连线及其说明")
     if not isinstance(args.get("edge_id"), str) or not args["edge_id"].strip():
         raise ValueError("请选择一条连线并提交非空的 edge_id")
-    mode = context["mode"]
-    result = dict(args)
     route = workflow_routes.normalize_vote(dict(mode=mode, _routes=context["routes"]), result)
     if not result.get("reason", "").strip():
         raise ValueError("请填写选线理由")
-    if mode == "round_robin":
-        version = args.get("proposal_version")
-        if type(version) is not int or version != context["proposal_version"]:
-            raise ValueError("讨论结果必须引用当前方案版本")
-    elif "proposal_version" in args:
-        raise ValueError("只有讨论投票需要 proposal_version")
     if mode == "review_panel" and route.get("terminal"):
         from backend import completion
         result["completion"] = completion.validate(args.get("completion"))
@@ -62,13 +60,15 @@ def choice(context, args):
     return result
 
 
-def merge(reply, selected):
+def merge(reply, selected, mode=None):
     """Collapse a matching text echo. Never let a later marker replace a tool selection."""
     text = reply.strip()
     if "[[WORKFLOW_RESULT" in text:
         body, _, marker = text.rpartition("\n")
         match = re.fullmatch(r"\[\[WORKFLOW_RESULT (\{.*\})\]\]", marker)
         echo = json.loads(match[1], object_pairs_hook=workflow_routes.unique) if match else None
+        if mode == "round_robin" and isinstance(echo, dict):
+            echo.pop("proposal_version", None)
         if (not isinstance(echo, dict) or "[[WORKFLOW_RESULT" in body or echo.get("edge_id") != selected["edge_id"]
                 or any(k not in selected or v != selected[k] for k, v in echo.items())):
             raise ValueError("选线工具与正文结果重复或冲突，请仅提交一条连线")
@@ -87,7 +87,7 @@ def grant(opts, settings):
     if settings is None or not opts.get("workflow_step") or not routes:
         yield None
         return
-    context = dict(routes=routes, mode=mode, proposal_version=opts.get("workflow_proposal_version"))
+    context = dict(routes=routes, mode=mode)
     with tempfile.TemporaryDirectory(prefix="room-route-") as directory:
         lease = Path(directory) / "routes.json"
         selected = lease.with_name("selected.json")
@@ -100,7 +100,7 @@ def grant(opts, settings):
                 return None
             # Revalidate against the original dispatch snapshot, not the subprocess's copy.
             selection = json.loads(selected.read_text("utf8"), object_pairs_hook=workflow_routes.unique)
-            return merge(reply, choice(context, selection))
+            return merge(reply, choice(context, selection), mode)
 
         try:
             yield finish

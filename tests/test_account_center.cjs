@@ -3,6 +3,114 @@ const assert = require('node:assert/strict');
 const { state } = require('../web/js/state.js');
 const { renderHub, pollPendingLogins } = require('../web/js/hub.js');
 const { api } = require('../web/js/api.js');
+const { renderInspector } = require('../web/js/inspector.js');
+
+function showProject(t, values) {
+  const original = { ...state };
+  const originalDocument = global.document;
+  t.after(() => { Object.assign(state, original); global.document = originalDocument; });
+  const buttons = [];
+  const body = {
+    dataset: {}, contains: () => false, querySelector: () => ({addEventListener(){}}),
+    querySelectorAll: selector => {
+      if (selector !== '[data-quota-refresh]') return [];
+      buttons.length = 0;
+      for (const match of body.innerHTML.matchAll(/data-quota-refresh="([^"]+)"/g)) {
+        buttons.push({dataset: {quotaRefresh: match[1]}});
+      }
+      return buttons;
+    },
+    buttons,
+  };
+  global.document = { getElementById: id => id === 'inspector-body' ? body : null };
+  Object.assign(state, {
+    view:'chat', inspectorTab:'project', activeProjectId:'p', activeChatId:'c',
+    projectDetails:new Map([['p',{id:'p', name:'Project', path:'/p', members:[{runner:'claude',client_name:'Claude'}]}]]),
+    agents:[], accounts:[], providers:[], clients:[], modelsByAgent:new Map(), modelsBySeat:new Map(), ...values,
+  });
+  renderInspector(true);
+  return body;
+}
+
+test('project reports current seats, including non-discussants, and queries only the selected account on demand', async t => {
+  const called = [];
+  t.mock.method(api, 'accountQuota', async id => {
+    called.push(id);
+    return {windows:[{minutes:300,remaining_percent:0},{minutes:10080,remaining_percent:65}]};
+  });
+  const body = showProject(t, {
+    chatData:{chat:{id:'c'},participants:[
+      {id:'dev',agent_id:'gpt',project_agent_id:'writer',project_overrides:{account_id:'other',model:'project'},
+       overrides:{account_id:'work',model:'seat',effort:'high'}},
+      {id:'qa',agent_id:'writer',project_overrides:{account_id:'work',model:'project'}},
+      {id:'pi-2',agent_id:'pi',display_tag:'助手 <A>',in_discussion:false},
+    ]},
+    agents:[{id:'writer',runner:'gpt',client_name:'Codex',login_account_id:'other',model:'base'},
+      {id:'pi',client_name:'Pi',source_kind:'custom_cli',model:'flash'}],
+    accounts:['other','work'].map(id => ({id,runner:'gpt',label:id,client_name:'Codex',status:'logged_in'})),
+    modelsByAgent:new Map([['pi',{login_status:'configured',models:[{id:'flash',name:'DeepSeek Flash'}]}]]),
+  });
+  assert.doesNotMatch(body.innerHTML,/Claude|运行器同步|全部同步|data-sync-one|data-quota-refresh="other"/);
+  assert.match(body.innerHTML,/Codex @dev[\s\S]*seat · 高/);
+  assert.match(body.innerHTML,/data-configure-seat="qa"[\s\S]*project · 自动/);
+  assert.match(body.innerHTML,/Pi 助手 &lt;A&gt; @pi-2[\s\S]*DeepSeek Flash[\s\S]*已配置认证[\s\S]*不支持查询额度/);
+  assert.deepEqual(called,[]);
+  await body.buttons[0].onclick();
+  assert.deepEqual(called,['work']);
+  assert.equal(body.innerHTML.match(/5 小时额度剩余 0%/g).length,2);
+  assert.equal(body.innerHTML.match(/周额度剩余 65%/g).length,2);
+  state.chatData = null;
+  renderInspector();
+  assert.doesNotMatch(body.innerHTML,/data-project-seat|Claude|周额度/);
+});
+
+test('project resolves the active account alias without mixing Gemini CLI, Antigravity or API quotas', async t => {
+  const checks = [];
+  t.mock.method(api, 'accountCheck', async id => checks.push(id));
+  t.mock.method(api, 'accountLogin', async () => assert.fail('quota checks cannot start login'));
+  const body = showProject(t, {
+    chatData:{chat:{id:'c'},participants:[
+      {id:'gemini',agent_id:'gemini',overrides:{account_id:'gemini'}},
+      {id:'cli',agent_id:'gemini',overrides:{account_id:'gemini-cli'}},
+      {id:'api',agent_id:'gemini',overrides:{provider_id:'team'}},
+    ]},
+    agents:[{id:'gemini',runner:'gemini',login_account_id:'google-quota',client_name:'Antigravity'}],
+    accounts:[
+      {id:'gemini',login_account_id:'google-quota',client_name:'Antigravity'},
+      {id:'google-quota',runner:'gemini',client_id:'antigravity',client_name:'Antigravity',status:'logged_in',detail:'周额度剩余 45%'},
+      {id:'gemini-cli',runner:'gemini',client_id:'gemini',client_name:'Gemini CLI',status:'needs_login'},
+    ],
+    providers:[{id:'team',name:'Team API'}],
+  });
+  assert.match(body.innerHTML,/Antigravity @gemini[\s\S]*周额度剩余 45%/);
+  assert.match(body.innerHTML,/Gemini CLI @cli[\s\S]*需登录/);
+  assert.match(body.innerHTML,/Team API @api/);
+  assert.deepEqual(body.buttons.map(b => b.dataset.quotaRefresh),['google-quota']);
+  assert.deepEqual(checks, []);
+  await body.buttons[0].onclick();
+  assert.deepEqual(checks, ['google-quota']);
+  state.accounts[1].status = 'quota_exhausted';
+  state.accounts[1].detail = '周额度剩余 0%';
+  renderInspector();
+  assert.match(body.innerHTML,/额度耗尽[\s\S]*周额度剩余 0%/);
+});
+
+test('project displays missing profiles and unavailable quotas without falling back to another account', async t => {
+  t.mock.method(api, 'accountQuota', async () => ({detail:'暂未取得账号额度'}));
+  const body = showProject(t, {
+    chatData:{chat:{id:'c'},members:[{runner:'gpt',settings:{model:'inherited',effort:'low'}}],participants:[
+      {id:'gpt',agent_id:'gpt',overrides:{account_id:'gone'}},
+      {id:'dev',agent_id:'gpt'},
+    ]},
+    agents:[{id:'gpt',runner:'gpt',client_name:'Codex',login_account_id:'pending'}],
+    accounts:[{id:'pending',runner:'gpt',status:'unknown'}],
+  });
+  assert.match(body.innerHTML,/inherited · 低[\s\S]*账号信息待确认/);
+  assert.deepEqual(body.buttons.map(b => b.dataset.quotaRefresh),['pending']);
+  await body.buttons[0].onclick();
+  assert.match(body.innerHTML,/暂未取得账号额度/);
+  assert.doesNotMatch(body.innerHTML,/剩余 0%/);
+});
 
 function showAccounts(t, values) {
   const original = { ...state };

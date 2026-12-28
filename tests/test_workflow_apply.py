@@ -189,7 +189,7 @@ class ApplyDraftTests(FrameworkFixture, unittest.TestCase):
         run = self.start()
         before = self.done(run, "waiting_human")
         self.assertEqual(before["entries"][-1]["route_state"], "awaiting_choice")
-        panel.update(route_policy="reviewer")
+        panel.update(route_policy="reviewer", route_agent="claude")
         self.save(graph)
         self.act(run, "apply_draft", revision=2, run_revision=1)
         after = self.state(run)
@@ -381,13 +381,15 @@ class ApplyDraftTests(FrameworkFixture, unittest.TestCase):
 
     def test_one_extra_final_brace_in_a_revision_does_not_need_another_turn(self):
         node = dict(mode="round_robin", _routes=[])
-        value = dict(outcome="refine", proposal="保留 } 并修正", proposal_version=1)
+        value = dict(outcome="refine", proposal="保留 } 并修正")
         marker = json.dumps(value)
         def parse(raw):
             return workflows.result("[[WORKFLOW_RESULT " + raw + "]]", node, dict(proposal_version=1))
-        self.assertEqual(parse(marker + "}"), value)
+        expected = dict(value, proposal_version=1)
+        self.assertEqual(parse(marker + "}"), expected)
+        self.assertEqual(parse(json.dumps(dict(value, proposal_version=2))), expected)
         for bad in (marker + "}}", marker + marker, marker[:-1] + ',"outcome":"agree"}}', marker + "trailing",
                     json.dumps(dict(value, proposal="   ")), json.dumps(dict(value, outcome="agree")) + "}",
-                    marker.replace('version": 1', 'version": 2') + "}"):
+                    json.dumps(dict(value, edge_id="leave"))):
             with self.assertRaises(ValueError):
                 parse(bad)

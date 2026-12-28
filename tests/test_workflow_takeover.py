@@ -16,6 +16,53 @@ class TakeoverTests(FrameworkFixture, unittest.TestCase):
     start = canvas.WorkflowTests.start
     state = canvas.WorkflowTests.state
     done = canvas.WorkflowTests.done
+    act = canvas.WorkflowTests.act
+
+    def test_parallel_retry_only_checks_members_still_needed(self):
+        graph = canvas.graph()
+        graph["nodes"][1].update(mode="worktree", agents=["gpt", "workbuddy"])
+        self.api("POST", "/participants", dict(id="workbuddy", agent_id="claude"))
+        self.save(graph)
+        # Keep the queue locked while simulating each possible set of successful seats.
+        with self.service.tx() as db, patch("backend.workflows.worktree_runs.snapshot", return_value="baseline"):
+            run = self.start()
+            self.act(run, "pause")
+            self.api("DELETE", "/participants/workbuddy")
+            self.act(run, "retry")
+            held = self.state(run)
+            self.assertEqual(held["status"], "waiting_human")
+            self.assertIn("@workbuddy", held["wait_reason"]["message"])
+            self.assertEqual(held["wait_reason"]["code"], "seat_removed")
+            self.assertIn("已离群", held["error"])
+            self.assertEqual(len(held["entries"][0]["tasks"]), 2)
+
+            db.execute("UPDATE runs SET status='succeeded' WHERE workflow_entry_id=? AND participant_id='workbuddy'",
+                       (run["current_entry_id"],))
+            self.act(run, "resume")
+            tasks = self.state(run)["entries"][0]["tasks"]
+            self.assertEqual([t["participant_id"] for t in tasks if t["status"] == "queued"], ["gpt"])
+            self.act(run, "pause")
+
+            db.execute("UPDATE runs SET status='succeeded' WHERE id=?", (tasks[-1]["id"],))
+            with patch.object(self.service.workflows, "_integrate_seats", side_effect=ValueError("fixture")) as merge:
+                self.act(run, "resume")
+                merge.assert_called_once()
+            self.assertEqual(len(self.state(run)["entries"][0]["tasks"]), 3)
+
+    def test_removed_routing_reviewer_is_not_dispatched_after_peer_reports(self):
+        graph = canvas.graph()
+        graph["nodes"][2]["route_agent"] = "workbuddy"
+        self.api("POST", "/participants", dict(id="workbuddy", agent_id="claude"))
+        self.save(graph)
+        with self.service.tx():
+            run = self.start()
+            self.api("DELETE", "/participants/workbuddy")
+        self.wait(lambda _: self.state(run)["status"] != "running")
+        held = self.state(run)
+        self.assertEqual([c[0] for c in self.calls], ["gpt", "claude"])
+        self.assertEqual(held["status"], "waiting_human")
+        self.assertIn("@workbuddy", held["error"])
+        self.assertEqual([r["agent"] for r in held["entries"][-1]["receipts"]], ["claude"])
 
     def test_replaces_failed_writer_in_order_preserving_assignment_and_frozen_graph(self):
         self.api("PATCH", "/discussion", dict(auto_takeover=True, fallback_seats={"frontend":["gpt","gemini","claude"]}))
@@ -59,6 +106,9 @@ class TakeoverTests(FrameworkFixture, unittest.TestCase):
             self.calls.append(actor)
             if actor == "gpt":
                 raise RuntimeError("429 quota")
+            if actor == "claude":
+                self.assertIn("本块讨论席位 @gemini、@claude", prompt)
+                self.assertNotIn("本块讨论席位 @gemini、@gpt", prompt)
             self.assertFalse(kw["settings"].get("ask_user"))
             return self.result("agree", proposal_version=1), str(uuid.uuid4())
         self.service.runner = runner

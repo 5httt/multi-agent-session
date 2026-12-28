@@ -8,6 +8,7 @@ module.exports = async function verifyInspector(page, cfg) {
   const discussion = async () => (await page.request.get(cfg.url.split('?')[0] + 'api/chats/' + cid + '/discussion')).json();
   const before = await discussion();
   await page.click('[data-open-tab="flow"]');
+  await page.click('#fl-basic > summary');
   await page.click('#fl-manual');
   await page.locator('summary').filter({hasText:'高级编排'}).click();
   await page.click('#fl-add-step');
@@ -132,6 +133,7 @@ module.exports = async function verifyInspector(page, cfg) {
   assert.equal(saved.round_timeout_sec, 1);
   assert.equal(saved.steps[0].instruction,'核对现有接口');
   assert.equal(saved.order[0], before.order[1]);
+  await page.click('#fl-basic > summary');
   await page.click('#fl-manual');
   await page.click('#fl-reset');
   assert.equal(await page.isChecked('#fl-manual'), saved.manual_approval);

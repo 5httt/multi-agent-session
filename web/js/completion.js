@@ -97,11 +97,22 @@ export function reportHtml(r) {
     + '</strong>' + workflowTimeHtml(r.timing) + '</div>'];
   if (r.goal?.text) blocks.push(section('本次要求', [r.goal.text]));
   if (r.pending?.length) blocks.push(section('未送达的补充', r.pending.map(m => '#' + m.id + ' ' + m.text)));
+  const work = r.work_reports || [];
+  const lastIsWork = r.basis === 'execution' && work.some(w => w.entry_id === r.entry_id);
+  if (work.length) {
+    const staged = work.some(w => w.stage > 1);
+    blocks.push(section('工作汇报 · 执行席位', work.map(w => {
+      const stage = staged ? '第 ' + w.stage + ' 阶段 · ' : '';
+      const source = w.event_id ? ' · 发言 #' + w.event_id : '';
+      return stage + w.name + ' · @' + w.agent + source + '\n' +
+        (lastIsWork && work.length === 1 && r.summary ? r.summary : w.text);
+    })));
+  }
   for (const v of r.reviews) {
     blocks.push('<section><h3>@' + esc(v.agent) + '</h3>' + section('完成依据', [v.reason]) +
       section('验证范围与结果', v.evidence) + section('遗留问题', v.remaining) + section('未验证事项', v.unverified) + '</section>');
   }
-  if (r.basis !== 'panel') blocks.push(section('交付说明', [r.summary || '未提供独立的完成说明。']));
+  if (r.basis !== 'panel' && !lastIsWork) blocks.push(section('交付说明', [r.summary || '未提供独立的完成说明。']));
   return blocks.join('');
 }
 

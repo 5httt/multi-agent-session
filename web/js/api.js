@@ -313,8 +313,6 @@ export const api = {
   createProject: (payload) => request('/api/projects', { method: 'POST', body: payload, timeout: 90000 }),
   updateProject: (pid, payload) =>
     request(`/api/projects/${enc(pid)}`, { method: 'PATCH', body: payload, timeout: 45000 }),
-  syncProject: (pid, runner = null) =>
-    request(`/api/projects/${enc(pid)}/sync`, { method: 'POST', body: runner ? { runner } : {}, timeout: 45000 }),
   getProjectNativeSessions: (pid) => request(`/api/projects/${enc(pid)}/native-sessions`),
   getProjectAgent: (pid, aid) => request(`/api/projects/${enc(pid)}/agents/${enc(aid)}`),
   patchProjectAgent: (pid, aid, patch) =>

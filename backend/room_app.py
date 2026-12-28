@@ -4,6 +4,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -321,6 +322,29 @@ class RoomService:
             # Read-only snapshots must not wake every worker and event stream.
             if self.db.total_changes != before:
                 self.condition.notify_all()
+
+    def expire_merges(self):
+        """Process a bounded batch on the service clock, including deadlines missed while offline."""
+        now_ms = time.time_ns() // 1_000_000
+        with self.condition:
+            due = self.db.execute(
+                "SELECT e.id FROM workflow_entries e JOIN workflow_runs w ON w.id=e.workflow_run_id "
+                "JOIN rooms r ON r.id=w.room_id WHERE e.merge_deadline_ms<=? AND w.current_entry_id=e.id "
+                "AND w.status='waiting_human' AND e.status='waiting_human' AND NOT r.library_deleting "
+                "ORDER BY e.merge_deadline_ms,e.id LIMIT 4", (now_ms,)).fetchall()
+        for (eid,) in due:
+            # Release the service lock between projects. A manual choice can win
+            # this race, so the workflow rechecks its deadline inside the write.
+            try:
+                with self.tx() as db:
+                    if self.stop.is_set():
+                        return
+                    # SQLite otherwise commits the first SAVEPOINT on release.
+                    if not db.in_transaction:
+                        db.execute("BEGIN")
+                    self.workflows.expire_merge(db, eid, now_ms)
+            except Exception:
+                logging.exception("工作台未能处理合并选择，步骤 #%s", eid)
 
     def close(self):
         self.stop.set()

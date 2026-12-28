@@ -5,7 +5,9 @@ import json
 import re
 from datetime import datetime, timezone
 
+from backend.room_context import excerpt
 from backend.workbench import ApiError
+from backend.workflow_roles import IMPLEMENTATION_MODULES
 
 
 SCHEMA = """
@@ -55,7 +57,41 @@ def publish(db, rid, title, *, reviews, summary, pending, basis, entry_id=None, 
                (seq, rid, entry_id, json.dumps(report, ensure_ascii=False)))
 
 
+def public_result(text):
+    return re.sub(r"(?m)^[ \t]*\[\[WORKFLOW_RESULT .*\]\][ \t\r]*$", "", text or "").strip()
+
+
+def work_reports(db, run_id, snap, eid):
+    """A retry replaces its own stage's draft. A follow-up starts a new delivery."""
+    rows = db.execute("""
+        WITH visits AS (
+            SELECT id,node_id,1 + count(CASE WHEN outcome='stage_passed' THEN 1 END)
+                OVER (ORDER BY id) AS stage
+            FROM workflow_entries
+            WHERE workflow_run_id=? AND status='completed' AND id<=?
+              AND id>coalesce((SELECT max(e.id) FROM workflow_entries e
+                  JOIN completion_reports c ON c.entry_id=e.id WHERE e.workflow_run_id=? AND e.id<?),0)
+        ), latest AS (SELECT max(id) AS id,stage FROM visits GROUP BY stage,node_id)
+        SELECT e.id,e.node_id,latest.stage,coalesce(e.review_receipts,e.votes) AS receipts
+        FROM latest JOIN workflow_entries e USING(id) ORDER BY e.id
+    """, (run_id, eid, run_id, eid))
+    reports = []
+    for row in rows:
+        node = snap.get("entry_history", {}).get(str(row["id"])) or snap["nodes"].get(row["node_id"])
+        if not node or node.get("module") not in IMPLEMENTATION_MODULES or node["mode"] not in ("single", "worktree"):
+            continue
+        for vote in json.loads(row["receipts"]):
+            if vote.get("outcome") != "completed":
+                continue
+            text = public_result(vote.get("text")) or vote.get("reason") or vote.get("handoff")
+            if text:
+                reports.append(dict(entry_id=row["id"], stage=row["stage"], name=node["name"], agent=vote["agent"],
+                                    event_id=vote.get("event_id"), text=excerpt(text, 360)))
+    return reports
+
+
 def workflow(db, flow, snap, eid):
+    from backend import workflow_merge
     from backend.deliveries import workflow_pending
     entry = db.execute("SELECT * FROM workflow_entries WHERE id=?", (eid,)).fetchone()
     reviews, summary, basis = [], "", "execution"
@@ -74,10 +110,12 @@ def workflow(db, flow, snap, eid):
             summary = "；".join("@" + r["agent"] + " " + r["reason"] for r in reviews)
         else:
             basis = "manual" if manual or node["mode"] == "human" or not votes or node["mode"] == "review_panel" else "execution"
-            summary = (entry["route_reason"] if manual else "") or re.sub(
-                r"(?m)^\[\[WORKFLOW_RESULT .*\]\]\s*$", "", entry["result"] or "").strip()
+            summary = (entry["route_reason"] if manual else "") or public_result(entry["result"])
+        if choice := workflow_merge.choice_note(workflow_merge.read(entry)):
+            summary = choice + "以下是选择前各席位的回执，部分改动可能未采用。\n" + summary if basis == "execution" else choice + summary
     publish(db, flow["room_id"], f"工作流 #{flow['workflow_id']} 已完成", basis=basis, entry_id=eid,
             workflow_id=flow["workflow_id"], run_id=flow["id"], reviews=reviews, summary=summary,
+            work_reports=work_reports(db, flow["id"], snap, eid),
             goal=snap["input"], pending=workflow_pending(db, flow["id"]))
 
 

@@ -140,7 +140,7 @@ def evidence(mirror, call_ids, *, marker=None):
                 if ended:
                     final, ended = None, False
                 text = block.get("text", "")
-                if text.strip().rsplit("\n", 1)[-1].startswith("[[WORKFLOW_RESULT "):
+                if text.strip().rsplit("\n", 1)[-1].startswith(("[[WORKFLOW_RESULT ", "[[MERGE_RESULT ")):
                     final = text
         for tool in record.get("toolCalls") or []:
             if not isinstance(tool, dict) or tool.get("id") not in call_ids:

@@ -8,10 +8,10 @@ const { agentLabel, seatIdentity } = require('../web/js/state.js');
 
 // Execute the actual form and handlers with a small DOM seam; no browser or real chat writes.
 const source = readFileSync(join(__dirname, '../web/js/inspector.js'), 'utf8');
-const flowCode = source.slice(source.indexOf('function renderFlowTab(body)'), source.indexOf('// ==================== TAB 3:'));
+const flowCode = source.slice(source.indexOf('function flowSummaryHtml('), source.indexOf('// ==================== TAB 3:'));
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-function form(steps = [], maxRounds = 7) {
+function form(steps = [], maxRounds = 7, flow = {steps:[]}) {
   const cfg = {
     mode: 'sequential', execution: 'serial', max_rounds: maxRounds, manual_approval: false,
     consensus_policy: 'no_block', round_timeout_sec: null, auto_scope: true,
@@ -57,12 +57,20 @@ function form(steps = [], maxRounds = 7) {
     ROLES: {}, FALLBACK_STAGE_LABELS: { discussion: '讨论', backend: '后端', review: '审查', frontend: '前端' },
   });
   vm.runInContext(flowCode, context);
-  context.renderFlowTab(body);
+  context.renderFlowTab(body, flow);
   return { body, cfg, calls, notices, renders: () => renders,
     click: name => buttons.find(b => b.dataset.preset === name).onclick(),
     save: (id = 'fl-save') => body.querySelector('#flow-form').onsubmit({ preventDefault() {}, submitter: { id } }),
   };
 }
+
+test('画布接管后只提交群协作设置，不回写基础模式、角色和顺序', async () => {
+  const f = form([], 7, {revision:3, name:'答辩', steps:[{id:'a',name:'审定',label:'由我选择',policy:'manual'}]});
+  assert.match(f.body.innerHTML, /答辩[\s\S]*审定[\s\S]*由我选择/);
+  assert.doesNotMatch(f.body.innerHTML, /快速选择协作模式|fl-rev|fl-exec|fl-manual|fl-default/);
+  await f.save();
+  assert.deepEqual(Object.keys(f.calls[0].patch).sort(), ['auto_takeover','fallback_seats']);
+});
 
 test('saving new-chat defaults includes pending form edits and uses the saved chat', async () => {
   const f = form();

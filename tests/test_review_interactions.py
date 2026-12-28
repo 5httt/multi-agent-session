@@ -41,8 +41,24 @@ class ReviewerRouting(FrameworkFixture, unittest.TestCase):
         self.wait(lambda _: self.api("GET", self.path)["status"] in ("completed", "waiting_human"))
         return self.api("GET", self.path)
 
+    def test_each_branching_block_defaults_to_its_own_first_seat(self):
+        value = graph()
+        value["edges"].append(dict(id="skip", source="write", outcome="completed", target="end"))
+        value["nodes"][2]["agents"] = ["gemini", "gpt"]
+        self.script = iter([("实现完成", DONE), ("交接审查", dict(edge_id="b")),
+                            ("复测通过", DONE), ("核对通过", PASS)])
+        self.api("PUT", "/workflow", dict(graph=value, revision=0))
+        run = self.api("POST", "/workflow/runs", dict(request_id="first"))
+        self.path = f'/workflow/runs/{run["id"]}'
+        final = self.settled()
+        self.assertEqual([e["reviewer"] for e in final["entries"]], ["gpt", "gemini"])
+        self.assertEqual(final["status"], "completed", final["error"])
+        self.assertEqual([r[0] for r in self.calls], ["gpt", "gpt", "gpt", "gemini"])
+        self.assertEqual([e["route_actor"] for e in final["entries"]], ["gpt", "gemini"])
+        self.assertEqual(self.api("GET", "/workflow")["graph"], value)
+
     def test_external_group_reviewer_only_gets_the_routes_and_both_reports(self):
-        run = self.launch(dict(module="review", agents=["gemini", "gpt"]),
+        run = self.launch(dict(module="review", agents=["gemini", "gpt"], route_agent="claude"),
                           ("甲发现阻塞", DONE), ("乙认为已修复", DONE), ("核对后的结论", PASS))
         self.assertEqual([r[0] for r in self.calls], ["gemini", "gpt", "claude"])
         for _, _, prompt in self.calls:
@@ -73,17 +89,50 @@ class ReviewerRouting(FrameworkFixture, unittest.TestCase):
                  dict(id="b", source="test", outcome="blocked", target=None)]
         run = self.launch(dict(module="discussion", agents=["gpt"], route_agent="gemini",
                                outputs=["consensus", "blocked"]),
-                          ("修订", dict(outcome="refine", proposal_version=1, proposal="保留导出表头")),
-                          ("同意第二版", dict(outcome="agree", proposal_version=2)),
+                          ("修订", dict(outcome="refine", proposal="保留导出表头")),
+                          ("同意第二版", dict(outcome="agree")),
                           ("仍需确认", dict(edge_id="b", reason="有疑问")), edges=edges)
         self.assertEqual([r[0] for r in self.calls], ["gpt", "gpt", "gemini"])
         self.assertIn("保留导出表头", self.calls[-1][2])
+        self.assertIn("本块只有你一个讨论席位", self.calls[0][2])
+        self.assertNotIn("本块讨论席位", self.calls[-1][2])
+        self.assertIn("回执裁决", self.calls[-1][2])
         for _, _, prompt in self.calls:
             self.assertNotIn("优先交叉审查", prompt)
+            self.assertNotIn("proposal_version", prompt)
+        self.assertEqual(run["entries"][0]["receipts"][0]["proposal_version"], 2)
         self.assertEqual(run["entries"][0]["edge_id"], "b")
 
+    def test_discussion_correction_requests_missing_revision_not_a_version(self):
+        run = self.launch(dict(module="discussion", agents=["gpt"]),
+                          ("方案 v3", dict(outcome="refine", proposal_version=3)),
+                          ("补充修订", dict(outcome="refine", proposal="新增空值检查")),
+                          ("已确认", dict(outcome="agree")),
+                          edges=[dict(id="a", source="test", outcome="consensus", target="end")])
+        self.assertEqual(run["status"], "completed", run["error"])
+        self.assertEqual(run["entries"][0]["corrections"], 1)
+        self.assertIn("refine 必须给出 proposal 修订正文", self.calls[1][2])
+        self.assertNotIn("proposal_version", self.calls[1][2])
+
+    def test_discussion_retry_keeps_peer_votes_and_drops_the_old_control_line(self):
+        invalid = dict(outcome="refine", proposal_version=3)
+        held = self.launch(dict(module="discussion", agents=["gemini", "gpt", "claude"]),
+                           ("甲已核对", dict(outcome="agree")), ("乙已核对", dict(outcome="agree")),
+                           ("修订 A", invalid), ("上次意见待核对", invalid),
+                           ("核对后同意", dict(outcome="agree")),
+                           edges=[dict(id="a", source="test", outcome="consensus", target="end")])
+        self.assertEqual(held["status"], "waiting_human")
+        self.api("POST", self.path + "/actions", dict(request_id="retry", action="retry", entry_id=held["current_entry_id"]))
+        run = self.settled()
+        self.assertEqual(run["status"], "completed", run["error"])
+        self.assertEqual([c[0] for c in self.calls], ["gemini", "gpt", "claude", "claude", "claude"])
+        self.assertIn("上次意见待核对", self.calls[-1][2])
+        self.assertNotIn("proposal_version", self.calls[-1][2])
+        self.assertEqual([v["proposal_version"] for v in run["entries"][0]["votes"]], [1, 1, 1])
+
     def test_reviewer_retry_keeps_completed_work(self):
-        run = self.launch(dict(mode="single", agents=["gpt"], outputs=["approved", "changes_requested"]),
+        run = self.launch(dict(mode="single", agents=["gpt"], route_agent="claude",
+                               outputs=["approved", "changes_requested"]),
                           ("验收回执", DONE), RuntimeError("review offline"), ("验证完成", PASS))
         self.assertEqual(run["status"], "waiting_human")
         self.assertEqual(run["entries"][0]["reviewer"], "claude")
@@ -112,6 +161,7 @@ class ReviewerRouting(FrameworkFixture, unittest.TestCase):
                           ("等待业务确认", dict(outcome="clarify")),
                           edges=[dict(id="a", source="test", outcome="consensus", target="end")])
         self.assertEqual(run["entries"][0]["outcome"], "clarify")
+        self.assertEqual(run["entries"][0]["route_actor"], "gemini")
         plans = self.api("GET", "/plan-history")["plans"]
         self.assertEqual(len(plans), 1)
         plan = self.api("GET", "/plan-history/" + plans[0]["id"])["plan"]
@@ -119,7 +169,7 @@ class ReviewerRouting(FrameworkFixture, unittest.TestCase):
         self.assertEqual(plan["event_id"], run["entries"][0]["receipts"][-1]["event_id"])
 
     def test_tampered_execution_receipt_cannot_take_a_wire(self):
-        run = self.launch(dict(module="review", agents=["gpt"]),
+        run = self.launch(dict(module="review", agents=["gpt"], route_agent="claude"),
                           ("越权", PASS), ("再试", dict(edge_id="d")))
         self.assertEqual([r[0] for r in self.calls], ["gpt", "gpt"])
         self.assertEqual(run["status"], "waiting_human")
@@ -145,7 +195,8 @@ class ReviewerRouting(FrameworkFixture, unittest.TestCase):
 
     def test_reviewer_cannot_switch_to_fallback_when_unavailable(self):
         self.api("PATCH", "/discussion", dict(auto_takeover=True, fallback_seats={"review":["gemini"]}))
-        run = self.launch(dict(module="review", agents=["gpt"]), ("发现问题", DONE), RuntimeError("HTTP 503"))
+        run = self.launch(dict(module="review", agents=["gpt"], route_agent="claude"),
+                          ("发现问题", DONE), RuntimeError("HTTP 503"))
         self.assertEqual([r[0] for r in self.calls], ["gpt", "claude"])
         self.assertEqual(run["status"], "waiting_human")
         self.assertTrue(run["entries"][0]["reviewing"])
@@ -199,7 +250,7 @@ class ReviewInteractions(FrameworkFixture, unittest.TestCase):
 
     def test_only_reviewer_resumes_after_clarification_and_fires_completion_once(self):
         draft = self.api("GET", "/workflow")
-        draft["graph"]["nodes"][2]["route_policy"] = "reviewer"
+        draft["graph"]["nodes"][2].update(route_policy="reviewer", route_agent="claude")
         self.api("PUT", "/workflow", dict(graph=draft["graph"], revision=draft["revision"]))
         held = self.launch(DONE, DONE, dict(edge_id="ask", reason="请确认时区"), PASS)
         entry = held["entries"][-1]

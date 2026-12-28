@@ -137,6 +137,21 @@ class WorkflowMetadataTests(FrameworkFixture, unittest.TestCase):
         _, snapshot = self.compile(value)
         self.assertEqual(snapshot["nodes"]["write"]["name"], "write")
 
+    def test_node_can_override_or_clear_a_module_reviewer(self):
+        module = dict(name="复用审查", mode="review_panel", route_agent="gemini")
+        self.full_api("PUT", "/api/workflow-modules/custom_review", dict(revision=0, module=module))
+        value = graph()
+        panel = value["nodes"][2]
+        panel.update(module="custom_review", agents=["gpt", "claude"])
+        for override, expected in (({}, "gemini"), (dict(route_agent="claude"), "claude"),
+                                   (dict(route_agent=None), "gpt")):
+            with self.subTest(override=override):
+                panel.update(override)
+                check, snapshot = self.compile(value)
+                self.assertTrue(check["valid"], check["errors"])
+                self.assertEqual(snapshot["nodes"]["review"]["route_agent"], expected)
+                self.assertEqual(snapshot["graph"], value)
+
     def test_running_names_labels_and_tasks_stay_frozen_after_module_update(self):
         module = dict(name="原实现名称", mode="single", agents=[], prompt="原说明", default_task="原任务正文",
                       outputs=["completed"], output_labels=dict(completed="原完成文案"),

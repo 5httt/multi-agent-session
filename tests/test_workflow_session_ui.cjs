@@ -57,6 +57,20 @@ test('workflow elapsed time uses the delivery boundary and does not wrap after a
   assert.doesNotMatch(day, /data-clock-start/);
 });
 
+test('完成报告分开显示执行席汇报和终审证据，兼容旧报告和单步直改', () => {
+  const { reportHtml } = require('../web/js/completion.js');
+  const work = {agent:'pi-2',name:'接口实现',entry_id:42,event_id:123,text:'修正 <b> 导出，3 项通过'};
+  const report = {basis:'panel',reviews:[{agent:'gpt',reason:'已复查',evidence:['实测空数据'],remaining:[],unverified:[]}]};
+  assert.doesNotMatch(reportHtml(report), /工作汇报/);
+  const html = reportHtml({...report,work_reports:[work]});
+  assert.match(html, /工作汇报.*接口实现.*@pi-2.*#123.*&lt;b&gt;.*@gpt.*已复查.*实测空数据/s);
+  const staged = reportHtml({...report,work_reports:[{...work,stage:1},{...work,stage:2,event_id:456}]});
+  assert.match(staged, /第 1 阶段.*#123.*第 2 阶段.*#456/s);
+  const direct = reportHtml({basis:'execution',reviews:[],entry_id:42,work_reports:[work],summary:work.text});
+  assert.match(direct, /末步没有独立终审.*工作汇报/s);
+  assert.equal(direct.split('3 项通过').length, 2);
+});
+
 test('stream hides complete and partial peer requests without swallowing the public reply', () => {
   const { cleanStreamText } = require('../web/js/state.js');
   const command = '[[COORDINATE {"action":"list_tasks"}]]';
@@ -221,6 +235,26 @@ test('running offers only pause; restart becomes available after the worker stop
   } finally {
     state.pendingSend.delete(state.activeChatId);
   }
+});
+
+test('人工选线的空审查记录不抹掉下一轮审查席位，也不伪造历史派发', () => {
+  const {workflowNodes} = require('../web/js/workflow_canvas.js');
+  const graph = {nodes:[{id:'review',module:'review',agents:['gpt']},{id:'build',module:'implement'}],edges:[]};
+  const skipped = {id:55,node_id:'review',status:'completed',route_actor:'user',members:[],task_id:null};
+  const run = {graph,revision:6,status:'running',current_entry_id:65,nodes:{
+    review:{mode:'review_panel',agents:['gpt'],route_agent:'gemini',exclude_previous_writer:true},
+    build:{mode:'worktree',agents:['gpt','gemini']},
+  },entries:[{id:24,node_id:'review',members:['backup']},skipped,{id:65,node_id:'build',members:['gpt','gemini']}]};
+  assert.deepEqual(workflowNodes(graph,run)[0].agents, ['gpt']);
+  assert.doesNotMatch(workflowOverviewHtml(run), /待选席位/);
+  assert.deepEqual(skipped.members, []);
+  run.entries.push({node_id:'review',members:[],resume_members:['gemini']});
+  assert.deepEqual(workflowNodes(graph,run)[0].agents, ['gemini']);
+  run.entries.push({node_id:'review',members:['backup']});
+  assert.deepEqual(workflowNodes(graph,run)[0].agents, ['backup']);
+  run.nodes.review.agents = [];
+  run.entries.push({node_id:'review',members:[]});
+  assert.match(workflowOverviewHtml(run), /待选席位/);
 });
 
 test('a running block shows the actual substitute and leaves the saved assignment intact', () => {

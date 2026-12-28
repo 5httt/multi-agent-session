@@ -39,6 +39,8 @@
 
 画布和基础流程共用 [worktree_runs.py](backend/projects/worktree_runs.py) 的并行实现。每次从磁盘建立本地 Git 快照，席位在独立工作树写入，合并后只向项目写回变更，保留原仓库的 HEAD、暂存区和远端配置。历史运行已绑定原仓库工作树的，仍沿用其旧基线。见 [并行回归](tests/test_workflow_parallel.py)。
 
+画布并行块的外部改动核对、合并 Agent 派发、两侧分支保留与用户选择见 [workflow_merge.py](backend/workflow_merge.py)。检查写回保护和冲突弹窗时，配合 [快照测试](tests/test_merge_snapshots.py) 与 [画布测试](tests/test_canvas_edits.cjs)。
+
 「模型与账号 → 下载与更新」使用 [client_downloads.js](web/js/client_downloads.js) 和 [release_api.py](backend/agents/release_api.py)。新增客户端需同步本机探测 [client_versions.py](backend/agents/client_versions.py)、官方版本与下载源 [client_releases.py](backend/agents/client_releases.py) 及[使用指南](GUIDE.md#环境依赖与下载)。页签加载仅读本地元数据，联网查版本由用户触发，下载交给浏览器。
 
 DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/installations.py) 按 Windows 安装记录或指定目录查找桌面版 DSH 和 DSHU，分别保存 `resources/runtime/cli/bin` 下的 `dsh.cmd` 和 `dsh-uncensored.cmd`，保留独立 CLI。[dsh.py](backend/agents/dsh.py) 为单次进程加载 [dsh_plugin.mjs](backend/agents/dsh_plugin.mjs)，复用客户端自己的插件和会话能力。不要把第三方 CLI 或用户配置加入源码。设置 `WORKBENCH_TEST_DSH` 指向各自启动文件可运行 [隔离回环测试](tests/test_dsh_integration.py)。
@@ -75,9 +77,13 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 画布步骤可自定义出口，同一出口可以有多个目标。选路只认当次快照的 `edge_id`，仅在目标唯一时兼容只报 `outcome`。原生工具在 `backend/agents/workflow_tools.py` 暂存本次派发的选择，`backend/workflow_routes.py` 校验并汇总席位意见，`backend/workflows.py` 在任务成功、必要的合并和终审完成后负责推进。一次进入最多走一条线，暂停、纠偏、投票或待人工选择都不能提前增加回环次数或生成交付报告。
 
+讨论步骤的方案版本由工作台管理。派发时，后端把版本记入 `runs.effective_params.workflow_proposal_version`。收到回执或恢复中断任务时，后端核对派发编号和版本，旧轮次的回执不能计入新一轮。席位同意时提交 `agree`，修订时提交 `refine` 和 `proposal` 正文。文本回执和 MCP 选线均无需填写版本号，旧客户端附带的版本号会被忽略。见 [多轮讨论与重试](tests/test_workflows.py)。
+
+工作流派发按实际执行模式和模块选择[默认阶段角色卡](backend/workflow_roles.py)，同块席位可复用。非空的席位阶段卡优先。采用的卡片记入 `runs.effective_params.stage_role_card`，不回填画布或全局角色。讨论名单取本次有效席位，接替后会更新。选线审查人核对回执，不继承原执行席的默认卡。见 [席位切换](tests/test_workflows.py) 和 [候补接替](tests/test_workflow_takeover.py)。
+
 [审查派发](backend/workflows.py) 按审查块的实际席位和选线审查人去重。多人且没有特别分工时，提示各席优先核对他人负责的分区。上游并行分工仅作参考，不传其他席位的角色卡。旧审查块的 `exclude_previous_writer` 不再影响派发和候补。旧规则导致的空审查步骤在用户点「继续」时恢复原席位。
 
-新块默认 `reviewer`。唯一业务去向自动交接，多个去向由本群审查席位或本块指定的 `route_agent` 决定。执行成员只交回执，讨论先达成同版共识，并行先合并。审查人拿到回执后才有选线工具，掉线只重试审查。人工门保持人工决定，旧运行按锁定策略处理。修改此处须覆盖 [审查选线与事件](tests/test_review_interactions.py)、[工具授权](tests/test_workflow_route_tools.py) 和 [并行合并](tests/test_workflow_parallel.py)。
+新块默认 `reviewer`。唯一业务去向自动交接，多个去向默认由本块 `agents[0]` 选线，显式指定的 `route_agent` 优先。节点写 `null` 可清除步骤库继承的选线人。运行快照固定实际选线人，禁止从当次发言顺序倒推第一席。执行成员只交回执，讨论先达成同版共识，并行先合并。审查人拿到回执后才有选线工具，掉线只重试审查。人工门保持人工决定，旧运行按锁定策略处理。修改此处须覆盖 [审查选线与事件](tests/test_review_interactions.py)、[工具授权](tests/test_workflow_route_tools.py) 和 [并行合并](tests/test_workflow_parallel.py)。
 
 全群新任务由 `POST /messages` 在同一事务内保存输入、绑定附件、校验草稿和创建运行，引用本条消息并返回 `workflow_run_id`。`stage_actions.start_workflow_revision` 标明默认启动版本。基础写入暂停时，`continuations` 额外提供绑定草稿版本的 `canvas` 选项。交付后同版默认接续，新版默认从头启动。见 [群聊投递测试](tests/test_delivery_interactions.py)。
 

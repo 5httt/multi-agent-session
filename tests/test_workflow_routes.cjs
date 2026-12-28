@@ -4,6 +4,7 @@ const {
   addWorkflowOutput, removeWorkflowOutput, connectWorkflowEdge, resolveDisplayNode, applyWorkflowModule,
   syncNodeModeAndEdges, buildModulePayloadFromNode, sanitizeGraphForApi, computeEdgeGeometry, edgeLayout, autoLayoutGraph,
   workflowRouteChoices, workflowOverviewHtml, workflowPlaybackHtml, workflowRouteRecommendations, moduleSeats, toggleModuleSeat,
+  workflowRouteCount, routeSeatOptions,
 } = require('../web/js/workflow_canvas.js');
 
 function setup() {
@@ -32,6 +33,33 @@ test('多去向默认审查人选线，外部审查席位可独立保存，人�
   const gate = resolveDisplayNode({...raw, mode:'human'}, modules);
   assert.equal(gate.route_policy, 'manual');
   assert.equal(gate.route_agent, undefined);
+});
+
+test('选线随块内顺序变化，支持指定群内其他人和清除步骤库继承，默认不写死席位', () => {
+  const {modules} = setup();
+  modules.get('review').route_agent = 'outside';
+  const raw = {id:'r', module:'review', agents:['pi-2','gpt']};
+  const options = () => routeSeatOptions(resolveDisplayNode(raw, modules), ['gpt','pi-2','outside']);
+  assert.match(options(), /value="outside" selected/);
+  raw.route_agent = null;
+  assert.match(options(), /value="">本块第一席 · @pi-2/);
+  raw.agents.reverse();
+  assert.match(options(), /value="">本块第一席 · @gpt/);
+  assert.doesNotMatch(options(), /selected/);
+  assert.equal(sanitizeGraphForApi({nodes:[raw]}).nodes[0].route_agent, null);
+  raw.agents = [];
+  assert.match(options(), /待选席位/);
+  assert.equal(modules.get('review').route_agent, 'outside');
+});
+
+test('流程面板和画布都按实际去向计数，排除讨论轮次上限并保留无连线的暂停出口', () => {
+  const node = {id:'d', mode:'round_robin', outputs:['consensus', 'round_limit']};
+  const graph = {edges:[{source:'d', outcome:'consensus', target:'a'}]};
+  assert.equal(workflowRouteCount(node,graph), 1);
+  graph.edges.push({source:'d',outcome:'consensus',target:'b'});
+  assert.equal(workflowRouteCount(node,graph), 2);
+  node.outputs.push('pause');
+  assert.equal(workflowRouteCount(node,graph), 3);
 });
 
 test('审查出口支持中文名与条件，可复用、可显式清除继承条件，保留内置出口', () => {

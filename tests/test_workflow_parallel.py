@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -57,6 +58,7 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.until(self.start(), "completed")
         for index, seat in enumerate(self.node["agents"], 1):
             prompt = prompts[seat]
+            self.assertIn("并行执行。先对照分工", prompt)
             self.assertIn(f"你是第 {index}/3 席 @{seat}", prompt)
             self.assertIn("1. @gemini · 主实现与共享接口", prompt)
             self.assertIn("2. @gpt · 独立验收用例和复测", prompt)
@@ -185,7 +187,14 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
             return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
         self.service.runner = run
         sent = self.send("两席同时开始")
-        self.until(sent["workflow_run_id"], "completed")
+        entry, = self.until(sent["workflow_run_id"], "completed")["entries"]
+        review = entry["merge_review"]
+        self.assertEqual((review["state"], review["current"]), ("published", entry["base_commit"]))
+        self.assertTrue(review["key"].startswith("merge-"))
+        self.assertTrue(review["can_restore"])
+        self.assertEqual(review["merged"], entry["merge_commit"])
+        self.assertIsNone(review.get("task_id"))
+        self.assertIsNone(review.get("deadline_ms"))
         self.assertCountEqual([c[:2] for c in self.calls], [("gpt", "worktree"), ("gemini", "worktree")])
         self.assertEqual(len({c[2] for c in self.calls}), 2)
         for actor in ("gpt", "gemini"):
@@ -282,6 +291,55 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         for filename in ("partial.txt","gemini.txt","claude.txt"):
             self.assertTrue((self.project / filename).exists())
 
+    def test_drop_departed_empty_worktree_preserves_other_results_and_history(self):
+        self.api("POST", "/participants", dict(id="workbuddy", agent_id="gemini"))
+        self.node.update(agents=["gpt", "workbuddy", "claude"])
+        self.node["agent_overrides"]["workbuddy"] = {"task": "旧分工"}
+        calls = []
+        def turn(actor, role, prompt, native, cwd, *args, **opts):
+            calls.append(actor)
+            if actor == "gemini":  # The fixture's client behind the workbuddy seat.
+                raise RuntimeError("WorkBuddy session/new 失败：Authentication required")
+            (cwd / (actor + ".txt")).write_text(actor)
+            return actor + '\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+
+        self.service.runner = turn
+        wid = self.start()
+        held = self.until(wid, "waiting_human")["entries"][0]
+        self.assertCountEqual(calls, ["gpt", "gemini", "claude"])
+        self.api("DELETE", "/participants/workbuddy")
+        self.node["agents"].remove("workbuddy")
+        del self.node["agent_overrides"]["workbuddy"]
+        self.api("PUT", "/workflow", dict(revision=1, graph=self.graph))
+        folder = Path(next(t["worktree"] for t in held["tasks"] if t["participant_id"] == "workbuddy"))
+        partial = folder / "partial.txt"
+        partial.write_text("local")
+        with self.assertRaisesRegex(ApiError, "工作树"):
+            self.action(wid, "apply_draft", run_revision=1, revision=2)
+        self.assertEqual(partial.read_text(), "local")
+        self.assertEqual(self.state(wid)["entries"][0]["members"], ["gpt", "workbuddy", "claude"])
+        partial.unlink()
+        self.node["task"] = "改变其他人的任务"
+        self.api("PUT", "/workflow", dict(revision=2, graph=self.graph))
+        with self.assertRaisesRegex(ApiError, "工作树"):
+            self.action(wid, "apply_draft", run_revision=1, revision=3)
+        del self.node["task"]
+        self.api("PUT", "/workflow", dict(revision=3, graph=self.graph))
+        self.action(wid, "apply_draft", run_revision=1, revision=4)
+        paused = self.state(wid)
+        self.assertEqual(paused["status"], "waiting_human")
+        self.assertEqual(paused["wait_reason"]["code"], "draft_applied")
+        current, = paused["entries"]
+        self.assertEqual(current["members"], ["gpt", "claude"])
+        self.assertEqual(current["base_commit"], held["base_commit"])
+        self.assertEqual(current["tasks"], held["tasks"])
+        self.assertFalse((self.project / "gpt.txt").exists())
+        self.action(wid, "resume")
+        self.assertTrue(self.until(wid, "completed")["entries"][0]["merge_commit"])
+        self.assertEqual(len(calls), 3)
+        for actor in ("gpt", "claude"):
+            self.assertEqual((self.project / (actor + ".txt")).read_text(), actor)
+
     def test_retry_preserves_successful_tip_and_resumes_only_failed_seat(self):
         folders = {"gpt": [], "claude": []}
         sessions = {"gpt": str(uuid.uuid4()), "claude": str(uuid.uuid4())}
@@ -336,62 +394,143 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertIn("席位", reason["message"])
         self.assertEqual(reason["task_id"], self.api("GET", "/stage-actions")["resume_task_id"])
 
-    def test_merge_only_requires_resolution_and_keeps_the_step_paused(self):
+    def test_resume_with_drift_checks_before_retrying_only_the_failed_worker(self):
+        external = self.project / "local.txt"
+
         def run(actor, role, prompt, native, cwd, *args, **opts):
-            self.calls.append(actor)
-            (cwd / "base.txt").write_text(actor)
-            return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+            self.calls.append((actor, role))
+            if role == "single":
+                self.assertIn("[[MERGE_RESULT ", prompt)
+                return '核对通过\n[[MERGE_RESULT {"status":"resolved","explanation":"本地文件可保留"}]]', str(uuid.uuid4())
+            if actor == "claude":
+                if self.calls.count((actor, role)) == 1:
+                    raise RuntimeError("测试中断")
+                self.assertIn("本地文件可保留", prompt)
+            (cwd / actor).write_text(actor)
+            return '已完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+
         self.service.runner = run
         wid = self.start()
-        entry, = self.until(wid, "waiting_human")["entries"]
-        with self.assertRaisesRegex(ApiError, "base.txt"):
-            self.action(wid, "merge_only")
+        failed, = self.until(wid, "waiting_human")["entries"]
+        self.assertEqual([t["status"] for t in failed["tasks"]], ["succeeded", "failed"])
+        external.write_bytes(b"local")
+        self.action(wid, "resume")
+        done, = self.until(wid, "completed")["entries"]
+        self.assertEqual(done["id"], failed["id"])
+        self.assertEqual(self.calls[2:], [("gpt", "single"), ("claude", "worktree"), ("gpt", "single")])
+        self.assertEqual(external.read_bytes(), b"local")
+        for actor in self.node["agents"]:
+            self.assertEqual((self.project / actor).read_text(), actor)
+
+    def test_merge_only_after_a_writeback_error_keeps_the_step_paused(self):
+        def run(actor, role, prompt, native, cwd, *args, **opts):
+            self.calls.append(actor)
+            (cwd / actor).write_text(actor)
+            return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+        self.service.runner = run
+        with patch.object(worktree_runs, "_write_back", side_effect=OSError("写回失败")):
+            wid = self.start()
+            self.until(wid, "waiting_human")
+            with self.assertRaisesRegex(ApiError, "写回失败"):
+                self.action(wid, "merge_only")
         self.assertIsNone(self.state(wid)["entries"][0]["merge_commit"])
-        staging = Path(entry["merge_worktree"])
-        (staging / "base.txt").write_text("resolved")
-        worktree_runs.commit(staging)
+        before = (self.project / "base.txt").read_bytes()
+        (self.project / "base.txt").write_bytes(b"external")
+        with self.assertRaisesRegex(ApiError, "需要合并负责人核对"):
+            self.action(wid, "merge_only")
+        self.assertEqual(self.state(wid)["status"], "waiting_human")
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"external")
+        (self.project / "base.txt").write_bytes(before)
         self.action(wid, "merge_only")
         paused = self.state(wid)
         self.assertEqual(paused["status"], "waiting_human")
         self.assertEqual(paused["wait_reason"]["code"], "merged_paused")
-        self.assertEqual(paused["entries"][0]["merge_commit"], worktree_runs.head(staging))
-        self.assertEqual((self.project / "base.txt").read_text(), "resolved")
+        entry, = paused["entries"]
+        self.assertEqual(entry["merge_commit"], worktree_runs.head(Path(entry["merge_worktree"])))
+        for actor in self.node["agents"]:
+            self.assertEqual((self.project / actor).read_text(), actor)
         with self.assertRaisesRegex(ApiError, "已合并"):
             self.action(wid, "merge_only")
         self.action(wid, "resume")
         self.until(wid, "completed")
         self.assertCountEqual(self.calls, ["gpt", "claude"])
 
-    def test_merge_conflict_survives_restart_and_retries_only_the_merge(self):
+    def test_merge_agent_must_belong_to_the_worktree_step(self):
+        for seat, valid in (("claude", True), (None, True), ("gemini", False), (["gpt"], False)):
+            with self.subTest(seat=seat):
+                self.node["merge_agent"] = seat
+                check = self.api("POST", "/workflow/validate", {"graph": self.graph})
+                self.assertEqual(check["valid"], valid, check["errors"])
+
+    def test_seat_conflict_dispatches_first_worker_separately_before_routing(self):
         self.node.pop("agent_overrides")
+        self.node["agents"].append("gemini")
+        release = threading.Event()
+        self.addCleanup(release.set)
+
         def run(actor, role, prompt, native, cwd, callback, cancel, **opts):
-            self.calls.append(actor)
-            (cwd / "base.txt").write_text(actor)
-            return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+            self.calls.append((actor, role, cwd, prompt))
+            if role == "worktree":
+                (cwd / ("tail.txt" if actor == "gemini" else "base.txt")).write_text(actor)
+                return actor + '\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+            self.assertIsNone(native)
+            self.assertNotIn("workflow_routes", opts["settings"])
+            (cwd / "base.txt").write_text("resolved")
+            release.wait(10)
+            return '已合并\n[[MERGE_RESULT {"status":"resolved","explanation":"两席修改均已保留"}]]', str(uuid.uuid4())
+
         self.service.runner = run
         wid = self.start()
-        before = self.until(wid, "waiting_human")
-        self.assertIn("合并", before["error"])
-        self.assertEqual(before["wait_reason"]["code"], "merge_failed")
-        for expected in ("@gpt", "@claude", "base.txt"):
-            self.assertIn(expected, before["error"])
-        self.assertNotIn("工作树已保留，可处理后重试合并", before["error"])
+        self.wait(lambda _: len(self.calls) == 4)
+        actor, role, cwd, prompt = self.calls[-1]
+        self.assertEqual((actor, role), ("gpt", "single"))
+        self.assertEqual(len({call[2] for call in self.calls} | {self.project}), 5)
+        self.assertIn("[[MERGE_RESULT ", prompt)
+        self.assertIn("本群未开启主动协作", prompt)
+        self.assertNotIn("ask_agent", prompt)
+        self.assertIn("base.txt", prompt)
+        held, = self.state(wid)["entries"]
+        self.assertEqual(held["merge_review"]["state"], "reviewing")
+        self.assertEqual(Path(held["merge_worktree"]), cwd)
+        self.assertIsNone(held["edge_id"])
+        self.assertIsNone(held["merge_commit"])
+        self.assertEqual([v["agent"] for v in held["votes"]], self.node["agents"])
+        self.assertEqual((self.project / "base.txt").read_text(), "base\n")
+        release.set()
+        entry, = self.until(wid, "completed")["entries"]
+        review = entry["merge_review"]
+        self.assertEqual((review["kind"], review["state"], review["agent"]), ("seats", "published", "gpt"))
+        self.assertEqual(review["explanation"], "两席修改均已保留")
+        self.assertEqual(entry["votes"], held["votes"])
+        self.assertEqual(len(self.calls), 4)
         self.assertEqual(worktree_runs.head(self.project), self.baseline)
-        entry, = before["entries"]
-        self.action(wid, "retry")
-        self.assertEqual(self.until(wid, "waiting_human")["error"], before["error"])
-        staging = Path(entry["merge_worktree"])
-        (staging / "base.txt").write_text("resolved")
-        worktree_runs.commit(staging)
-        from backend.room_app import RoomService
-        self.service.close()
-        self.service = RoomService(self.root, runner=run, native_store=False)
-        self.addCleanup(self.service.close)
-        self.action(wid, "retry")
-        after = self.until(wid, "completed")
-        self.assertCountEqual(self.calls, ["gpt", "claude"])
-        self.assertEqual(after["entries"][0]["id"], entry["id"])
         self.assertEqual((self.project / "base.txt").read_text(), "resolved")
+        self.assertEqual((self.project / "tail.txt").read_text(), "gemini")
+
+    def test_merger_can_consult_conflicting_seat_without_a_new_workflow_step(self):
+        self.api("POST", "/coordination", dict(action="settings", enabled=True, coordinator=""))
+
+        def run(actor, role, prompt, native, cwd, *args, **opts):
+            self.calls.append((actor, role))
+            if role == "worktree":
+                (cwd / "base.txt").write_text(actor)
+                return '完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+            if role == "direct":
+                self.assertIn("base.txt", prompt)
+                return "保留兼容逻辑并复测接口", "peer"
+            if self.calls.count((actor, role)) == 1:
+                self.assertIn("优先用 ask_agent", prompt)
+                return '[[COORDINATE {"action":"ask_agent","target":"claude","text":"base.txt 应保留哪些行为？","wait":true}]]', "merge"
+            self.assertIn("保留兼容逻辑并复测接口", prompt)
+            (cwd / "base.txt").write_text("resolved")
+            return '已协商\n[[MERGE_RESULT {"status":"resolved","explanation":"已保留兼容逻辑"}]]', "merge"
+
+        self.service.runner = run
+        entry, = self.until(self.start(), "completed")["entries"]
+        self.assertEqual(self.calls[2:], [("gpt", "single"), ("claude", "direct"), ("gpt", "single")])
+        self.assertEqual(self.api("GET", "/coordination")["requests"][0]["status"], "answered")
+        self.assertEqual((self.project / "base.txt").read_text(), "resolved")
+        self.assertEqual(len(entry["votes"]), 2)
 
     def test_pause_waits_for_parallel_members_and_keeps_project_clean(self):
         running = threading.Barrier(3)
@@ -466,6 +605,7 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
             self.assertEqual((nested / f"{actor}.txt").read_text(), actor)
 
     def test_dirty_project_keeps_index_and_only_receives_the_merged_changes(self):
+        self.node["merge_agent"] = "claude"
         base = self.project / "base.txt"
         base.write_bytes(b"staged\n")
         worktree_runs.git(self.project, "add", "base.txt")
@@ -474,6 +614,12 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         (self.project / "待删.txt").write_bytes(b"remove")
 
         def run(actor, role, prompt, native, cwd, *args, **opts):
+            self.calls.append((actor, role, cwd))
+            if role == "single":
+                self.assertIn("[[MERGE_RESULT ", prompt)
+                self.assertEqual((cwd / "unrelated").read_bytes(), b"mine")
+                self.assertEqual((cwd / "base.txt").read_bytes(), b"draft\r\nupdated\r\n")
+                return '核对通过\n[[MERGE_RESULT {"status":"resolved","explanation":"互不影响"}]]', str(uuid.uuid4())
             self.assertEqual((cwd / "base.txt").read_bytes(), b"draft\r\n")
             self.assertTrue((cwd / "待删.txt").exists())
             if actor == "gpt":
@@ -486,6 +632,12 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
 
         self.service.runner = run
         entry, = self.until(self.start(), "completed")["entries"]
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.calls[-1][:2], ("claude", "single"))
+        self.assertEqual(len({cwd for _, _, cwd in self.calls} | {self.project}), 4)
+        review = entry["merge_review"]
+        self.assertEqual((review["kind"], review["state"]), ("external", "published"))
+        self.assertFalse(review["conflicts"])
         self.assertRegex(entry["base_commit"], "^[a-f0-9]{40,64}$")
         self.assertEqual(worktree_runs.head(self.project), self.baseline)
         self.assertEqual(worktree_runs.git(self.project, "write-tree"), staged)
@@ -494,12 +646,18 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertFalse((self.project / "待删.txt").exists())
         self.assertEqual((self.project / "unrelated").read_bytes(), b"mine")
 
-    def test_concurrent_user_edit_blocks_all_writeback_then_retry_does_not_rerun_workers(self):
+    def hold_external_merge(self, reply='待确认\n[[MERGE_RESULT {"status":"blocked","explanation":"接口定义不兼容"}]]',
+                            *, edit=True):
         base = self.project / "base.txt"
-        original = base.read_bytes()
 
         def run(actor, role, prompt, native, cwd, *args, **opts):
-            self.calls.append(actor)
+            if role == "review":
+                return '同意\n[[WORKFLOW_RESULT {"outcome":"agree"}]]', str(uuid.uuid4())
+            self.calls.append((actor, role))
+            if role == "single":
+                if edit:
+                    (cwd / "base.txt").write_bytes(b"unapproved")
+                return reply, str(uuid.uuid4())
             if actor == "gpt":
                 (cwd / "base.txt").write_bytes(b"worker")
                 base.write_bytes(b"manual")
@@ -510,16 +668,241 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.service.runner = run
         wid = self.start()
         paused = self.until(wid, "waiting_human")
-        self.assertIn("base.txt", paused["error"])
-        self.assertEqual(paused["wait_reason"]["code"], "merge_failed")
+        self.assertEqual(paused["wait_reason"]["code"], "merge_decision")
+        entry = paused["entries"][-1]
+        self.assertCountEqual(self.calls, [("gpt", "worktree"), ("claude", "worktree"), ("gpt", "single")])
+        self.assertEqual(len(entry["tasks"]), 2)
+        self.assertIsNone(entry["merge_commit"])
+        self.assertIsNone(entry["edge_id"])
+        self.assertFalse(self.api("GET", "/stage-actions").get("resume_task_id"))
+        review = entry["merge_review"]
+        self.assertEqual((review["kind"], review["state"]), ("external", "decision"))
+        self.assertEqual(review["current"], review["left"])
+        self.assertNotEqual(review["base"], review["current"])
+        self.assertNotEqual(review["left_branch"], review["right_branch"])
+        self.assertIn("base.txt", review["conflicts"])
         self.assertEqual(base.read_bytes(), b"manual")
         self.assertFalse((self.project / "a.txt").exists())
-        base.write_bytes(original)
-        self.action(wid, "retry")
-        self.until(wid, "completed")
-        self.assertCountEqual(self.calls, ["gpt", "claude"])
-        self.assertEqual(base.read_bytes(), b"worker")
+        return wid, entry
+
+    def test_blocked_merge_survives_restart_and_only_explicit_choice_publishes(self):
+        from backend.room_app import RoomService
+        wid, held = self.hold_external_merge()
+        review = held["merge_review"]
+        self.assertEqual(review["explanation"], "接口定义不兼容")
+        self.service.close()
+        self.service = RoomService(self.root, runner=self.service.runner, native_store=False)
+        self.addCleanup(self.service.close)
+        recovered = self.state(wid)["entries"][0]["merge_review"]
+        self.assertEqual({k:v for k,v in recovered.items() if k != "server_ms"},
+                         {k:v for k,v in review.items() if k != "server_ms"})
+        with self.assertRaisesRegex(ApiError, "处理合并方案"):
+            self.api("POST", "/workflow/runs", dict(request_id="restart", restart_from=wid, entry_id=held["id"]))
+        for action, options in (("resume", {}), ("retry", {}), ("merge_only", {}), ("select", {"edge_id": "e"}),
+                                ("resolve_merge", {"key": review["key"], "choice": "invalid"})):
+            with self.subTest(action=action), self.assertRaises(ApiError):
+                self.action(wid, action, **options)
+        with self.assertRaises(ApiError) as exc:
+            self.action(wid, "resolve_merge", key="expired", choice="right")
+        self.assertEqual(exc.exception.code, 409)
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"manual")
+        self.assertFalse((self.project / "a.txt").exists())
+        self.action(wid, "resolve_merge", key=review["key"], choice="right")
+        entry, = self.until(wid, "completed")["entries"]
+        self.assertEqual(entry["id"], held["id"])
+        self.assertEqual(entry["votes"], held["votes"])
+        self.assertEqual(entry["merge_review"]["state"], "published")
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"worker")
         self.assertEqual((self.project / "a.txt").read_bytes(), b"other")
+
+    def test_invalid_merge_result_cannot_vote_or_publish_and_left_keeps_main(self):
+        wid, held = self.hold_external_merge('已完成\n[[WORKFLOW_RESULT {"edge_id":"e"}]]')
+        self.action(wid, "resolve_merge", key=held["merge_review"]["key"], choice="left")
+        done = self.until(wid, "completed")
+        entry, = done["entries"]
+        self.assertIn("用户选择保留「当前主目录」", done["completion"]["summary"])
+        self.assertNotIn("[[WORKFLOW_RESULT", done["completion"]["summary"])
+        self.assertEqual([v["agent"] for v in entry["votes"]], self.node["agents"])
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"manual")
+        self.assertFalse((self.project / "a.txt").exists())
+
+    def test_choice_and_explanation_reach_reviewer_and_next_block(self):
+        self.node["route_agent"] = "gemini"
+        self.graph["nodes"].append(dict(id="confirm", mode="human", outputs=["completed"]))
+        self.graph["edges"].extend([dict(id="ask", source="build", target="confirm", outcome="completed"),
+                                    dict(id="end-confirm", source="confirm", target="end", outcome="completed")])
+        wid, held = self.hold_external_merge()
+        reviews = []
+
+        def review(actor, role, prompt, native, cwd, *args, **opts):
+            reviews.append((actor, role, prompt))
+            return '需要确认\n[[WORKFLOW_RESULT {"edge_id":"ask"}]]', str(uuid.uuid4())
+
+        self.service.runner = review
+        self.action(wid, "resolve_merge", key=held["merge_review"]["key"], choice="left")
+        _, gate = self.until(wid, "waiting_human")["entries"]
+        self.assertEqual(reviews[0][:2], ("gemini", "review"))
+        for text in (reviews[0][2], gate["inputs"][0]["merge_summary"]):
+            self.assertIn("用户选择保留「当前主目录」", text)
+            self.assertIn("接口定义不兼容", text)
+
+    def test_resolved_reply_with_unedited_conflicts_still_needs_a_decision(self):
+        self.hold_external_merge('误报完成\n[[MERGE_RESULT {"status":"resolved","explanation":"已解决"}]]', edit=False)
+
+    def expire(self, entry, offset=0):
+        with self.service.tx() as db:
+            self.service.workflows.expire_merge(db, entry["id"], entry["merge_review"]["deadline_ms"] + offset)
+
+    def restore(self, wid, entry, choice, **overrides):
+        payload = dict(action="restore_merge", request_id=uuid.uuid4().hex,
+                       current_entry_id=self.state(wid)["current_entry_id"], entry_id=entry["id"],
+                       key=entry["merge_review"]["key"], choice=choice)
+        return self.api("POST", f"/workflow/runs/{wid}/actions", {**payload, **overrides})
+
+    def test_timeout_uses_workbench_once_and_git_tree_remains_reversible(self):
+        before = time.time_ns() // 1_000_000
+        wid, held = self.hold_external_merge()
+        review = held["merge_review"]
+        self.assertGreaterEqual(review["deadline_ms"], before + 30_000)
+        self.assertLessEqual(review["deadline_ms"], review["server_ms"] + 30_000)
+        self.assertTrue(all(t["tip"] for t in held["tasks"]))
+        self.expire(held, -1)
+        self.assertEqual(self.state(wid)["status"], "waiting_human")
+        self.expire(held)
+        self.expire(held)
+        run = self.until(wid, "completed")
+        published, = run["entries"]
+        self.assertTrue(published["merge_review"]["can_restore"])
+        self.assertTrue(published["merge_review"]["auto_applied"])
+        self.assertIn("超时", run["completion"]["summary"])
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"worker")
+        (self.project / "later").write_bytes(b"keep me")
+        key = uuid.uuid4().hex
+        response = self.restore(wid, published, "left", request_id=key)
+        self.assertEqual(response, self.restore(wid, published, "left", request_id=key, current_entry_id=published["id"]))
+        restored = self.until(wid, "completed")["entries"][-1]
+        self.assertEqual(restored["merge_review"]["restored_from"], published["id"])
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"manual")
+        self.assertFalse((self.project / "later").exists())
+        with self.assertRaises(ApiError):
+            self.restore(wid, published, "right", current_entry_id=published["id"])
+        self.restore(wid, restored, "backup")
+        self.assertEqual((self.project / "later").read_bytes(), b"keep me")
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"worker")
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(worktree_runs.head(self.project), self.baseline)
+
+    def test_timer_respects_hold_and_external_change(self):
+        wid, held = self.hold_external_merge()
+        self.action(wid, "hold_merge", key=held["merge_review"]["key"])
+        self.expire(held, 2000)
+        self.assertEqual(self.state(wid)["status"], "waiting_human")
+        self.assertFalse(self.state(wid)["entries"][0]["merge_review"].get("deadline_ms"))
+        self.action(wid, "recheck_merge", key=held["merge_review"]["key"])
+        again, = self.until(wid, "waiting_human")["entries"]
+        (self.project / "base.txt").write_bytes(b"later")
+        self.expire(again)
+        protected, = self.state(wid)["entries"]
+        self.assertIn("变化", protected["merge_review"]["hold_reason"])
+        self.assertFalse(protected["merge_review"].get("deadline_ms"))
+        self.assertEqual((self.project / "base.txt").read_bytes(), b"later")
+
+    def test_rollback_does_not_reuse_approval_and_can_redesign_after_completion(self):
+        self.node["route_agent"] = "gemini"
+        self.graph["nodes"].append(dict(id="confirm", mode="human", outputs=["completed"]))
+        self.graph["edges"].extend([dict(id="ask", source="build", target="confirm", outcome="completed"),
+                                    dict(id="end-confirm", source="confirm", target="end", outcome="completed")])
+        wid, held = self.hold_external_merge()
+        reviews = []
+
+        def inspect(actor, role, prompt, native, cwd, *args, **opts):
+            if role == "review":
+                reviews.append((cwd / "base.txt").read_bytes())
+                return '需要确认\n[[WORKFLOW_RESULT {"edge_id":"ask"}]]', str(uuid.uuid4())
+            self.assertEqual((cwd / "base.txt").read_text(), "base\n")
+            return '重新设计完成\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+
+        self.service.runner = inspect
+        self.expire(held)
+        build, gate = self.until(wid, "waiting_human")["entries"]
+        self.assertTrue(build["merge_review"]["can_restore"])
+        with self.assertRaises(ApiError):
+            self.restore(wid, build, "left", key="stale")
+        self.restore(wid, build, "left")
+        self.until(wid, "waiting_human")
+        self.assertEqual(reviews, [b"worker", b"manual"])
+        self.action(wid, "select", edge_id="end-confirm")
+        self.until(wid, "completed")
+        self.restore(wid, build, "redesign")
+        self.until(wid, "waiting_human")
+        self.assertEqual(reviews[-1].strip(), b"base")
+        self.assertEqual(len(reviews), 3)
+
+    def test_stale_disk_rejects_choice_and_rechecks_without_replaying_workers(self):
+        wid, held = self.hold_external_merge()
+        review = held["merge_review"]
+        base = self.project / "base.txt"
+        base.write_bytes(b"later")
+        for choice in ("left", "right", "redesign"):
+            with self.subTest(choice=choice):
+                with self.assertRaises(ApiError) as exc:
+                    self.action(wid, "resolve_merge", key=review["key"], choice=choice)
+                self.assertEqual(exc.exception.code, 409)
+                self.assertEqual(base.read_bytes(), b"later")
+                self.assertFalse((self.project / "a.txt").exists())
+        self.action(wid, "recheck_merge", key=review["key"])
+        current = self.until(wid, "waiting_human")["entries"][0]["merge_review"]
+        self.assertNotEqual(current["key"], review["key"])
+        self.assertNotEqual(current["current"], review["current"])
+        self.assertEqual(current["state"], "decision")
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.calls[-1], ("gpt", "single"))
+        self.action(wid, "resolve_merge", key=current["key"], choice="left")
+        self.until(wid, "completed")
+        self.assertEqual(base.read_bytes(), b"later")
+
+    def test_redesign_without_discussion_restarts_implementation_from_base(self):
+        wid, held = self.hold_external_merge()
+        restarted = []
+
+        def redo(actor, role, prompt, native, cwd, *args, **opts):
+            restarted.append((actor, role, prompt, (cwd / "base.txt").read_text()))
+            (cwd / actor).write_text("new")
+            return '已重做\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', str(uuid.uuid4())
+
+        self.service.runner = redo
+        self.action(wid, "resolve_merge", key=held["merge_review"]["key"], choice="redesign")
+        first, second = self.until(wid, "completed")["entries"]
+        self.assertEqual(first["merge_review"]["state"], "redesign")
+        self.assertEqual((first["id"], second["node_id"]), (held["id"], "build"))
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertCountEqual([row[:2] for row in restarted], [("gpt", "worktree"), ("claude", "worktree")])
+        for _, _, prompt, initial in restarted:
+            self.assertIn("接口定义不兼容", prompt)
+            self.assertEqual(initial, "base\n")
+        self.assertEqual((self.project / "base.txt").read_text(), "base\n")
+        self.assertFalse((self.project / "a.txt").exists())
+
+    def test_redesign_returns_to_last_discussion_before_restarting_workers(self):
+        self.graph["nodes"].append(dict(id="talk", module="discussion", agents=["gemini"]))
+        self.graph["edges"][0]["target"] = "talk"
+        self.graph["edges"].append(dict(id="agree", source="talk", outcome="consensus", target="build"))
+        wid, held = self.hold_external_merge()
+        restarted = []
+
+        def discuss(actor, role, prompt, native, cwd, *args, **opts):
+            restarted.append((actor, prompt, (cwd / "base.txt").read_text()))
+            raise RuntimeError("暂停核对重新讨论的输入")
+
+        self.service.runner = discuss
+        self.action(wid, "resolve_merge", key=held["merge_review"]["key"], choice="redesign")
+        entries = self.until(wid, "waiting_human")["entries"]
+        self.assertEqual([e["node_id"] for e in entries], ["talk", "build", "talk"])
+        (actor, prompt, initial), = restarted
+        self.assertEqual((actor, initial), ("gemini", "base\n"))
+        self.assertIn("接口定义不兼容", prompt)
 
     def test_setup_error_can_resume_same_entry_from_current_files(self):
         with patch.object(worktree_runs, "snapshot", side_effect=OSError("测试快照故障")):

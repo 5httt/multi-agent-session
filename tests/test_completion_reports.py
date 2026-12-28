@@ -48,6 +48,8 @@ class CompletionReports(FrameworkFixture, unittest.TestCase):
         again = self.done(run)
         self.assertNotEqual(again["completion"]["id"], delivery["id"])
         self.assertEqual(again["timing"], again["completion"]["timing"])
+        self.assertEqual(len(again["completion"]["work_reports"]), 1)
+        self.assertGreater(again["completion"]["work_reports"][0]["event_id"], delivery["id"])
         events = {e["id"]: e for e in self.api("GET", "/view")["events"]}
         sent = datetime.fromisoformat(events[followup["seq"]]["created_at"].replace("Z", "+00:00"))
         self.assertEqual(again["timing"]["started_ms"], round(sent.timestamp() * 1000))
@@ -76,6 +78,9 @@ class CompletionReports(FrameworkFixture, unittest.TestCase):
         self.assertEqual(first["reviews"][0]["unverified"], ["线上联调"])
         self.assertEqual(first["reviews"][1]["remaining"], ["低优先级样式调整"])
         self.assertEqual(first["reviews"][1]["evidence"], ["回归 12 项通过"])
+        work, = first["work_reports"]
+        self.assertEqual((work["agent"], work["text"]), ("gpt", "实现了订单查询"))
+        self.assertEqual(work["event_id"], flow["entries"][0]["event_id"])
         self.assertEqual(self.api("GET", "/completion-reports/" + str(first["id"]))["report"], first)
         self.send("继续")
         again = self.done(flow)["completion"]

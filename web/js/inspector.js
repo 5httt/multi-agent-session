@@ -1,14 +1,14 @@
 'use strict';
 
 import { api, openSseStream, uploadDraftFiles } from './api.js';
-import { bindLocalControls, localLoginControls, localRefreshButton } from './hub.js';
+import { bindLocalControls, codexQuotaHtml, localLoginControls, localRefreshButton, readCodexQuota } from './hub.js';
 import { openAttachmentPreviewModal, openForwardModal, openProjectLibraryModal } from './library.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { bindRoundLimit, roundLimitField } from './round_limit.js';
+import { workflowSettings, setWorkflowReviewer, routeSeatOptions, saveWorkflowDefault } from './workflow_canvas.js';
 import {
   $,
   ACTIVE_RUN_STATUSES,
-  BRAND,
   DELIVERY_STATUS_META,
   EFFORT_LABELS,
   FALLBACK_STAGE_LABELS,
@@ -17,7 +17,6 @@ import {
   runLabel,
   RUN_STATUS_LABELS,
   SOURCE_KIND_LABELS,
-  SYNC_LABELS,
   actorBadgeHtml,
   agentLabel,
   seatIdentity,
@@ -54,11 +53,11 @@ let hooks = {
   onRefreshChat: async () => {},
   onRefreshSources: async () => {},
   onRunAction: async () => {},
-  onRefreshProject: async () => {},
   onEditProject: () => {},
   onEditAgent: () => {},
   onOpenHub: () => {},
   onOpenSkills: () => {},
+  onEditWorkflow: () => {},
   onLoadModels: async () => {},
 };
 
@@ -302,8 +301,10 @@ export function renderInspector(force = false) {
       (!force || document.activeElement.matches('input[type="text"], input[type="number"]'))) return;
   body.dataset.panel = panel;
   const expandedSeatCat = expandedKey ? state.modelsBySeat.get(expandedKey) : null;
+  const projectSeats = state.inspectorTab === 'project' ? (state.chatData?.participants || []).map(projectSeatHtml) : [];
+  const flow = state.inspectorTab === 'flow' ? workflowSettings() : null;
   const sig = JSON.stringify(state.inspectorTab === 'flow' ? [
-    panel, proj?.id, state.chatData?.participants?.map((p) => [p.id, seatIdentity(p).title]),
+    panel, proj?.id, flow, state.chatData?.participants?.map((p) => [p.id, seatIdentity(p).title]),
     state.discussion && { ...state.discussion, rounds: undefined },
   ] : [
     state.activeChatId,
@@ -311,7 +312,6 @@ export function renderInspector(force = false) {
     state.expandedSeatId,
     state.seatParamScope,
     [...state.manualModelOpen].sort(),
-    [...state.syncingRunners].sort(),
     state.seatModelSerials.has(expandedKey),
     seatCatalogErrors.get(expandedKey),
     expandedSeatCat?.client_name,
@@ -319,7 +319,7 @@ export function renderInspector(force = false) {
     expandedSeatCat?.status,
     expandedSeatCat?.models?.map((m) => [m.id, m.efforts]),
     proj?.id,
-    proj?.members?.map((m) => [m.runner, m.status, m.detail]),
+    projectSeats,
     state.chatData?.chat?.phase,
     state.chatData?.participants,
     state.discussion,
@@ -337,8 +337,8 @@ export function renderInspector(force = false) {
   }
 
   if (state.inspectorTab === 'seats') renderSeatsTab(body);
-  else if (state.inspectorTab === 'flow') renderFlowTab(body);
-  else renderProjectTab(body, proj);
+  else if (state.inspectorTab === 'flow') renderFlowTab(body, flow);
+  else renderProjectTab(body, proj, projectSeats);
 }
 
 // ==================== TAB 1: MEMBERS (CLEAN ACCORDION) ====================
@@ -892,8 +892,45 @@ function renderSeatsTab(body) {
   });
 }
 
-// ==================== TAB 2: WORKFLOW (PRESETS + CLEAN ESSENTIALS) ====================
-function renderFlowTab(body) {
+// ==================== TAB 2: WORKFLOW ====================
+function flowSummaryHtml(flow, participants) {
+  if (!flow || flow.loading) return '<div class="card-actor-role">正在读取本群流程…</div>';
+  const seats = participants.map(p => p.id);
+  const title = flow.steps.length ? flow.name : '尚未设置本群默认工作流';
+  const version = flow.dirty ? '当前修改 · 未设为默认' : flow.revision ? `本群默认 · v${flow.revision}` : '本群流程';
+  return `<section class="card flow-summary">
+    <div class="ins-row"><span class="ins-label">${version}</span>
+      <button type="button" class="link-btn" data-edit-flow="">打开画布 ↗</button>
+    </div>
+    <strong>${escapeHtml(title)}</strong>
+    ${flow.liveId ? `<div class="kv-box">本次运行 #${flow.liveId} · ${escapeHtml(flow.liveName || '工作流')}
+      ${flow.liveReviewers?.length ? `<div>${escapeHtml(flow.liveReviewers.join('、'))}</div>` : ''}
+      <div class="card-actor-role">下方编辑本群流程，保存后不会立即切换本次运行。</div></div>` : ''}
+    ${flow.conflict ? `<div class="inline-err">${escapeHtml(flow.conflict)}</div>` : ''}
+    ${!flow.steps.length ? '<div class="card-actor-role">打开画布，从模板开始或自己搭建流程。</div>' : `
+      <div class="card-actor-role">多条去向默认由本块第一席选线。也可固定给一位群成员。点块名调整执行席位和顺序。</div>
+      ${flow.steps.map(step => {
+        const id = escapeHtml(step.id);
+        const name = escapeHtml(step.name);
+        const reviewer = step.policy === 'reviewer';
+        const legacy = step.policy === 'auto';
+        const summary = reviewer || legacy ? (step.routes > 1 ? '选线人' : '自动交接')
+          : step.label + (step.route_agent ? ' · @' + step.route_agent : '');
+        return `<div class="flow-step" data-flow-step="${id}">
+          <div class="ins-row"><button type="button" class="link-btn" data-edit-flow="${id}" title="在画布编辑此块">${name}</button>
+            <span class="card-actor-role">${escapeHtml(summary)}</span></div>
+          ${step.agents?.length ? `<div class="card-actor-role">执行 · ${step.agents.map(s => '@' + escapeHtml(s)).join('、')}</div>` : ''}
+          ${(reviewer || legacy) && step.routes > 1 ? `<select class="select" data-flow-reviewer="${id}" aria-label="${name}选线人">
+            ${legacy ? `<option selected disabled>${step.agents.length === 1 ? '由执行席 @' + escapeHtml(step.agents[0]) + ' 直接选线' : escapeHtml(step.label)}</option>` : ''}
+            ${routeSeatOptions(step, seats)}</select>` : ''}
+        </div>`;
+      }).join('')}
+      ${flow.dirty ? `<button class="btn btn-primary btn-full" type="button" id="fl-save-workflow" ${flow.conflict ? 'disabled' : ''}>将当前画布设为本群默认</button>` : ''}
+    `}
+  </section>`;
+}
+
+function renderFlowTab(body, flow) {
   const chat = state.chatData?.chat;
   const participants = state.chatData?.participants || [];
   const cid = state.activeChatId;
@@ -928,11 +965,20 @@ function renderFlowTab(body) {
           ? 'classic'
           : '';
 
+  const basic = flow && !flow.loading && !flow.steps.length && !flow.liveId && !flow.conflict;
   body.innerHTML = `
+    ${flowSummaryHtml(flow, participants)}
+    <form id="flow-form" class="flow-clean-form">
+      <div class="ins-row">
+        <span class="ins-label">本群协作设置</span>
+        <button type="button" id="fl-reset" class="link-btn" ${draft ? '' : 'hidden'}>撤销未保存修改</button>
+      </div>
+      ${basic ? `<details class="clean-fold" id="fl-basic">
+      <summary>基础模式设置（未使用工作流时）</summary>
+      <div class="clean-fold-body">
     <div class="field-group">
       <div class="ins-row">
         <span class="ins-label">快速选择协作模式</span>
-        <button type="button" id="fl-reset" class="link-btn" ${draft ? '' : 'hidden'}>撤销未保存修改</button>
       </div>
       <div class="preset-stack">
         <button type="button" class="preset-card${activePreset === 'parallel_gate' ? ' active' : ''}" data-preset="parallel_gate">
@@ -950,7 +996,6 @@ function renderFlowTab(body) {
       </div>
     </div>
 
-    <form id="flow-form" class="flow-clean-form">
       <div class="card">
         <div class="form-grid-2">
           <div class="field-group">
@@ -967,25 +1012,7 @@ function renderFlowTab(body) {
           <input id="fl-manual" type="checkbox" ${cfg.manual_approval ? 'checked' : ''} />
           <span>方案产出后先停下，由我拍板确认</span>
         </label>
-        <label class="clean-check" title="开启后，对持续分歧或缺失的关键偏好显示提问卡（即时保存）">
-          <input id="fl-allow-questions" type="checkbox" ${cfg.allow_discussion_questions ? 'checked' : ''} />
-          <span>允许讨论席位主动向我提问（即时生效）</span>
-        </label>
       </div>
-
-      <div class="card">
-        <div class="ins-row">
-          <label class="clean-check" style="margin:0">
-            <input id="fl-auto-takeover" type="checkbox" ${cfg.auto_takeover ? 'checked' : ''} />
-            <span>失败自动候补接替（限流/额度/服务不可用）</span>
-          </label>
-        </div>
-        <details class="clean-fold" ${cfg.auto_takeover ? 'open' : ''}>
-          <summary>候补席位顺序映射</summary>
-          <div class="clean-fold-body" id="fl-fallback-box"></div>
-        </details>
-      </div>
-
       <div class="card">
         <div class="field-group">
           <span class="card-actor-role">代码执行方式</span>
@@ -1059,6 +1086,25 @@ function renderFlowTab(body) {
         </div>
       </details>
 
+      </div>
+      </details>` : ''}
+      <div class="card">
+        <label class="clean-check" title="开启后，对持续分歧或缺失的关键偏好显示提问卡（即时保存）">
+          <input id="fl-allow-questions" type="checkbox" ${cfg.allow_discussion_questions ? 'checked' : ''} />
+          <span>允许讨论席位主动向我提问（即时生效）</span>
+        </label>
+        <div class="ins-row">
+          <label class="clean-check" style="margin:0">
+            <input id="fl-auto-takeover" type="checkbox" ${cfg.auto_takeover ? 'checked' : ''} />
+            <span>失败自动候补接替（限流/额度/服务不可用）</span>
+          </label>
+        </div>
+        <details class="clean-fold" ${cfg.auto_takeover ? 'open' : ''}>
+          <summary>候补席位顺序映射</summary>
+          <div class="clean-fold-body" id="fl-fallback-box"></div>
+        </details>
+      </div>
+
       <div class="card">
         <div class="ins-row">
           <span class="ins-label">Skill 注入（${(cfg.skill_injections || []).length}）</span>
@@ -1090,10 +1136,27 @@ function renderFlowTab(body) {
         }
       </div>
 
-      <button type="submit" class="btn btn-primary btn-full" id="fl-save">保存流程设置</button>
-      <button type="submit" class="btn btn-secondary btn-full" id="fl-default">保存并设为新群默认</button>
+      <button type="submit" class="btn btn-secondary btn-full" id="fl-save">保存本群协作设置</button>
+      ${basic ? '<button type="submit" class="btn btn-secondary btn-full" id="fl-default">保存并设为新群默认</button>' : ''}
     </form>
   `;
+
+  body.querySelectorAll('[data-edit-flow]').forEach(btn => {
+    btn.onclick = () => hooks.onEditWorkflow(btn.dataset.editFlow);
+  });
+  body.querySelectorAll('[data-flow-reviewer]').forEach(select => {
+    select.onchange = () => {
+      if (state.activeChatId !== cid) return;
+      setWorkflowReviewer(select.dataset.flowReviewer, select.value, flow.editSerial);
+      renderInspector(true);
+    };
+  });
+  body.querySelector('#fl-save-workflow')?.addEventListener('click', async e => {
+    if (state.activeChatId !== cid) return;
+    e.currentTarget.disabled = true;
+    await saveWorkflowDefault();
+    if (state.activeChatId === cid) renderInspector(true);
+  });
 
   const orderState = allOrdered.map((id) => ({ id, enabled: order.includes(id) }));
   const renderOrderList = () => {
@@ -1133,7 +1196,7 @@ function renderFlowTab(body) {
       };
     });
   };
-  renderOrderList();
+  if (basic) renderOrderList();
 
   const renderStepsList = () => {
     const box = body.querySelector('#fl-steps-list');
@@ -1175,7 +1238,7 @@ function renderFlowTab(body) {
       };
     });
   };
-  renderStepsList();
+  if (basic) renderStepsList();
 
   const fallbackStages = Object.keys(FALLBACK_STAGE_LABELS);
   const fallbackState = {};
@@ -1281,47 +1344,53 @@ function renderFlowTab(body) {
 
   body.querySelector('#fl-open-skills')?.addEventListener('click', () => hooks.onOpenSkills());
 
-  body.querySelector('#fl-add-step').onclick = () => {
-    if (!participants.length) return toast('请先添加群聊成员');
-    steps.push({ role: 'backend', seat: participants[0].id, instruction: '' });
-    renderStepsList();
-    remember();
-  };
-
   const execSel = body.querySelector('#fl-exec');
-  const updatePresetHighlight = () => {
-    const mode = body.querySelector('#fl-mode').value;
-    const manual = body.querySelector('#fl-manual').checked;
-    const selected = execSel.value === 'worktree' ? 'worktree'
-      : mode === 'parallel' && manual ? 'parallel_gate'
-        : mode === 'sequential' && !manual ? 'classic' : '';
-    body.querySelectorAll('[data-preset]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.preset === selected);
-    });
-  };
-  execSel.onchange = () => {
-    body.querySelector('#fl-serial-box').hidden = execSel.value !== 'serial';
-    body.querySelector('#fl-writers-box').hidden = execSel.value === 'serial';
-    updatePresetHighlight();
-  };
-  body.querySelector('#fl-mode').addEventListener('change', updatePresetHighlight);
-  body.querySelector('#fl-manual').addEventListener('change', updatePresetHighlight);
-
-  body.querySelectorAll('[data-preset]').forEach((btn) => {
-    btn.onclick = () => {
-      const preset = btn.dataset.preset;
-      body.querySelector('#fl-mode').value = preset === 'classic' ? 'sequential' : 'parallel';
-      body.querySelector('#fl-manual').checked = preset !== 'classic';
-      execSel.value = preset === 'worktree' ? 'worktree' : 'serial';
-      execSel.onchange();
+  if (basic) {
+    body.querySelector('#fl-add-step').onclick = () => {
+      if (!participants.length) return toast('请先添加群聊成员');
+      steps.push({ role: 'backend', seat: participants[0].id, instruction: '' });
+      renderStepsList();
       remember();
-      toast('模式已切换，保存后生效');
     };
-  });
 
-  const readRoundLimit = bindRoundLimit(body, 'fl-rounds');
+    const updatePresetHighlight = () => {
+      const mode = body.querySelector('#fl-mode').value;
+      const manual = body.querySelector('#fl-manual').checked;
+      const selected = execSel.value === 'worktree' ? 'worktree'
+        : mode === 'parallel' && manual ? 'parallel_gate'
+          : mode === 'sequential' && !manual ? 'classic' : '';
+      body.querySelectorAll('[data-preset]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.preset === selected);
+      });
+    };
+    execSel.onchange = () => {
+      body.querySelector('#fl-serial-box').hidden = execSel.value !== 'serial';
+      body.querySelector('#fl-writers-box').hidden = execSel.value === 'serial';
+      updatePresetHighlight();
+    };
+    body.querySelector('#fl-mode').addEventListener('change', updatePresetHighlight);
+    body.querySelector('#fl-manual').addEventListener('change', updatePresetHighlight);
+
+    body.querySelectorAll('[data-preset]').forEach((btn) => {
+      btn.onclick = () => {
+        const preset = btn.dataset.preset;
+        body.querySelector('#fl-mode').value = preset === 'classic' ? 'sequential' : 'parallel';
+        body.querySelector('#fl-manual').checked = preset !== 'classic';
+        execSel.value = preset === 'worktree' ? 'worktree' : 'serial';
+        execSel.onchange();
+        remember();
+        toast('模式已切换，保存后生效');
+      };
+    });
+  }
+  const readRoundLimit = basic && bindRoundLimit(body, 'fl-rounds');
   const form = body.querySelector('#flow-form');
   const readFields = () => {
+    const common = {
+      auto_takeover: Boolean(body.querySelector('#fl-auto-takeover')?.checked),
+      fallback_seats: Object.fromEntries(fallbackStages.map((s) => [s, [...(fallbackState[s] || [])]])),
+    };
+    if (!basic) return common;
     const rtRaw = body.querySelector('#fl-round-timeout').value;
     return {
       mode: body.querySelector('#fl-mode').value,
@@ -1330,8 +1399,7 @@ function renderFlowTab(body) {
       consensus_policy: body.querySelector('#fl-consensus').value,
       manual_approval: body.querySelector('#fl-manual').checked,
       auto_scope: body.querySelector('#fl-auto-scope').checked,
-      auto_takeover: Boolean(body.querySelector('#fl-auto-takeover')?.checked),
-      fallback_seats: Object.fromEntries(fallbackStages.map((s) => [s, [...(fallbackState[s] || [])]])),
+      ...common,
       order: orderState.filter((x) => x.enabled).map((x) => x.id),
       assignments: {
         synthesis: body.querySelector('#fl-synth').value,
@@ -1350,7 +1418,7 @@ function renderFlowTab(body) {
   const baseline = {...saved, fallback_seats: Object.fromEntries(fallbackStages.map((s) => [s, saved.fallback_seats?.[s] || []]))};
   function remember(event) {
     if (event?.target === allowQChk || cid !== state.activeChatId) return;
-    const {assignments, ...fields} = readFields();
+    const {assignments = {}, ...fields} = readFields();
     for (const role of Object.keys(assignments)) {
       if (assignments[role] === saved.assignments?.[role]) delete assignments[role];
     }
@@ -1374,16 +1442,17 @@ function renderFlowTab(body) {
     const saveBtn = body.querySelector('#fl-save');
     const defaultBtn = body.querySelector('#fl-default');
     const patch = readFields();
-    if (!patch.order.length) {
+    if (basic && !patch.order.length) {
       toast('请至少保留一位参议成员');
       return;
     }
-    if (patch.execution !== 'serial' && steps.length) {
+    if (basic && patch.execution !== 'serial' && steps.length) {
       toast('已保留自定义串行阶段；请切回串行，或先删除这些阶段再保存其他执行方式');
       return;
     }
     const submitted = flowDrafts.get(cid);
-    saveBtn.disabled = defaultBtn.disabled = true;
+    if (defaultBtn) defaultBtn.disabled = true;
+    saveBtn.disabled = true;
     let flowSaved = false;
     try {
       await api.patchDiscussion(cid, patch);
@@ -1402,7 +1471,8 @@ function renderFlowTab(body) {
         toast(asDefault && flowSaved ? '当前群已保存。' + err.message : err.message);
       }
     } finally {
-      saveBtn.disabled = defaultBtn.disabled = false;
+      if (defaultBtn) defaultBtn.disabled = false;
+      saveBtn.disabled = false;
     }
   };
 }
@@ -1410,32 +1480,61 @@ function renderFlowTab(body) {
 const flowDrafts = new Map();
 
 // ==================== TAB 3: PROJECT STATUS + COLLAPSED RUN LOG ====================
-function renderProjectTab(body, proj) {
+const checkingQuotas = new Set();
+
+function projectQuotaHtml(account) {
+  const codex = account?.runner === 'gpt';
+  if (!codex && account?.client_id !== 'antigravity') return '暂不支持查询额度';
+  const {id, status} = account;
+  if (['needs_login', 'logging_in', 'blocked', 'missing'].includes(status)) return '暂无法查询额度';
+  if (codex) {
+    const cached = codexQuotaHtml(id);
+    if (cached) return cached;
+  }
+  const busy = checkingQuotas.has(id);
+  const detail = codex ? '额度待查询' : account.detail || '暂未取得额度';
+  return `<div class="ins-row"><span>${escapeHtml(detail)}</span>
+    <button type="button" class="link-btn" data-quota-refresh="${escapeHtml(id)}" ${busy ? 'disabled' : ''}>
+      ${busy ? '查询中…' : '刷新额度'}</button></div>`;
+}
+
+function projectSeatHtml(seat) {
+  const aid = seat.project_agent_id || seat.agent_id;
+  const agent = getAgentById(aid);
+  const src = agent?.source_config || {};
+  const inherited = state.chatData.members?.find(m => m.runner === seat.agent_id)?.settings;
+  const opts = {...inherited, ...src.params, ...seat.project_overrides, ...seat.overrides};
+  const cached = state.modelsBySeat.get(`${state.activeChatId}:${seat.id}`);
+  const catalog = cached?.agent_id === aid ? cached : state.modelsByAgent.get(aid);
+  const providerId = opts.provider_id || src.provider_id || catalog?.provider_id;
+  const provider = providerId && state.providers.find(p => p.id === providerId);
+  const accountId = opts.account_id || src.account_id || catalog?.login_account_id || agent?.login_account_id;
+  const selected = !providerId && state.accounts.find(a => a.id === accountId);
+  const account = selected?.login_account_id ? state.accounts.find(a => a.id === selected.login_account_id) : selected;
+  const local = state.clients.find(c => c.agent_id === aid);
+  const status = accountId && !providerId ? account?.status || 'unknown' :
+    local?.login_status || (providerId === catalog?.provider_id || !providerId ? catalog?.login_status : null);
+  const identity = seatIdentity(seat, opts.model);
+  const title = provider && agent?.source_kind !== 'custom_cli' ? `${provider.name} @${seat.id}` : identity.title;
+  const effort = opts.effort || agent?.effort || 'auto';
+  const label = title === identity.title && (provider?.name || catalog?.provider_name ||
+    (account?.label !== identity.client && account?.label));
+  const auth = [label, status && (LOGIN_LABELS[status] || status)].filter(Boolean).join(' · ');
+  return `<div class="compact-sync-item" data-project-seat="${escapeHtml(seat.id)}">
+    <div class="compact-sync-row">
+      <div class="card-actor">${actorBadgeHtml(seat, 'xs')}<span class="card-actor-name">${escapeHtml(title)}</span></div>
+      <button type="button" class="link-btn" data-configure-seat="${escapeHtml(seat.id)}">配置席位</button>
+    </div>
+    <div class="compact-sync-note">${escapeHtml(identity.modelName)} · ${escapeHtml(EFFORT_LABELS[effort] || effort)}</div>
+    ${auth ? `<div class="compact-sync-note">${escapeHtml(auth)}</div>` : ''}
+    <div class="compact-sync-note">${!providerId && accountId && !account ? '账号信息待确认，暂无法查询额度' : projectQuotaHtml(account)}</div>
+  </div>`;
+}
+
+function renderProjectTab(body, proj, projectSeats) {
   const mcpEntries = Object.entries(proj.mcp_servers || {});
   const nativeData = state.projectNativeSessions.get(proj.id);
   const runs = (state.chatData?.runs || []).slice().reverse();
-
-  const syncRows = (proj.members || []).map((m) => {
-    const runner = m.runner;
-    const [label, cls] = SYNC_LABELS[m.status] || [m.status, ''];
-    const busy = state.syncingRunners.has(proj.id + ':' + runner) || state.syncingRunners.has(proj.id + ':all');
-    const note = m.status !== 'ready' ? m.native_project_error || m.detail || '' : '';
-    return `
-      <div class="compact-sync-item">
-        <div class="compact-sync-row">
-          <div class="card-actor">
-            ${actorBadgeHtml(runner, 'xs')}
-            <span class="card-actor-name">${escapeHtml(m.client_name || BRAND[runner]?.name || runner)}</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px">
-            <span class="sync-badge ${cls}">${escapeHtml(label)}</span>
-            <button type="button" class="link-btn" data-sync-one="${runner}" ${busy ? 'disabled' : ''}>${busy ? '同步中' : '同步'}</button>
-          </div>
-        </div>
-        ${note ? `<div class="compact-sync-note">${escapeHtml(note)}</div>` : ''}
-      </div>
-    `;
-  }).join('');
 
   const runsHtml = runs.length
     ? runs
@@ -1492,10 +1591,11 @@ function renderProjectTab(body, proj) {
 
     <div class="card" style="gap:6px">
       <div class="ins-row">
-        <span class="ins-label">运行器同步</span>
-        <button type="button" class="link-btn" id="ins-sync-all" ${[...state.syncingRunners].some(k => k.startsWith(proj.id + ':')) ? 'disabled' : ''}>全部同步</button>
+        <span class="ins-label">本群席位与额度（${projectSeats.length}）</span>
+        <button type="button" class="link-btn" id="ins-accounts">模型与账号</button>
       </div>
-      <div class="compact-sync-list">${syncRows}</div>
+      <div class="compact-sync-list">${projectSeats.join('') ||
+        `<div class="card-actor-role">${state.chatData?.chat ? '本群还没有席位，请在「成员」中添加。' : '选择群聊后查看席位配置与额度。'}</div>`}</div>
     </div>
 
     <details class="clean-fold">
@@ -1556,9 +1656,37 @@ function renderProjectTab(body, proj) {
     setDrawers({});
     hooks.onOpenHub('library');
   });
-  body.querySelector('#ins-sync-all').onclick = () => void runSync(proj.id, null);
-  body.querySelectorAll('[data-sync-one]').forEach((b) => {
-    b.onclick = () => void runSync(proj.id, b.dataset.syncOne);
+  body.querySelector('#ins-accounts').onclick = () => {
+    setDrawers({});
+    hooks.onOpenHub('accounts');
+  };
+  body.querySelectorAll('[data-configure-seat]').forEach((b) => {
+    b.onclick = () => {
+      state.expandedSeatId = b.dataset.configureSeat;
+      state.seatParamScope = 'seat';
+      switchInspectorTab('seats');
+      body.querySelector('.seat-acc.open')?.scrollIntoView({block:'nearest'});
+    };
+  });
+  body.querySelectorAll('[data-quota-refresh]').forEach((b) => {
+    b.onclick = async () => {
+      const id = b.dataset.quotaRefresh;
+      const account = state.accounts.find(a => a.id === id);
+      if (!account || checkingQuotas.has(id)) return;
+      checkingQuotas.add(id);
+      try {
+        const codex = account.runner === 'gpt';
+        const request = codex ? readCodexQuota(id, true) : api.accountCheck(id);
+        renderInspector(true);
+        await request;
+        if (!codex) await hooks.onRefreshSources();
+      } catch (err) {
+        toast('额度查询失败，' + err.message);
+      } finally {
+        checkingQuotas.delete(id);
+        if (state.inspectorTab === 'project') renderInspector(true);
+      }
+    };
   });
   body.querySelectorAll('[data-inspect-run]').forEach((btn) => {
     btn.onclick = () => void openRunDetailModal(btn.dataset.inspectRun);
@@ -1578,33 +1706,25 @@ function renderProjectTab(body, proj) {
   });
 }
 
-export async function runSync(pid, runner, activate = false) {
-  const key = pid + ':' + (runner || 'all');
-  if (state.syncingRunners.has(key) || state.syncingRunners.has(pid + ':all') ||
-      (!runner && [...state.syncingRunners].some(k => k.startsWith(pid + ':')))) return;
-  state.syncingRunners.add(key);
-  renderInspector();
+const activatingProjects = new Set();
+export async function activateProject(pid) {
+  if (activatingProjects.has(pid)) return;
+  activatingProjects.add(pid);
   try {
     const original = state.projectDetails.get(pid);
-    const updated = await (activate ? api.activateProject(pid) : api.syncProject(pid, runner));
+    const updated = await api.activateProject(pid);
     if (state.projectDetails.get(pid) === original) state.projectDetails.set(pid, updated);
-    else if (activate && pid === state.activeProjectId) {
+    else if (pid === state.activeProjectId) {
       // The catalog can finish while activation is still in flight.
       const current = state.projectDetails.get(pid);
       const fresh = await api.getProject(pid);
       if (state.projectDetails.get(pid) === current) state.projectDetails.set(pid, fresh);
     }
-    if (activate) {
-      if (pid === state.activeProjectId && state.chatData && !state.chatData.events.length) await hooks.onRefreshChat();
-      return;
-    }
-    await hooks.onRefreshSources();
-    await hooks.onRefreshProject();
-    if (pid === state.activeProjectId) toast(runner ? `${updated.members?.find((m) => m.runner === runner)?.client_name || BRAND[runner]?.name || runner} 同步完成` : '全部同步完成');
+    if (pid === state.activeProjectId && state.chatData && !state.chatData.events.length) await hooks.onRefreshChat();
   } catch (err) {
-    if (pid === state.activeProjectId) toast('项目同步失败，' + err.message);
+    if (pid === state.activeProjectId) toast('项目初始化失败，' + err.message);
   } finally {
-    state.syncingRunners.delete(key);
+    activatingProjects.delete(pid);
     if (pid === state.activeProjectId) renderInspector();
   }
 }

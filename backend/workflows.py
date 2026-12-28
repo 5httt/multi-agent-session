@@ -10,13 +10,14 @@ import uuid
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from backend import completion, deliveries, workflow_followup, workflow_routes as routing, workflow_status
+from backend import completion, deliveries, workflow_followup, workflow_merge, workflow_routes as routing, workflow_status
 from backend.agents import workflow_guard as permissions
 from backend.agents import native_modes, workflow_recovery
 from backend.projects import project_sync, worktree_runs
 from backend.room_context import HISTORY_INSTRUCTION, VERIFICATION_HINT, excerpt, role_updates
 from backend.workbench import ApiError, fields
 from backend.workflow_assets import OUTPUT_LABELS, WorkflowAssets, check_seat_override, migrate as migrate_assets
+from backend.workflow_roles import IMPLEMENTATION_MODULES, default_card
 
 
 def packed(value):
@@ -108,8 +109,12 @@ def migrate(db):
     if "workflow_entry_id" not in {r[1] for r in db.execute("PRAGMA table_info(runs)")}:
         db.execute("ALTER TABLE runs ADD COLUMN workflow_entry_id INTEGER")
     entry_columns = {r[1] for r in db.execute("PRAGMA table_info(workflow_entries)")}
+    if "merge_deadline_ms" not in entry_columns:
+        db.execute("ALTER TABLE workflow_entries ADD COLUMN merge_deadline_ms INTEGER")
+    db.execute("CREATE INDEX IF NOT EXISTS workflow_merge_due ON workflow_entries(merge_deadline_ms) "
+               "WHERE merge_deadline_ms IS NOT NULL")
     for column in ("base_commit", "merge_commit", "edge_id", "route_reason", "handoff", "route_state", "route_actor",
-                   "review_receipts"):
+                   "review_receipts", "merge_review"):
         if column not in entry_columns:
             db.execute(f"ALTER TABLE workflow_entries ADD COLUMN {column} TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_tasks ON runs(workflow_entry_id)")
@@ -240,8 +245,8 @@ def result(reply, node, entry):
         elif "completion" in value:
             raise ValueError("仅直接结束的审查出口需要 completion")
     if node["mode"] == "round_robin":
-        if type(value.get("proposal_version")) is not int or value["proposal_version"] != entry["proposal_version"]:
-            raise ValueError("讨论结果未引用本轮方案版本")
+        # Older sessions may echo their own draft number. Only the dispatch determines the vote's version.
+        value["proposal_version"] = entry["proposal_version"]
         if value["outcome"] == "refine" and not (isinstance(value.get("proposal"), str) and value["proposal"].strip()):
             raise ValueError("refine 必须给出 proposal 修订正文")
     return value
@@ -308,6 +313,7 @@ class Workflows:
         task = db.execute(
             "SELECT r.id FROM workflow_entries e JOIN runs r ON r.workflow_entry_id=e.id "
             "WHERE e.id=? AND e.status='waiting_human' AND e.route_state IS NULL AND e.outcome IS NULL "
+            "AND coalesce(json_extract(e.merge_review,'$.state'),'')!='decision' "
             "AND (r.id=e.task_id OR (e.task_id IS NULL AND r.role='worktree')) "
             "AND r.status IN ('interrupted','failed') ORDER BY r.id DESC LIMIT 1",
             (flow["current_entry_id"],)).fetchone()
@@ -406,7 +412,7 @@ class Workflows:
         return messages
 
     def compile(self, db, room, graph):
-        from backend.framework import config, may_ask
+        from backend.framework import may_ask
         graph = copy.deepcopy(graph_shape(graph))
         modules, nodes, errors, effective, warnings = self.modules(db), {}, [], {}, []
         root = self.s.workspace(room["id"])
@@ -492,6 +498,11 @@ class Workflows:
                     raise ValueError("单席执行只能选一席；多人实现请选择 worktree 并行模式")
                 if node["mode"] == "worktree" and (len(node["agents"]) < 2 or "completed" not in node["outputs"]):
                     raise ValueError("并行实现至少需要两个不同席位，出口为 completed")
+                if node.get("merge_agent") is not None and (
+                        node["mode"] != "worktree" or node["merge_agent"] not in node["agents"]):
+                    if "merge_agent" in raw:
+                        raise ValueError("合并负责人须为并行步骤的执行席位")
+                    node.pop("merge_agent", None)
                 overrides = node.get("agent_overrides", {})
                 if "agent_overrides" not in raw and overrides:
                     overrides = node["agent_overrides"] = {pid: v for pid, v in overrides.items() if pid in node["agents"]}
@@ -506,7 +517,7 @@ class Workflows:
                     count = sum(max(1, sum(e.get("outcome", "completed") == out for e in links))
                                 for out in node["outputs"] if node["mode"] != "round_robin" or out != "round_limit")
                     if count > 1:
-                        reviewer = node.get("route_agent") or config(room)["assignments"]["review"]
+                        reviewer = node.get("route_agent") or seats[0]
                         if not identifier(reviewer):
                             raise NodeError("missing_agent", "请指定本群审查席位")
                         node["route_agent"] = reviewer
@@ -619,10 +630,13 @@ class Workflows:
         run["entries"] = []
         run["available_routes"] = []
         by_node, by_entry, parallel, outgoing = {}, {}, {}, {}
+        can_restore = workflow_merge.can_restore_run(db, run)
         for edge in snapshot["graph"]["edges"]:
             outgoing.setdefault(edge["source"], []).append(edge)
         for record in db.execute("SELECT * FROM workflow_entries WHERE workflow_run_id=? ORDER BY id", (wid,)):
             entry = dict(record)
+            entry.pop("merge_deadline_ms")
+            entry["merge_review"] = workflow_merge.public(entry)
             archived = snapshot.get("entry_history", {}).get(str(entry["id"]))
             node = archived or snapshot["nodes"][entry["node_id"]]
             entry["revision"] = archived["revision"] if archived else run["revision"]
@@ -660,6 +674,13 @@ class Workflows:
                 if entry["base_commit"]:
                     entry["base_commit"] = entry["base_commit"].rsplit(":", 1)[-1]
                 staging = worktree_runs.worktree_path(self.s.root, rid, f"merge-workflow-{entry['id']}")
+                if review := entry["merge_review"]:
+                    if review.get("deadline_ms"):
+                        review["server_ms"] = time.time_ns() // 1_000_000
+                    if review["state"] == "published":
+                        review["can_restore"] = bool(can_restore and not archived and review.get("key"))
+                    if review.get("key") and review["state"] in ("reviewing", "decision", "error"):
+                        staging = worktree_runs.worktree_path(self.s.root, rid, review["key"])
                 entry["merge_worktree"] = str(staging) if staging.is_dir() else None
                 parallel[entry["id"]] = entry["tasks"] = []
             run["entries"].append(entry)
@@ -670,12 +691,18 @@ class Workflows:
             by_entry[eid]["calls"].append(dict(task_id=task_id, **json.loads(receipt)))
         if parallel:
             for row in db.execute(
-                "SELECT workflow_entry_id,id,participant_id,status,retry_of,worktree,error FROM runs "
+                "SELECT workflow_entry_id,id,participant_id,status,retry_of,worktree,error,json_extract(params,'$._tip') AS tip FROM runs "
                 "WHERE role='worktree' AND workflow_entry_id IN (SELECT value FROM json_each(?)) ORDER BY workflow_entry_id,id",
                 (packed(list(parallel)),)
             ):
                 task = dict(row)
                 parallel[task.pop("workflow_entry_id")].append(task)
+        for eid in parallel:
+            entry = by_entry[eid]
+            review = entry["merge_review"] or {}
+            if origin := by_entry.get(review.get("restored_from")):
+                review["source_tips"] = (origin["merge_review"] or {}).get("source_tips") or [
+                    dict(participant_id=t["participant_id"], tip=t["tip"]) for t in origin["tasks"] if t["tip"]]
         run["effective"] = permission_preview(snapshot["agents"])
         run["wait_reason"] = workflow_status.wait_reason(db, run)
         if run["wait_reason"] and run["wait_reason"]["code"] == "no_reviewer":
@@ -728,6 +755,9 @@ class Workflows:
             if source["status"] not in ("completed", "cancelled", "waiting_human"):
                 raise ApiError(409, "请先暂停，等待当前步骤停止后再重新开始")
             if source["status"] == "waiting_human":
+                if db.execute("SELECT 1 FROM workflow_entries WHERE id=? AND json_extract(merge_review,'$.state')='decision'",
+                              (source["current_entry_id"],)).fetchone():
+                    raise ApiError(409, "请先处理合并方案，或明确取消本次工作流")
                 self.action(db, room["id"], source["id"], dict(request_id=uuid.uuid4().hex, action="cancel", entry_id=data["entry_id"]))
         if self.active(db, room["id"]):
             raise ApiError(409, "本群已有工作流，可重连当前步骤")
@@ -831,7 +861,7 @@ class Workflows:
             source += (" UNION ALL " if source else "") + "SELECT ?"
             params += (previous,)
         records = {r["id"]: r for r in db.execute(
-            "SELECT id,node_id,event_id,result,outcome,edge_id,route_actor,route_reason,handoff,proposal_version,proposal "
+            "SELECT id,node_id,event_id,result,outcome,edge_id,route_actor,route_reason,handoff,proposal_version,proposal,merge_review "
             f"FROM workflow_entries WHERE id IN ({source}) ORDER BY id", params)}
         latest = {r["node_id"]: r["id"] for r in records.values()}
         if followup:
@@ -844,6 +874,8 @@ class Workflows:
         for eid in selected:
             record = records[eid]
             item = dict(node_id=record["node_id"], entry_id=eid, text=record["result"], outcome=record["outcome"])
+            if summary := workflow_merge.handoff(record):
+                item["merge_summary"] = summary
             if record["proposal_version"] > 1 and record["proposal"]:
                 item["proposal"] = record["proposal"]
             if eid != implicit:
@@ -942,18 +974,35 @@ class Workflows:
             return
         prior = {}
         if parallel:
-            if not entry["base_commit"]:
-                root = Path(snap["project_path"])
-                try:
-                    baseline = worktree_runs.snapshot(self.s.root, root, run["room_id"])
-                except (OSError, ValueError, TimeoutExpired) as exc:
-                    self.wait_human(db, eid, f"并行实现无法创建本地快照：{exc}")
-                    return
-                db.execute("UPDATE workflow_entries SET base_commit=? WHERE id=?", (baseline, eid))
             prior = self.parallel_tasks(db, eid)
             members = [pid for pid in members if pid not in prior or prior[pid]["status"] != "succeeded"]
         else:
             members = [members[entry["cursor"]]]
+        present = {row[0] for row in db.execute(
+            "SELECT id FROM chat_participants WHERE room_id=? AND removed=0", (run["room_id"],))}
+        missing = ["@" + pid for pid in members if pid not in present]
+        if missing:
+            self.wait_human(db, eid, workflow_status.SEAT_REMOVED + "、".join(missing))
+            return
+        if parallel and not entry["base_commit"]:
+            root = Path(snap["project_path"])
+            try:
+                baseline = worktree_runs.snapshot(self.s.root, root, run["room_id"])
+            except (OSError, ValueError, TimeoutExpired) as exc:
+                self.wait_human(db, eid, f"并行实现无法创建本地快照：{exc}")
+                return
+            db.execute("UPDATE workflow_entries SET base_commit=? WHERE id=?", (baseline, eid))
+            base = baseline.rsplit(":", 1)[-1]
+            workflow_merge.save(db, eid, dict(state="working", base=base, current=base,
+                                              agent=node.get("merge_agent") or members[0]))
+            self.event(db, run["room_id"], f"并行实现开始 · 初始快照 #{base[:10]}")
+        elif parallel and members and entry["base_commit"].startswith("local:"):
+            try:
+                if not workflow_merge.Merge(self, db, eid).start():
+                    return
+            except workflow_merge.FAILURES as exc:
+                self.wait_human(db, eid, f"恢复前快照核对失败：{exc}")
+                return
         db.execute("UPDATE workflow_entries SET status='running',error=NULL WHERE id=?", (eid,))
         db.execute("UPDATE rooms SET phase='workflow' WHERE id=?", (run["room_id"],))
         refs = list(dict.fromkeys(m["id"] for m in snap["input"]["messages"] + node["message_inputs"]))
@@ -1053,6 +1102,10 @@ class Workflows:
         return "\n".join(lines)
 
     def current_task(self, db, entry, node, task):
+        if task["role"] == "single" and node["mode"] == "worktree":
+            review = workflow_merge.read(entry)
+            return (review.get("state") == "reviewing" and review.get("task_id") == task["id"]
+                    and review["agent"] == task["participant_id"] and entry["task_id"] == task["id"])
         if node["_reviewing"] and task["participant_id"] != node["route_agent"]:
             return False
         if node["mode"] == "worktree":
@@ -1060,6 +1113,13 @@ class Workflows:
                                  (entry["id"], task["participant_id"])).fetchone()
             return current[0] == task["id"] and task["participant_id"] in json.loads(entry["members"])
         return entry["task_id"] == task["id"]
+
+    @staticmethod
+    def stale_discussion(db, task, entry, node):
+        # All rounds reuse the same entry. Check the persisted dispatch even on recovery.
+        return node["mode"] == "round_robin" and (entry["task_id"] != task["id"] or not db.execute(
+            "SELECT 1 FROM runs WHERE id=? AND json_extract(effective_params,'$.workflow_proposal_version')=?",
+            (task["id"], entry["proposal_version"])).fetchone())
 
     def session_routes(self, db, source):
         route = source["route"]
@@ -1094,11 +1154,21 @@ class Workflows:
         opts.pop("tools", None)
         # The first seat using an Agent in a block continues its main chat.
         worktree = row["role"] == "worktree"
+        merge = workflow_merge.read(entry) if row["role"] == "single" and node["mode"] == "worktree" else None
+        workspace = snap["project_path"]
         agent = source["agent_id"]
         primary = next((member for member in json.loads(entry["members"])
                         if snap["agents"][node["id"]][member]["source"]["agent_id"] == agent), pid)
-        if worktree:
-            scope = "r.workflow_entry_id=? AND r.participant_id=?"
+        if merge:
+            folder = worktree_runs.worktree_path(self.s.root, row["room_id"], merge["key"])
+            if (not folder.is_dir() or folder.resolve() != folder.absolute() or str(folder) != row["worktree"]
+                    or json.loads(row["params"]).get("_merge_key") != merge["key"]):
+                raise ApiError(409, "合并工作树已变化，请核对合并记录")
+            workspace = str(folder)
+            scope = "r.workflow_entry_id=? AND r.participant_id=? AND json_extract(r.params,'$._merge_key')=?"
+            key = (entry["id"], pid, merge["key"])
+        elif worktree:
+            scope = "r.workflow_entry_id=? AND r.participant_id=? AND r.role='worktree'"
             key = (entry["id"], pid)
         elif pid != primary:
             scope = ("r.role!='worktree' AND r.participant_id=? AND json_extract(w.snapshot,'$.project_path')=? "
@@ -1124,6 +1194,8 @@ class Workflows:
             bind = previous["id"]
         else:
             title = f"工作流 #{flow['workflow_id']}"
+            if merge:
+                title += f" · 合并核对 {entry['id']}"
             if worktree:
                 title += f" · 工作树 {entry['id']}"
             name = title
@@ -1142,6 +1214,9 @@ class Workflows:
         if node["_reviewing"] and original["mode"] != "review_panel":
             assignment = {}
         card = assignment.get("role_card", "")
+        use_default = not card.strip()
+        if use_default:
+            card = default_card(node)
         discussion = node["mode"] in ("round_robin", "review_panel")
         prior = None
         if native:
@@ -1159,20 +1234,18 @@ class Workflows:
         if node["_reviewing"] or node.get("route_policy") != "reviewer":
             opts["workflow_routes"] = node["_routes"]
         opts["workflow_route_mode"] = node["mode"]
-        if node["mode"] == "round_robin":
-            opts["workflow_proposal_version"] = entry["proposal_version"]
         duty = "只负责核验回执和选线，原任务仅供核对" if node["_reviewing"] else "只履行本步骤任务"
         parts = [f"工作流 #{flow['workflow_id']}，步骤 {node['id']}，{duty}。"]
         old = json.loads(prior["effective_params"] or "{}") if prior else {}
         parts.extend(role_updates(opts, old))
-        coding = not node["_reviewing"] and node.get("module") in (
-            "implement", "parallel_implement", "write_frontend", "write_backend", "write_fullstack")
+        coding = not node["_reviewing"] and node.get("module") in IMPLEMENTATION_MODULES
         project_sync.append_instructions(parts, db, room["project_id"], Path(snap["project_path"]),
                                          opts, old, coding=coding)
-        if card.strip() and (not seen or card != old.get("stage_role_card")):
-            parts.append(f"本块 @{pid} 的阶段角色卡（本次优先于全局卡）\n{card}")
-        elif not card.strip() and (old.get("stage_role_card") or prior and "stage_role_card" not in old):
-            parts.append("此前步骤的阶段角色卡已结束，恢复全局分工。")
+        if not seen or card != old.get("stage_role_card"):
+            if prior and old.get("stage_role_card") != card:
+                parts.append("此前步骤的阶段角色卡已结束。")
+            priority = "本块默认，优先于全局卡，服从用户要求、步骤任务和明确分工" if use_default else "本次优先于全局卡"
+            parts.append(f"本块 @{pid} 的阶段角色卡（{priority}）\n{card}")
         if owner != pid and not seen:
             parts.append(f"本块由你接替 @{owner}。先核对上次保留的改动和调用结果，继续未完成部分，避免重复写入。")
         if not seen:
@@ -1195,6 +1268,8 @@ class Workflows:
                 parts.append(f"达成共识的方案 v{entry['proposal_version']}\n{entry['proposal']}")
             if entry["merge_commit"]:
                 parts.append("已合并并写回本地项目，工作台合并记录 " + entry["merge_commit"])
+                if summary := workflow_merge.handoff(entry):
+                    parts.append(summary)
             for report in json.loads(entry["review_receipts"]):
                 link = f" [#{report['event_id']}]" if report.get("event_id") else ""
                 parts.append(f"@{report['agent']} 回执{link}\n" + workflow_statement(report["text"]))
@@ -1221,11 +1296,16 @@ class Workflows:
         if not seen:
             if original["mode"] != "round_robin" and original.get("module") != "inspect":
                 parts.append(VERIFICATION_HINT)
-            parts.append(self.result_instruction(node, entry))
+            parts.append(self.result_instruction(node))
         elif node["mode"] == "round_robin":
             parts.append(f"方案 v{entry['proposal_version']} 已按发言顺序合并上一轮修订。"
-                         "无实质分歧用 agree，否则用 refine 写明改法。沿用 WORKFLOW_RESULT 格式。")
+                         "无实质分歧用 agree，否则用 refine 并在 proposal 写明修订正文。沿用 WORKFLOW_RESULT 格式，无需填写版本号。")
         prompt = "\n\n".join(filter(None, parts))
+        if worktree and (snapshot := workflow_merge.read(entry)):
+            prompt += (f"\n本次实现初始快照 #{snapshot['base']}，开始时主目录 #{snapshot['current']}。"
+                       "开始前核对本席工作树基线，结束前检查自己的差异并报告风险。工作台会复核主目录并派发合并。")
+            if snapshot.get("explanation"):
+                prompt += "\n恢复前核对意见：" + snapshot["explanation"]
         receipts = [json.loads(r[0]) for r in db.execute(
             "SELECT c.receipt FROM workflow_calls c JOIN runs t ON t.id=c.task_id WHERE c.entry_id=? "
             "AND (c.status!='completed' OR t.status!='succeeded' OR t.marker IS NOT 'workflow') "
@@ -1239,7 +1319,8 @@ class Workflows:
             elif entry["result"] and not db.execute(
                     "SELECT 1 FROM events e JOIN runs r ON r.id=e.run_id WHERE e.id=? AND r.marker='workflow'",
                     (entry["event_id"],)).fetchone():
-                prompt += "\n本步骤上次停点\n" + entry["result"]
+                previous = workflow_statement(entry["result"]) if node["mode"] == "round_robin" else entry["result"]
+                prompt += "\n本步骤上次停点\n" + previous
         deliveries.keep_latest(db, row["room_id"], snap["input_cutoff"])
         owed = [m["id"] for m in workflow_pending(db, flow["id"]) if (pid in m["targets"] or owner in m["targets"])
                 and m["node_id"] == node["id"]] if prior and not seen else []
@@ -1261,31 +1342,44 @@ class Workflows:
                                         (row["room_id"], ref)).fetchone()
                     if quoted:
                         prompt += f"\n引用 #{ref}：{quoted[0]}"
+        if merge:
+            from backend import coordination
+            opts.pop("workflow_routes", None)
+            opts["stage_role_card"] = "负责合并核对，保留双方意图。"
+            reports = [f"@{v['agent']}：" + workflow_statement(v["text"])[:1200] for v in json.loads(entry["votes"])]
+            prompt = workflow_merge.prompt(merge, node, snap["input"], reports,
+                                           collaboration=coordination.settings(db, row["room_id"])[0])
+            if receipts:
+                prompt += "\n先核对未完成的工具调用：" + packed(receipts)
+            marker = marker or "[workbench-turn:" + uuid.uuid4().hex + "]"
         if marker:
             prompt += "\n" + marker
             db.execute("UPDATE runs SET params=json_set(params,'$._workflow_turn',?,'$._workflow_route',?) WHERE id=?",
                        (marker, route, row["id"]))
         db.execute("UPDATE runs SET params=json_set(params,'$._workflow_session',?) WHERE id=?",
-                   ("main" if pid == primary else "extra", row["id"]))
+                   ("merge" if merge else "main" if pid == primary else "extra", row["id"]))
+        effective = opts
+        if node["mode"] == "round_robin":
+            effective = dict(opts, workflow_proposal_version=entry["proposal_version"])
         db.execute("UPDATE runs SET status='running',chat_id=?,prompt=?,agent_id=?,model_requested=?,effort_requested=?,native_client=?,"
                    "effective_params=?,dispatched_ms=? WHERE id=?",
                    (bind, prompt, source["agent_id"], opts.get("model"), opts.get("effort"), saved["adapter"],
-                    packed(opts), time.time_ns() // 1_000_000, row["id"]))
+                    packed(effective), time.time_ns() // 1_000_000, row["id"]))
         db.execute("UPDATE projects SET writer_chat=? WHERE id=?", (row["room_id"], snap["project_id"]))
-        tagged(db, row["room_id"], "progress", pid, "已派发工作流步骤「" + (node.get("name") or node["id"]) + "」",
+        tagged(db, row["room_id"], "progress", pid, ("已派发合并核对「" if merge else "已派发工作流步骤「") + (node.get("name") or node["id"]) + "」",
                event_type="member_status", run_id=row["id"])
         return dict(row, chat_id=bind, source=source, settings=opts, native_client=saved["adapter"],
                     discussion_delta=bool(prior), review_can_finish=node["_can_finish_review"],
-                    workflow_skills=snap["skill_injections"], workflow_workspace=snap["project_path"], workflow_turn=marker,
+                    workflow_skills=snap["skill_injections"], workflow_workspace=workspace, workflow_turn=marker,
                     workflow_base=entry["base_commit"] if worktree else None, workflow_seat_owner=owner,
                     supplement_ids=packed([m["id"] for m in supplements])), prompt, native
 
-    def result_instruction(self, node, entry):
+    def result_instruction(self, node):
         if node.get("route_policy") == "reviewer" and not node.get("_reviewing"):
             if node["mode"] == "round_robin":
                 return ("只讨论方案，不选线。无方案先提可验收的主张，评议时引用消息编号，只补充新证据或修订。无实质分歧用 agree 并简述依据，"
-                        "否则用 refine，在 proposal 写明修订正文。最后一行示例 [[WORKFLOW_RESULT " +
-                        packed(dict(outcome="agree", proposal_version=entry["proposal_version"])) + "]]。")
+                        '否则用 refine。版本号由工作台记录，无需填写。最后一行示例 [[WORKFLOW_RESULT {"outcome":"agree"}]]。'
+                        '修订时将其中的 JSON 换成 {"outcome":"refine","proposal":"具体修订正文"}。')
             if node.get("_collect"):
                 return (f"本次只交回执，由 @{node['route_agent']} 统一选线。正文列出实际结果、证据位置、阻塞和未验证项。"
                         '有缺陷给复现条件。completed 仅表示本次发言完成。最后一行 [[WORKFLOW_RESULT {"outcome":"completed"}]]。')
@@ -1294,8 +1388,6 @@ class Workflows:
                            packed(dict(outcome=route["outcome"])) + "]]。")
             return instruction + (completion.INSTRUCTION if node["_can_finish_review"] else "")
         example = dict(outcome="<选择一个合法出口>")
-        if node["mode"] == "round_robin":
-            example["proposal_version"] = entry["proposal_version"]
         allowed = (["agree", "refine"] + [k for k in node["outputs"] if k not in ("consensus", "round_limit")]
                    if node["mode"] == "round_robin" else node["outputs"])
         instruction = ("正文报告证据，最后一行格式为 [[WORKFLOW_RESULT " + packed(example) +
@@ -1315,7 +1407,7 @@ class Workflows:
         elif node.get("route_policy") == "consensus":
             instruction += "全员选择同一条线才推进。"
         if node["mode"] == "round_robin":
-            return instruction + "无方案先提可验收的主张，评议时引用消息编号，只补充新证据或修订。方向一致用 agree 选择 consensus 的连线。有实质分歧用 refine，proposal 写清具体修订，不重复正文，不选线。round_limit 由系统触发。"
+            return instruction + "无方案先提可验收的主张，评议时引用消息编号，只补充新证据或修订。方向一致用 agree 选择 consensus 的连线。有实质分歧用 refine，proposal 写清具体修订，不重复正文，不选线。无需填写版本号。round_limit 由系统触发。"
         if node["mode"] == "review_panel":
             instruction += ("逐项说明本阶段验收依据，区分阻塞缺陷与可选建议。返修时给复现条件和预期结果。"
                             "非结束连线只交接下一步，不提交完成报告。")
@@ -1331,6 +1423,10 @@ class Workflows:
 
     def correction(self, db, task, reply):
         entry, _, _, node = self.context(db, task["workflow_entry_id"])
+        if task["role"] == "single" and node["mode"] == "worktree":
+            return None
+        if self.stale_discussion(db, task, entry, node):
+            return None
         if reply.strip().endswith("[[ASK_USER]]") and task.get("settings", {}).get("ask_user"):
             return None
         pending = [json.loads(r[0]) for r in db.execute(
@@ -1339,7 +1435,7 @@ class Workflows:
         if pending and db.execute("UPDATE runs SET params=json_set(params,'$._checking_tools',1) WHERE id=? "
                                   "AND json_extract(params,'$._checking_tools') IS NULL", (task["id"],)).rowcount:
             return ("下列调用没有结束回执。请先核对工具记录或实际文件，仅补做未生效的工作，再报告结果。\n" +
-                    packed(pending) + "\n" + self.result_instruction(node, entry))
+                    packed(pending) + "\n" + self.result_instruction(node))
         try:
             result(reply, node, entry)
             return None
@@ -1352,7 +1448,7 @@ class Workflows:
             db.execute("UPDATE workflow_entries SET corrections=corrections+1 WHERE id=?", (entry["id"],))
             self.event(db, task["room_id"], "结果格式纠偏一次：" + str(exc), run_id=task["id"])
             fix = "只补充本次回执正文和结果标记" if node["_collect"] else "只补充本次结果标记"
-            return str(exc) + "。" + fix + "，不重复执行工具或写文件。" + self.result_instruction(node, entry)
+            return str(exc) + "。" + fix + "，不重复执行工具或写文件。" + self.result_instruction(node)
 
     def tool(self, db, task, receipt):
         eid = task["workflow_entry_id"]
@@ -1378,6 +1474,8 @@ class Workflows:
 
     def takeover(self, db, task, reason, target=None):
         from backend.framework import availability_error, blocked_writer, config, enqueue, limit_takeover, may_ask, tagged
+        if json.loads(task["params"] or "{}").get("_merge_key"):
+            return False
         if not reason or self.s.stop.is_set() or not task["workflow_entry_id"]:
             return False
         rid, eid, pid = task["room_id"], task["workflow_entry_id"], task["participant_id"]
@@ -1443,6 +1541,13 @@ class Workflows:
         entry, run, _, node = self.context(db, task["workflow_entry_id"])
         if entry["id"] != run["current_entry_id"]:
             return
+        if node["mode"] == "worktree" and task["role"] == "single":
+            review = workflow_merge.read(entry)
+            if review.get("task_id") == task["id"] and review.get("state") == "reviewing":
+                review.update(state="error", explanation=error)
+                workflow_merge.save(db, entry["id"], review)
+                self.wait_human(db, entry["id"], "合并核对中断，两个分支已保留：" + error)
+            return
         if status == "failed" and run["status"] == "running" and (reason := availability_error(error)):
             failed = db.execute("SELECT * FROM runs WHERE id=?", (task["id"],)).fetchone()
             if self.takeover(db, failed, reason):
@@ -1484,9 +1589,12 @@ class Workflows:
                 pending.pop(call_id)
             final = reply or final
         entry, flow, _, node = self.context(db, task["workflow_entry_id"])
-        if not pending and final and flow["status"] == "running":
+        if not pending and final and flow["status"] == "running" and not self.stale_discussion(db, task, entry, node):
             try:
-                result(final, node, entry)
+                if params.get("_merge_key"):
+                    workflow_merge.receipt(final)
+                else:
+                    result(final, node, entry)
             except ValueError:
                 pass
             else:
@@ -1523,6 +1631,12 @@ class Workflows:
                 return
             db.execute("UPDATE runs SET status='interrupted',error='旧步骤结果未用于推进' "
                        "WHERE id=? AND status IN ('running','stopping')", (task["id"],))
+            return
+        if self.stale_discussion(db, task, entry, node):
+            self.failed(db, task, "讨论方案已更新，旧回执未计入，请重试当前席位", "interrupted")
+            return
+        if parallel and task["role"] == "single":
+            workflow_merge.Merge(self, db, entry["id"]).finish(task, reply)
             return
         seq = tagged(db, task["room_id"], "message", task["participant_id"], reply, event_type="workflow_result", run_id=task["id"])
         db.execute("UPDATE workflow_entries SET result=?,event_id=? WHERE id=?", (reply, seq, entry["id"]))
@@ -1572,7 +1686,7 @@ class Workflows:
                 return
             db.execute("UPDATE runs SET params=json_set(params,'$._tip',?) WHERE id=?", (tip, task["id"]))
         db.execute("UPDATE runs SET status='succeeded',marker='workflow' WHERE id=?", (task["id"],))
-        if node["_collect"]:
+        if node["_collect"] or task["role"] in ("single", "worktree"):
             value["event_id"] = seq
         votes = json.loads(entry["votes"]) + [dict(value, agent=task["participant_id"], text=reply)]
         if parallel:
@@ -1621,21 +1735,22 @@ class Workflows:
                    (proposal, eid))
         self.enqueue(db, eid)
 
-    @classmethod
-    def _integrate_seats(cls, db, root, entry, flow, snap, node, tasks):
+    def _integrate_seats(self, db, root, entry, flow, snap, node, tasks, *, merge_only=False):
         seats = node["agents"]
         tips = [tasks[pid]["tip"] for pid in seats]
         if not tips or not all(tips):
             raise ValueError("缺少已完成席位的 Git 提交编号")
         eid = entry["id"]
+        if entry["base_commit"].startswith("local:"):
+            handler = workflow_merge.Merge(self, db, eid, allow_dispatch=not merge_only)
+            return handler.integrate(list(zip(seats, tips)))
         tip = worktree_runs.integrate(root, Path(snap["project_path"]), flow["room_id"], f"workflow-{eid}",
                                       entry["base_commit"], tips, resume=True, seats=seats)
         db.execute("UPDATE workflow_entries SET merge_commit=? WHERE id=?", (tip, eid))
-        cls.event(db, flow["room_id"], f"步骤「{node['name']}」并行工作树已合并并写回本地：{tip}")
+        self.event(db, flow["room_id"], f"步骤「{node['name']}」并行工作树已合并并写回本地：{tip}")
         return tip
 
-    @classmethod
-    def merge_paused(cls, db, root, rid, wid, eid):
+    def merge_paused(self, db, root, rid, wid, eid):
         """Complete only the merge, inside the caller's write transaction. Never dispatch a turn."""
         from backend.framework import require_writer_exit
         require_writer_exit(db, rid)
@@ -1646,15 +1761,15 @@ class Workflows:
                          "AND json_extract(w.snapshot,'$.project_path')=p.path", (wid,rid,eid)).fetchone()
         if not row:
             raise ApiError(409, "当前项目或暂停步骤已变化，请刷新后重试")
-        entry, flow, snap, node = cls.context(db, eid)
+        entry, flow, snap, node = self.context(db, eid)
         if entry["merge_commit"]:
             raise ApiError(409, "本步骤已合并，请继续当前步骤")
-        tasks = cls.parallel_tasks(db, eid)
+        tasks = self.parallel_tasks(db, eid)
         if (node["mode"] != "worktree" or not entry["base_commit"] or set(tasks) != set(node["agents"])
                 or not tasks or any(t["status"] != "succeeded" for t in tasks.values())):
             raise ApiError(409, "仅能合并所有席位都已成功的并行步骤")
         try:
-            tip = cls._integrate_seats(db, root, entry, flow, snap, node, tasks)
+            tip = self._integrate_seats(db, root, entry, flow, snap, node, tasks, merge_only=True)
         except (OSError, ValueError, TimeoutExpired) as exc:
             raise ApiError(409, f"并行结果尚未合并：{exc}") from exc
         reason = f"本地合并已完成（{tip[:8]}），仍停留在当前步骤。"
@@ -1678,7 +1793,8 @@ class Workflows:
             return
         if not entry["merge_commit"]:
             try:
-                self._integrate_seats(db, self.s.root, entry, flow, snap, node, tasks)
+                if not self._integrate_seats(db, self.s.root, entry, flow, snap, node, tasks):
+                    return
             except (OSError, ValueError, TimeoutExpired) as exc:
                 self.wait_human(db, eid, f"并行结果尚未合并：{exc}")
                 return
@@ -1753,6 +1869,47 @@ class Workflows:
         finally:
             db.execute("RELEASE pause_draft")
 
+    @staticmethod
+    def can_drop_departed_workers(db, run, entry, before, after):
+        """Keep a paused parallel visit only for departures with no output or local changes."""
+        old, routes = before
+        new, choices = after
+        if (old["mode"] != "worktree" or new["mode"] != "worktree" or routes != choices
+                or entry["merge_commit"] or entry["review_receipts"] is not None or entry["outcome"]
+                or json.loads(entry["members"]) != old["agents"]):
+            return False
+        removed = set(old["agents"]) - set(new["agents"])
+        if not removed or [p for p in old["agents"] if p not in removed] != new["agents"]:
+            return False
+        # Do not reinterpret other workers' receipts against changed instructions.
+        expected = dict(old, agents=new["agents"])
+        overrides = {p: v for p, v in expected.pop("agent_overrides", {}).items() if p not in removed}
+        if overrides or "agent_overrides" in new:
+            expected["agent_overrides"] = overrides
+        if expected != new or any(v["agent"] in removed for v in json.loads(entry["votes"])):
+            return False
+        folders = set()
+        for pid in removed:
+            if not db.execute("SELECT 1 FROM chat_participants WHERE room_id=? AND id=? AND removed=1",
+                              (run["room_id"], pid)).fetchone():
+                return False
+            for status, output, folder, called in db.execute(
+                    "SELECT status,first_output_ms,worktree,EXISTS(SELECT 1 FROM workflow_calls c "
+                    "WHERE c.entry_id=r.workflow_entry_id AND c.task_id=r.id) FROM runs r "
+                    "WHERE workflow_entry_id=? AND participant_id=?", (entry["id"], pid)):
+                if status not in ("failed", "interrupted") or output is not None or called:
+                    return False
+                if folder:
+                    folders.add(Path(folder))
+        try:
+            for folder in folders:
+                if worktree_runs.head(folder) != entry["base_commit"].rsplit(":", 1)[-1]:
+                    return False
+                worktree_runs.clean(folder)
+        except (OSError, ValueError, TimeoutExpired) as exc:
+            raise ApiError(409, f"离群席位的工作树尚未核对，已保留：{exc}") from exc
+        return True
+
     def apply_draft(self, db, run, data):
         """Adopt a saved graph at a pause. No task may be dispatched by this action."""
         from backend.framework import require_writer_exit
@@ -1775,6 +1932,8 @@ class Workflows:
         entry = db.execute("SELECT * FROM workflow_entries WHERE id=? AND workflow_run_id=?", (eid, wid)).fetchone()
         if not entry or entry["status"] != "waiting_human":
             raise ApiError(409, "当前步骤已变化，请刷新后再应用")
+        if workflow_merge.read(entry).get("state") in ("decision", "error", "reviewing"):
+            raise ApiError(409, "当前合并尚未处理，请先核对已保留的分支")
         old = json.loads(run["snapshot"])
         room = self.s.find(db, rid)
         check, snap = self.compile(db, room, draft["graph"])
@@ -1808,13 +1967,20 @@ class Workflows:
 
         # A draft can also repair an empty panel left by an earlier release.
         missing_panel = node["mode"] == "review_panel" and not json.loads(entry["members"])
-        changed = missing_panel or definition(old) != definition(snap)
+        before_block, after_block = definition(old), definition(snap)
+        changed = missing_panel or before_block != after_block
         reports = None
+        keep_parallel = False
         if changed:
-            if entry["base_commit"] or db.execute(
+            if db.execute(
                     "SELECT 1 FROM runs WHERE workflow_entry_id=? AND status='needs_review' "
                     "UNION ALL SELECT 1 FROM workflow_calls WHERE entry_id=? AND status='started'", (eid, eid)).fetchone():
                 raise ApiError(409, "当前块有未交接的工作树或工具调用，请先继续原块核对结果")
+            if entry["base_commit"]:
+                keep_parallel = self.can_drop_departed_workers(db, run, entry, before_block, after_block)
+                if not keep_parallel:
+                    raise ApiError(409, "当前块有未交接的工作树。仅可移除无产出的离群席位，请保留其余席位顺序和原分工。")
+                changed = False
             _, blocked = self.entry_members(db, wid, node)
             if blocked:
                 raise ApiError(409, blocked)
@@ -1834,7 +2000,7 @@ class Workflows:
             if key in history or record["id"] == eid and not changed:
                 continue
             prior = old["nodes"][record["node_id"]]
-            history[key] = dict(id=prior["id"], name=prior["name"], mode=prior["mode"],
+            history[key] = dict(id=prior["id"], name=prior["name"], mode=prior["mode"], module=prior.get("module"),
                                 route_policy=prior.get("route_policy"), route_agent=prior.get("route_agent"),
                                 revision=run["revision"], routes=routing.routes(old, prior))
         def edges(version):
@@ -1844,7 +2010,10 @@ class Workflows:
                   if key in after and before.get(key) == after[key]}
         db.execute("UPDATE workflow_runs SET revision=?,snapshot=?,loop_counts=? WHERE id=?",
                    (draft["revision"], packed(snap), packed(counts), wid))
-        if changed:
+        if keep_parallel:
+            db.execute("UPDATE workflow_entries SET members=? WHERE id=?", (packed(node["agents"]), eid))
+            self.wait_human(db, eid, workflow_status.DRAFT_READY)
+        elif changed:
             # A fresh visit invalidates stale buttons and ballots. Keep previous
             # execution records and the actual upstream handoff, never old votes.
             db.execute("UPDATE workflow_entries SET status='cancelled',error='已按本群默认流程重新配置' WHERE id=?", (eid,))
@@ -1866,11 +2035,42 @@ class Workflows:
         return dict(id=wid, workflow_id=run["workflow_id"], current_entry_id=current["current_entry_id"],
                     revision=current["revision"], status=current["status"], action="apply_draft", accepted=True)
 
+    def expire_merge(self, db, eid, now_ms):
+        """Only a still-current decision can be advanced by the service clock."""
+        record = db.execute(
+            "SELECT e.* FROM workflow_entries e JOIN workflow_runs w ON e.workflow_run_id=w.id "
+            "JOIN rooms r ON r.id=w.room_id WHERE e.id=? AND w.current_entry_id=e.id "
+            "AND e.status='waiting_human' AND w.status='waiting_human' AND NOT r.library_deleting "
+            "AND e.merge_deadline_ms<=?", (eid, now_ms)).fetchone()
+        if record is None:
+            return
+        data = workflow_merge.read(record)
+        if (data.get("state") != "decision" or data.get("deadline_ms") != record["merge_deadline_ms"]
+                or data.get("auto_choice") != "right" or data.get("kind") != "external"):
+            data.pop("deadline_ms", None)
+            workflow_merge.save(db, eid, data)
+            return
+        handler = workflow_merge.Merge(self, db, eid)
+        db.execute("SAVEPOINT expire_merge")
+        try:
+            workflow_merge.require_idle(db, handler.rid)
+            handler.action(dict(action="resolve_merge", key=data["key"], choice=data["auto_choice"]), automatic=True)
+        except (*workflow_merge.FAILURES, ApiError) as exc:
+            db.execute("ROLLBACK TO expire_merge")
+            handler.data = data
+            handler.hold(f"未自动采用工作台版本。{exc}")
+        finally:
+            db.execute("RELEASE expire_merge")
+
     def action(self, db, rid, wid, data):
         following = data.get("action") == "followup"
         applying = data.get("action") == "apply_draft"
         if applying:
             fields(data, ("request_id", "entry_id", "action", "revision", "run_revision"))
+        elif data.get("action") == "restore_merge":
+            fields(data, ("request_id", "entry_id", "current_entry_id", "action", "key", "choice"))
+        elif data.get("action") in ("resolve_merge", "recheck_merge", "hold_merge"):
+            fields(data, ("request_id", "entry_id", "action", "key", "choice"))
         elif following:
             fields(data, ("request_id", "entry_id", "action", "target", "node_id", "note"))
         else:
@@ -1886,8 +2086,17 @@ class Workflows:
             if prior["body"] != packed(data):
                 raise ApiError(409, "同一 request_id 的内容不能改变")
             return json.loads(prior["response"])
-        if applying:
-            response = self.apply_draft(db, run, data)
+        if applying or data.get("action") == "restore_merge":
+            if applying:
+                response = self.apply_draft(db, run, data)
+            else:
+                try:
+                    workflow_merge.restore(self, db, run, data)
+                except workflow_merge.FAILURES as exc:
+                    raise ApiError(409, f"无法回退代码树：{exc}") from exc
+                current = self.get(db, rid, wid)
+                response = dict(id=wid, workflow_id=run["workflow_id"], current_entry_id=current["current_entry_id"],
+                                status=current["status"], action="restore_merge", accepted=True)
             db.execute("INSERT INTO workflow_actions(workflow_run_id,request_id,body,response) VALUES(?,?,?,?)",
                        (wid, key, packed(data), packed(response)))
             return response
@@ -1912,6 +2121,13 @@ class Workflows:
         eid = run["current_entry_id"]
         entry, _, snapshot, node = self.context(db, eid)
         action = data.get("action")
+        merge = workflow_merge.read(entry)
+        if merge.get("state") == "decision" and action not in ("resolve_merge", "recheck_merge", "hold_merge", "cancel", "pause"):
+            raise ApiError(409, "请先查看合并说明并选择分支，或回到初始快照重新设计")
+        if merge.get("state") == "decision" and action == "pause":
+            action = "hold_merge"
+        if merge.get("state") in ("reviewing", "error") and action == "merge_only":
+            raise ApiError(409, "请先继续合并核对")
         active = list(db.execute("SELECT * FROM runs WHERE workflow_entry_id=? AND status IN ('queued','running','stopping')", (eid,)))
         limited = entry["route_state"] == "limited" or (
             not entry["route_state"] and entry["outcome"] and any(
@@ -1940,7 +2156,7 @@ class Workflows:
                 self.wait_human(db, eid, "用户暂停")
                 self.adopt_at_pause(db, rid, eid)
         else:
-            if action in ("select", "retry", "resume", "acknowledge"):
+            if action in ("select", "retry", "resume", "acknowledge", "resolve_merge", "recheck_merge"):
                 from backend.framework import require_writer_exit
                 require_writer_exit(db, rid)
             if active or any(r[0] in self.s.active for r in db.execute("SELECT id FROM runs WHERE workflow_entry_id=?", (eid,))):
@@ -1976,7 +2192,20 @@ class Workflows:
                     raise ApiError(409, "正在等待上一次原生进程退出，请稍后继续")
                 if uncertain:
                     db.execute("UPDATE runs SET status='interrupted' WHERE workflow_entry_id=? AND status='needs_review'", (eid,))
-                if action == "select":
+                if action in ("resolve_merge", "recheck_merge", "hold_merge") or (
+                        action in ("retry", "resume") and merge.get("state") in ("error", "reviewing")):
+                    if node["mode"] != "worktree" or not merge.get("key") or entry["merge_commit"]:
+                        raise ApiError(409, "当前没有待处理的合并方案")
+                    handler = workflow_merge.Merge(self, db, eid)
+                    try:
+                        if action in ("retry", "resume"):
+                            handler.check_project()
+                            handler.dispatch()
+                        else:
+                            handler.action(data)
+                    except workflow_merge.FAILURES as exc:
+                        raise ApiError(409, f"合并核对无法继续：{exc}") from exc
+                elif action == "select":
                     if node["mode"] == "worktree" and not entry["merge_commit"]:
                         raise ApiError(409, "并行产物尚未合并，请重试或取消")
                     note = data.get("note", "")
@@ -2018,6 +2247,9 @@ class Workflows:
                                        "route_reason=NULL,handoff=NULL,route_state=NULL,route_actor=NULL WHERE id=?", (eid,))
                         self.enqueue(db, eid, retry=True)
                 elif action == "cancel":
+                    if merge.get("deadline_ms"):
+                        merge.pop("deadline_ms")
+                        workflow_merge.save(db, eid, merge)
                     db.execute("UPDATE workflow_runs SET status='cancelled',error=NULL WHERE id=?", (wid,))
                     db.execute("UPDATE workflow_entries SET status='cancelled',route_state='cancelled' WHERE id=?", (eid,))
                     db.execute("UPDATE rooms SET phase='paused' WHERE id=?", (rid,))

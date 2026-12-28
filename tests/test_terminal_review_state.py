@@ -11,6 +11,8 @@ class ReviewStateTests(FrameworkFixture, unittest.TestCase):
     def start(self, drift, policy="consensus"):
         definition = graph()
         definition["nodes"][2].update(agents=["gemini", "claude"], route_policy=policy)
+        if policy == "reviewer":
+            definition["nodes"][2]["route_agent"] = "claude"
         self.api("PUT", "/workflow", dict(graph=definition, revision=self.api("GET", "/workflow")["revision"]))
         self.path = self.service.workspace(self.rid) / "source.txt"
         self.drift = drift

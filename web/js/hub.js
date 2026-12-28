@@ -325,7 +325,7 @@ function accountStatusText(account) {
   return [account.label, LOGIN_LABELS[account.status] || account.status, account.detail].filter(Boolean).join(' · ');
 }
 
-async function readCodexQuota(id, force = false) {
+export async function readCodexQuota(id, force = false) {
   const previous = codexQuotas.get(id);
   if (previous?.loading || (!force && previous && Date.now() - previous.checked < 60000)) return;
   const entry = { loading: true };
@@ -338,10 +338,11 @@ async function readCodexQuota(id, force = false) {
     entry.loading = false;
     entry.checked = Date.now();
     if (codexQuotas.get(id) === entry && state.view === 'hub' && state.hubTab === 'accounts') renderHub();
+    else if (state.view !== 'hub' && state.inspectorTab === 'project') hooks.onRenderAll();
   }
 }
 
-function codexQuotaHtml(id) {
+export function codexQuotaHtml(id) {
   const quota = codexQuotas.get(id);
   if (!quota) return '';
   const lines = (quota.result?.windows || []).map((w) => {

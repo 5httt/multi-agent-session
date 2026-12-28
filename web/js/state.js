@@ -250,7 +250,6 @@ export const state = {
   expandedSeatId: null,
   seatParamScope: 'seat', // 'seat' | 'project'
   manualModelOpen: new Set(),
-  syncingRunners: new Set(),
 
   // Private drawer state
   privateSeat: null,

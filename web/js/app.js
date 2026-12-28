@@ -43,7 +43,7 @@ import {
   refreshActiveSeatModels,
   refreshPrivateDrawer,
   renderInspector,
-  runSync,
+  activateProject,
   switchInspectorTab,
 } from './inspector.js';
 import {
@@ -61,10 +61,13 @@ import {
   submitWorkflowAction,
   handleWorkflowFollowup,
   workflowPlaybackHtml,
+  openWorkflowMergeReview,
+  mergeCountdownHtml,
   initWorkflowCanvas,
   loadWorkflowForChat,
   onWorkflowSseEvent,
   renderWorkflowWorkspace,
+  selectWorkflowDraft,
   resetWorkflowForChat,
   updateWorkflowModeBadge,
 } from './workflow_canvas.js';
@@ -219,6 +222,7 @@ $('scrim').onclick = () => setDrawers({});
 $('btn-toggle-inspector').onclick = () => {
   const open = !document.body.classList.contains('inspector-open');
   setDrawers({ inspector: open });
+  if (open) renderInspector(true);
   $('btn-toggle-inspector').classList.toggle('active', open);
 };
 
@@ -1123,7 +1127,7 @@ async function selectProject(pid, cid = null, prepared = null) {
   renderEmptyState();
 
   const chatReady = cid && refreshChat();
-  if (activate) void runSync(pid, null, true);
+  if (activate) void activateProject(pid);
   else if (pid && !prepared) void refreshProjectDetail(pid);
   await chatReady;
 }
@@ -1430,7 +1434,11 @@ function renderWorkspaceChrome() {
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
         ${active.length ? '<button type="button" class="btn btn-secondary btn-xs" data-open-code-view>查看运行 →</button>' : ''}
-        ${canResume ? `<button type="button" class="btn btn-primary btn-xs" data-resume-supplements
+        ${reason?.code === 'merge_decision' ? `${mergeCountdownHtml(workflow?.id === stageState.workflow_run_id
+          ? workflow.entries?.find(e => e.id === stageState.current_entry_id)?.merge_review : null)}
+          <button type="button" class="btn btn-primary btn-xs" data-wf-merge-review
+          data-flow-id="${stageState.workflow_run_id}" data-flow-entry="${stageState.current_entry_id}">查看合并说明</button>` :
+          canResume ? `<button type="button" class="btn btn-primary btn-xs" data-resume-supplements
           data-wf-play="resume" data-flow-id="${stageState.workflow_run_id}" data-flow-entry="${stageState.current_entry_id}">${pendingSupps.length ? '带最新一条继续' : '继续'}</button>` :
           paused && (reason || pendingSupps.length) ? '<button type="button" class="btn btn-secondary btn-xs" data-open-workflow-view>处理当前步骤</button>' : ''}
         ${handoffBusy ? '<span class="running-explainer">等待上一项写入退出</span>' : ''}
@@ -1826,7 +1834,7 @@ function renderNativeNotice() {
   const issues = [...new Map(visibleNativeIssues().map((m) => [m.account_id || m.agent_id || m.runner, m])).values()];
   notice.hidden = !issues.length;
   if (!issues.length) return;
-  notice.querySelector('strong').textContent = `有 ${issues.length} 个原生端待登录或同步`;
+  notice.querySelector('strong').textContent = `有 ${issues.length} 个客户端需要检查`;
   notice.querySelector('[data-native-detail]').textContent = issues.map((m) =>
     `${m.client_name || BRAND[m.runner]?.name || m.runner}：${m.detail || m.status}`).join('\n');
 }
@@ -1894,8 +1902,6 @@ function renderEmptyState() {
   const cfg = state.discussion || {};
   const participants = state.chatData?.participants || [];
   const seats = (cfg.order || participants.map(p => p.id)).map(getParticipantById).filter(p => p?.in_discussion);
-  const mode = {sequential:'顺序接力', parallel:'并行讨论', judge:'裁判汇总'}[cfg.mode] || '讨论方式';
-  const approval = cfg.manual_approval ? '由我拍板' : state.chatData?.chat?.auto_dev ? '自动推进' : '仅讨论';
   box.innerHTML = `
     <div class="empty-icons">${seats.slice(0, 5)
       .map(p => `<span class="empty-seat">${actorBadgeHtml(p)} ${escapeHtml(p.display_tag || p.id)}</span>`)
@@ -1906,11 +1912,11 @@ function renderEmptyState() {
     <div id="empty-native-notice" class="empty-sync-alert" hidden>
       <div><strong></strong>
         <div data-native-detail style="margin-top:4px;color:var(--text-secondary);white-space:pre-line"></div></div>
-      <button type="button" class="btn btn-secondary btn-xs" id="empty-go-hub">去登录 / 同步</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="empty-go-hub">查看模型与账号</button>
     </div>
     ${state.activeChatId ? `<div class="empty-starters">
       <button type="button" class="starter-chip" data-open-tab="seats">调整成员</button>
-      <button type="button" class="starter-chip" data-open-tab="flow">${mode} · ${approval} ›</button>
+      <button type="button" class="starter-chip" data-open-tab="flow">工作流与选线 ›</button>
     </div>` : ''}
   `;
 
@@ -3342,6 +3348,8 @@ document.addEventListener('click', (e) => {
       });
     return;
   }
+  const mergeReview = e.target.closest('[data-wf-merge-review]');
+  if (mergeReview) { e.preventDefault(); openWorkflowMergeReview(mergeReview); return; }
   const playback = e.target.closest('[data-wf-play]');
   if (playback) {
     e.preventDefault();
@@ -4618,6 +4626,11 @@ async function bootstrap() {
   });
 
   initInspector({
+    onEditWorkflow: id => {
+      setDrawers({});
+      selectWorkflowDraft(id);
+      setWorkspaceMode('workflow');
+    },
     onPrivateSeatChanged: renderNativeNotice,
     onRunAction: submitRunAction,
     onTargetSeat: (seatId) => setComposerSingleTarget(seatId),
@@ -4627,7 +4640,6 @@ async function bootstrap() {
       renderRunnerDots();
       if (state.view === 'hub') renderHub();
     },
-    onRefreshProject: () => refreshProjectsList(),
     onEditProject: () => editCurrentProject(),
     onEditAgent: openRegisteredAgent,
     onOpenHub: (tab) => setView('hub', tab),
@@ -4641,6 +4653,7 @@ async function bootstrap() {
 
   initWorkflowCanvas({
     onOverviewChanged: () => {
+      if (state.inspectorTab === 'flow') renderInspector();
       if (state.workspaceMode === 'chat') renderWorkspaceChrome();
       renderCodeWorkspace();
     },

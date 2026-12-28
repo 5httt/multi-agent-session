@@ -2254,6 +2254,17 @@ body.inspector-open .inspector {
   flex-direction: column;
   gap: 10px;
 }
+.flow-summary { overflow-wrap: anywhere; }
+.flow-summary .flow-step {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
+}
+.flow-step .link-btn { text-align: left; white-space: normal; }
+.flow-step .ins-row .card-actor-role { text-align: right; }
+.flow-step .select { width: 100%; min-width: 0; }
 .form-grid-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2337,8 +2348,6 @@ body.inspector-open .inspector {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-  gap: 11px;
 }
 
 .ins-row {
@@ -5476,6 +5485,12 @@ button.wf-access-pill:focus-visible { outline: 2px solid currentColor; }
   color: var(--gemini);
   font-weight: 600;
 }
+.wf-seat-chip.missing {
+  color: var(--err);
+  border-color: var(--err-border);
+  background: var(--err-soft);
+}
+span.wf-seat-chip.missing { cursor: default; }
 .wf-effective-box {
   padding: 8px 9px;
   border-radius: var(--radius-sm);
@@ -5698,6 +5713,178 @@ button.wf-access-pill:focus-visible { outline: 2px solid currentColor; }
 }
 
 /* Parallel worktree tasks & merge conflict guidance in Run Dock */
+.wf-merge-alert {
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  overflow-wrap: anywhere;
+}
+.wf-merge-alert .ins-row { flex-wrap: wrap; }
+.wf-merge-summary {
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.wf-merge-snapshots {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.wf-snapshot code, #wf-merge-form code {
+  font: 11.5px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wf-snapshot code { color: var(--text); user-select: all; }
+.modal-backdrop:has(#wf-merge-form) { z-index: 90; }
+.modal-dialog:has(#wf-merge-form) { width: min(740px,100%); }
+#wf-merge-visit { width: min(46%, 250px); margin-left: auto; }
+.wf-merge-timer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 9px 18px;
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-border);
+}
+.wf-merge-countdown { font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--warn); }
+#wf-merge-form {
+  font-size: 12.5px;
+  line-height: 1.6;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+#wf-merge-form > * { flex-shrink: 0; }
+.wf-merge-report {
+  background: var(--surface-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+}
+.wf-merge-report div, .wf-merge-files[open] code {
+  margin-top: 4px;
+  white-space: pre-wrap;
+}
+.wf-merge-files summary { cursor: pointer; font-weight: 600; }
+.wf-merge-files code, .wf-merge-option code {
+  display: block;
+  user-select: all;
+}
+.wf-merge-files > div { display: grid; grid-template-columns: minmax(65px, 21%) 1fr; gap: 6px; align-items: baseline; }
+.wf-git-tree {
+  --git-line: color-mix(in srgb, var(--text-muted) 72%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  background-color: var(--surface-subtle);
+  background-image: radial-gradient(var(--border) .8px, transparent .8px);
+  background-size: 14px 14px;
+}
+.wf-git-tree .wf-git-node {
+  width: min(100%, 296px);
+  justify-content: center;
+  padding: 6px 9px;
+  background: var(--surface);
+  text-align: center;
+}
+.wf-git-node > span { min-width: 0; }
+.wf-git-node small { display: block; color: var(--text-muted); font-size: 11px; }
+.wf-git-node.adopted { border-color: var(--ok-border); background: color-mix(in srgb, var(--ok) 8%, var(--surface)); }
+.wf-git-tree > .wf-git-node:first-child { border-color: var(--cyan-border); }
+.wf-git-fork {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  gap: 14px;
+  margin: 19px 0 10px;
+  position: relative;
+}
+.wf-git-fork::before, .wf-git-outcome::before, .wf-git-tree > .wf-git-seats::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 100%;
+  height: 10px;
+  border-left: 1.5px solid var(--git-line);
+}
+.wf-git-fork::before { bottom: calc(100% + 9px); }
+.wf-git-branch {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(var(--git-line), var(--git-line)) center / 1.5px 100% no-repeat;
+}
+.wf-git-branch::before, .wf-git-branch::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  width: calc(50% + 7px);
+  height: 10px;
+  border: solid var(--git-line);
+  border-width: 1.5px 0 0 1.5px;
+  border-radius: 8px 0 0 0;
+  bottom: 100%;
+}
+.wf-git-branch::after { top: 100%; transform: scaleY(-1); }
+.wf-git-branch + .wf-git-branch::before, .wf-git-branch + .wf-git-branch::after {
+  left: auto;
+  right: 50%;
+  scale: -1 1;
+}
+.wf-git-seats {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  gap: 3px 10px;
+  flex-wrap: wrap;
+  margin-bottom: 7px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.wf-git-seats span { min-width: 0; text-align: center; }
+.wf-git-tree > .wf-git-seats { margin: 10px 0 0; }
+.wf-git-outcome { position: relative; width: 100%; margin-top: 10px; display: flex; justify-content: center; }
+.wf-git-outcome > span { padding: 1px 9px; border-radius: 14px; color: var(--warn); border: 1px solid var(--warn-border); background: var(--surface); }
+.wf-git-workers { margin-top: 10px; font-size: 11.5px; color: var(--text-muted); text-align: center; }
+.wf-git-outcome ~ .wf-git-node { margin-top: 7px; }
+@media (max-width: 520px) {
+  .wf-git-tree { padding: 8px; }
+  .wf-git-tree .wf-git-node { gap: 4px; padding: 7px 3px; }
+  #wf-merge-form { padding: 10px; }
+  .wf-merge-timer-row { padding: 6px 10px; }
+}
+.wf-merge-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.wf-merge-option strong { display: block; color: var(--text); font-size: 13px; }
+.wf-merge-option input { flex-shrink: 0; margin: 4px 0 0; accent-color: var(--gemini); }
+label.wf-merge-option { cursor: pointer; }
+label.wf-merge-option:hover { border-color: var(--border-strong); background: var(--hover); }
+.wf-merge-option:has(:checked) { border-color: var(--gemini); background: var(--gemini-soft); }
+.wf-git-tree .wf-merge-option:has(:checked) {
+  border-color: var(--gemini);
+  background: color-mix(in srgb, var(--gemini) 8%, var(--surface));
+}
 .wf-merge-box {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
@@ -5922,3 +6109,7 @@ body > svg.activity-trail { position: fixed; z-index: 25; }
     animation-duration: 5.6s;
   }
 }
+
+[data-project-seat] { min-width: 0; overflow-wrap: anywhere; }
+[data-project-seat] .link-btn { flex-shrink: 0; }
+[data-project-seat] .kv-val { white-space: normal; }

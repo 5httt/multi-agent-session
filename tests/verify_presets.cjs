@@ -143,6 +143,12 @@ module.exports = async function verifyPresets(page, room, shot) {
   assert.deepEqual(completed.entries.map(e => e.node_id), ['discussion','approval','implement','review']);
   assert.ok(completed.entries.at(-1).inputs.some(e => e.handoff?.includes('空结果保留表头')));
   assert.ok(completed.completion);
+  await page.evaluate(async ([id, cid]) => (await import('/js/completion.js')).openReports(id, cid),
+    [completed.completion.id, room]);
+  const report = await page.innerText('[data-report-body]');
+  assert.match(report, /工作汇报.*按定稿实现.*已确认导出范围.*模拟验收通过/s);
+  assert.doesNotMatch(report, /WORKFLOW_RESULT/);
+  await page.click('[data-close-reports]');
 
   // Cancel and then confirm a one-off edit. Neither action may replace the group default.
   const getDefault = () => page.evaluate(async cid => (await import('/js/api.js')).api.getWorkflowDraft(cid), room);

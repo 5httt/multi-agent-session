@@ -9,6 +9,7 @@ DRAFT_READY = "已应用本群默认流程，等待继续"
 DRAFT_READY_MESSAGES = (DRAFT_READY, "已应用新草稿，等待继续")
 DRAFT_CONFLICT_PREFIXES = ("默认流程未应用", "草稿未应用")
 LEGACY_REVIEW_EXCLUSION = "排除写入者后没有可用审查席位"
+SEAT_REMOVED = "执行席位已离群："
 
 
 # Share one projection between the room list and the selected run. In a parallel
@@ -56,6 +57,9 @@ def describe(row):
                     seat=row["participant_id"] if task else None, task_id=row["task_id"] if task else None)
 
     # A branch decision belongs to the step, not to its last successful voter.
+    if detail.startswith("合并方案待选择"):
+        return reason("merge_decision", "合并方案待选择", "两个分支都已保留，主目录未被覆盖。",
+                      "查看合并说明，选择保留的版本或回到开始快照重新设计。", "warning")
     if detail.startswith("本地合并已完成"):
         return reason("merged_paused", "已合并 · 已暂停", detail, "点「继续」按原工作流交接，已完成的席位不会重跑。")
     if route == "limited" and outcome == "stage_passed":
@@ -77,6 +81,8 @@ def describe(row):
         return reason("draft_conflict", "默认流程未应用", detail, "打开画布核对本群默认流程，或继续原来的步骤。", "warning")
     if detail.startswith(DRAFT_READY_MESSAGES):
         return reason("draft_applied", "默认流程已应用", "当前步骤已按本群默认流程更新。", "点「继续」开始执行。")
+    if detail.startswith(SEAT_REMOVED):
+        return reason("seat_removed", "席位已离群", detail, "请在「编辑流程」移除或更换该席位，再应用到本次运行。", "warning")
     if detail.startswith(LEGACY_REVIEW_EXCLUSION):
         return reason("no_reviewer", "审查待继续", "旧版规则曾排除参与实现的席位。",
                       "点「继续」按原配置审查，已完成的实现和合并会保留。")

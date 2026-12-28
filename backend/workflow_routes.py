@@ -24,7 +24,7 @@ def validate_policy(node):
             raise ValueError("指定选路席位必须属于当前步骤")
     elif policy == "reviewer":
         if owner is not None and (not isinstance(owner, str) or not owner.strip() or len(owner) > 80):
-            raise ValueError("请指定有效的审查席位，或省略 route_agent 沿用本群配置")
+            raise ValueError("请指定有效的审查席位，或将 route_agent 设为 null 使用本块第一位执行席位")
     elif owner not in ("", None):
         raise ValueError("仅审查选线或指定席位策略可以设置 route_agent")
     conditions = node.get("output_conditions", {})

@@ -425,7 +425,8 @@ async function verifyDownloads(page) {
     assert.equal(await page.inputValue('#draft'), '');
     await require('./verify_project_rules.cjs')(page, cfg, hold);
     await page.click('[data-open-tab="flow"]');
-    await page.waitForSelector('#inspector-body #fl-manual');
+    await page.waitForSelector('#inspector-body #fl-basic');
+    assert.equal(await page.isVisible('#fl-manual'), false);
     await page.click('#btn-close-inspector');
     await page.click('#btn-theme');
     await shot('dark');
@@ -520,6 +521,12 @@ async function verifyDownloads(page) {
     assert.equal(await page.locator('[data-ctrl]').count(),0);
     assert.equal(await page.inputValue('#draft'), '下一条旁白');
     await shot('waiting');
+    await page.click('#btn-toggle-inspector');
+    await page.click('.ins-tab[data-tab="flow"]');
+    await page.locator('[data-flow-step="gate"]').filter({hasText:'由我选择'}).waitFor();
+    assert.equal(await page.locator('[data-flow-reviewer]').count(), 0);
+    assert.match(await page.innerText('.flow-summary'), /本次运行 #/);
+    await page.click('#btn-close-inspector');
     // A manual gate contributes to elapsed wall time, including after a reload.
     await page.click('#tab-mode-workflow');
     const dockTimer = '.wf-run-dock-head .workflow-elapsed';
@@ -617,6 +624,16 @@ async function verifyDownloads(page) {
     await page.reload();
     await page.waitForSelector('#sse-indicator.live', {state:'attached'});
     await page.click('#tab-mode-workflow');
+    await page.click('#btn-toggle-inspector');
+    await page.click('.ins-tab[data-tab="project"]');
+    await page.waitForSelector('[data-project-seat="gemini"]');
+    assert.equal(await page.locator('[data-project-seat]').count(), 1);
+    assert.equal(await page.locator('#ins-sync-all, [data-sync-one]').count(), 0);
+    assert.match(await page.innerText('[data-project-seat="gemini"]'), /额度/);
+    await shot('current-seats');
+    await page.click('[data-configure-seat="gemini"]');
+    await page.waitForSelector('[data-seat-model="gemini"]');
+    await page.click('#btn-close-inspector');
     await page.dblclick('[data-wf-node="review"]');
     await page.locator('[data-wfi-join-agent="gpt"]').filter({hasText:'Codex'}).click();
     assert.equal(await page.inputValue('#sf-agent'),'gpt');
@@ -643,6 +660,19 @@ async function verifyDownloads(page) {
       onlyGemini);
     assert.deepEqual(savedAgents,['gemini','gpt','gpt-2','claude']);
     await shot('workflow-seats');
+    await page.click('#btn-toggle-inspector');
+    await page.click('.ins-tab[data-tab="project"]');
+    const cards = page.locator('[data-project-seat]');
+    assert.equal(await cards.count(), 4);
+    assert.match(await page.innerText('[data-project-seat="gpt-2"]'), /fixture/);
+    const quotaUrl = '**/api/accounts/*/quota';
+    await page.route(quotaUrl, route => route.fulfill({json:{windows:[{minutes:300,remaining_percent:42}]}}));
+    await page.click('[data-project-seat="gpt"] [data-quota-refresh]');
+    await page.locator('[data-project-seat="gpt-2"]').filter({hasText:'剩余 42%'}).waitFor();
+    assert.doesNotMatch(await page.innerText('[data-project-seat="gemini"]'), /剩余 42%/);
+    await page.unroute(quotaUrl);
+    await shot('multi-seat-quotas');
+    await page.click('#btn-close-inspector');
     await require('./verify_workflow_routes.cjs')(page, onlyGemini, shot);
     const pi = await page.evaluate(async () => {
       const {api} = await import('/js/api.js');

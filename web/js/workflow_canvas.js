@@ -406,6 +406,7 @@ export function syncNodeModeAndEdges(graph, raw, nextMode, modules) {
   if (!raw) return raw;
   const prev = resolveDisplayNode(raw, modules);
   raw.mode = nextMode;
+  if (nextMode !== 'worktree') delete raw.merge_agent;
   if (nextMode === 'single') raw.agents = prev.agents.slice(0,1);
   if (nextMode === 'human') {
     raw.agents = [];
@@ -491,6 +492,9 @@ export function resolveDisplayNode(raw, modulesById) {
   merged.output_conditions = Object.fromEntries(Object.entries(merged.output_conditions || {})
     .filter(([out, value]) => merged.outputs.includes(out) && value));
   merged.route_policy = merged.mode === 'human' ? 'manual' : merged.route_policy || 'reviewer';
+  if (merged.mode !== 'worktree' || (!Object.hasOwn(raw, 'merge_agent') && !merged.agents.includes(merged.merge_agent))) {
+    delete merged.merge_agent;
+  }
   if (!['designated','reviewer'].includes(merged.route_policy)) delete merged.route_agent;
   return merged;
 }
@@ -1098,6 +1102,7 @@ export function buildModulePayloadFromNode(rawNode, modulesById, customName, { i
     output_labels: outputLabels,
     output_conditions: { ...disp.output_conditions },
     route_policy: disp.route_policy === 'designated' && !includeSeats ? 'auto' : disp.route_policy,
+    ...(includeSeats && disp.merge_agent ? {merge_agent:disp.merge_agent} : {}),
     ...(includeSeats && disp.route_agent && ['designated','reviewer'].includes(disp.route_policy) ? {route_agent:disp.route_agent} : {}),
     pause_outputs: (disp.pause_outputs || []).filter((o) => outputs.includes(o)),
   };
@@ -1130,6 +1135,8 @@ export function resetWorkflowForChat(cid) {
   pendingDrafts.delete(cid);
   clearTimeout(validateTimer);
   clearTimeout(sseRefreshTimer);
+  if ($('wf-merge-form')) closeModal();
+  syncMergeClock(null);
   wf.chatId = cid;
   ++wf.loadSerial;
   ++wf.refreshSerial;
@@ -1273,6 +1280,13 @@ export async function refreshWorkflowRun(cid = state.activeChatId, wid = wf.sele
       wf.runState = null;
       wf.overviewRun = null;
     }
+    syncMergeClock(pendingMerge(wf.overviewRun));
+    const openReview = $('wf-merge-form')?.dataset;
+    if (openReview?.reviewState === 'reviewing' && !wf.busyAction) {
+      const run = [wf.overviewRun, wf.runState].find(r => r?.id === Number(openReview.flowId));
+      const review = run?.entries?.find(e => e.id === Number(openReview.flowEntry))?.merge_review;
+      if (review && review.state !== 'reviewing') openWorkflowMergeReview({dataset:openReview});
+    }
     hooks.onOverviewChanged();
     updateWorkflowModeBadge();
     if (!silent && state.workspaceMode === 'workflow') renderWorkflowWorkspace({ fromPoll });
@@ -1397,7 +1411,7 @@ async function saveDraft({ silent = false } = {}) {
       const hint = check && !check.valid ? '请修正画布中的错误后再启动' :
         live?.temporary ? '本次运行保留原设置，可在暂停时手动应用' :
         live?.status === 'running' || live?.status === 'stopping' ? '手动暂停后应用' :
-        live ? '可应用到本次运行' : '全群新任务将使用此版本';
+        pendingMerge(live) ? '请先处理当前合并' : live ? '可应用到本次运行' : '全群新任务将使用此版本';
       toast(`已设为本群默认流程 v${res.revision}，${hint}`);
     }
     return wf.draftGraph === draftGraph && !wf.dirty;
@@ -1415,7 +1429,7 @@ async function saveDraft({ silent = false } = {}) {
 async function applyDraftToPausedRun(run) {
   const cid = state.activeChatId;
   if (!cid || wf.chatId !== cid || !run || run.status !== 'waiting_human' ||
-      wf.busyAction || wf.applyingDraft || wf.conflictMsg) return;
+      wf.busyAction || wf.applyingDraft || wf.conflictMsg || pendingMerge(run)) return;
   const graph = wf.draftGraph;
   wf.applyingDraft = graph;
   try {
@@ -1918,8 +1932,8 @@ function openSaveNodeAsModuleModal(rawNode) {
       ${
         hasSeatConfig
           ? `<label class="clean-check">
-              <input id="wfsavemod-seats" type="checkbox" ${hasSeatOverrides || disp.route_agent ? 'checked' : ''} />
-              <span>同时保留席位分工和阶段角色卡（${disp.agents.map((s) => '@' + escapeHtml(s)).join('、')}）</span>
+              <input id="wfsavemod-seats" type="checkbox" ${hasSeatOverrides || disp.route_agent || disp.merge_agent ? 'checked' : ''} />
+              <span>同时保留席位分工${disp.merge_agent ? '、合并 Agent' : ''}和阶段角色卡（${disp.agents.map((s) => '@' + escapeHtml(s)).join('、')}）</span>
             </label>`
           : ''
       }
@@ -1962,13 +1976,84 @@ function openSaveNodeAsModuleModal(rawNode) {
   );
 }
 
+export function workflowRouteCount(node, graph) {
+  return node.outputs.filter(out => node.mode !== 'round_robin' || out !== 'round_limit')
+    .reduce((n, out) => n + Math.max(1, outputEdges(graph, node.id, out).length), 0);
+}
+
+export function routeSeatOptions(node, seats, role = 'route_agent') {
+  const first = node.agents[0];
+  const selected = node[role];
+  return `<option value="">本块第一席 · ${first ? '@' + escapeHtml(first) : '待选席位'}</option>
+    ${selected && !seats.includes(selected)
+      ? `<option selected disabled value="${escapeHtml(selected)}">@${escapeHtml(selected)}（${role === 'merge_agent' ? '不在本块' : '不在本群'}）</option>` : ''}
+    ${seats.map(sid => `<option value="${escapeHtml(sid)}" ${sid === selected ? 'selected' : ''}>固定 · @${escapeHtml(sid)}</option>`).join('')}`;
+}
+
+function mergeAgentPicker(node, prefix, readonly = false) {
+  if (node.mode !== 'worktree') return '';
+  return `<div class="field-group">
+    <label class="ins-label" for="${prefix}-merge-agent">合并 Agent</label>
+    <select id="${prefix}-merge-agent" class="select" ${readonly ? 'disabled' : ''}>
+      ${routeSeatOptions(node, node.agents, 'merge_agent')}
+    </select>
+    <div class="wf-wt-hint">各席位从同一份快照并行开发。开始和结束时核对主目录，发现变化就交给合并 Agent 处理。无法合并时保留两个分支，等你选择。</div>
+  </div>`;
+}
+
+function setMergeAgent(raw, sid, modules) {
+  if (sid) raw.merge_agent = sid;
+  else if (modules?.get(raw.module)?.merge_agent) raw.merge_agent = null;
+  else delete raw.merge_agent;
+}
+
+// The settings drawer edits the same graph as the canvas, never a run snapshot.
+export function workflowSettings() {
+  if (wf.chatId !== state.activeChatId || !wf.chatId) return null;
+  const live = getActiveWorkflowRun();
+  const liveReviewers = Object.values(live?.nodes || {})
+    .filter(n => n.route_policy === 'reviewer' && n.route_agent)
+    .map(n => `${n.name || n.id} → @${n.route_agent}`);
+  const graph = wf.draftGraph;
+  const steps = graph.nodes.map(raw => resolveDisplayNode(raw, wf.modulesById))
+    .filter(n => n.kind === 'step').map(node => ({
+      id: node.id, name: node.name, agents: node.agents, route_agent: node.route_agent,
+      policy: node.route_policy, label: ROUTE_POLICIES[node.route_policy],
+      routes: workflowRouteCount(node, graph),
+    }));
+  return { name: graph.name, steps, revision: wf.draftRevision, dirty: wf.dirty,
+    conflict: wf.conflictMsg, loading: wf.loading && !wf.savedGraph && !wf.dirty,
+    liveId: live?.id, liveName: live?.graph?.name, liveReviewers, editSerial: wf.editSerial };
+}
+
+export function setWorkflowReviewer(id, seat, editSerial) {
+  const raw = wf.draftGraph.nodes.find(n => n.id === id);
+  if (!raw || wf.chatId !== state.activeChatId || wf.editSerial !== editSerial) {
+    toast('流程已变化，请重新选择');
+    return;
+  }
+  const node = resolveDisplayNode(raw, wf.modulesById);
+  if (!['reviewer', 'auto'].includes(node.route_policy) || workflowRouteCount(node, wf.draftGraph) < 2) return;
+  if (seat && !state.chatData?.participants?.some(p => p.id === seat)) return;
+  raw.route_policy = 'reviewer';
+  raw.route_agent = seat || null;
+  markDraftDirty();
+  renderWorkflowWorkspace();
+}
+
+export function selectWorkflowDraft(id) {
+  wf.canvasMode = 'draft';
+  wf.selection = id ? {type:'node', id} : null;
+  wf.floatingMenu = null;
+}
+
+export { saveDraft as saveWorkflowDefault };
+
 function routeEditorHtml(node, {graph, readonly = false, prefix = 'wfi'} = {}) {
   const disabled = readonly ? 'disabled' : '';
   const policies = policyOptions(node.mode);
-  const reviewer = state.discussion?.assignments?.review;
   const seats = (state.chatData?.participants || []).map(p => p.id);
-  const routes = node.outputs.filter(out => node.mode !== 'round_robin' || out !== 'round_limit')
-    .reduce((n, out) => n + Math.max(1, outputEdges(graph, node.id, out).length), 0);
+  const routes = workflowRouteCount(node, graph);
   return `<div class="wf-ins-section wf-route-editor">
     ${node.mode === 'review_panel' ? '<div class="card-actor-role">多人审查时，若无特别分工，提示各席优先交叉审查他人负责的分区。参与实现的成员也可以审查。</div>' : ''}
     <div class="ins-row"><strong>出口与去向</strong>
@@ -1986,10 +2071,7 @@ function routeEditorHtml(node, {graph, readonly = false, prefix = 'wfi'} = {}) {
       : `<div class="ins-row">
         <label class="ins-label" for="${prefix}-route-agent">选线审查人</label>
         <select id="${prefix}-route-agent" class="select" ${disabled}>
-          <option value="">本群审查席位${reviewer ? ' · @' + escapeHtml(reviewer) : ''}</option>
-          ${node.route_agent && !seats.includes(node.route_agent)
-            ? `<option selected disabled value="${escapeHtml(node.route_agent)}">@${escapeHtml(node.route_agent)}（不在本群）</option>` : ''}
-          ${seats.map(sid => `<option value="${escapeHtml(sid)}" ${sid === node.route_agent ? 'selected' : ''}>@${escapeHtml(sid)}</option>`).join('')}
+          ${routeSeatOptions(node, seats)}
         </select>
       </div>` : ''}
     ${node.route_policy === 'designated' ? `<div class="ins-row">
@@ -2109,6 +2191,7 @@ export function toggleModuleSeat(mod, sid) {
   const seats = mod.agents || [];
   mod.agents = seats.includes(sid) ? seats.filter(id => id !== sid)
     : mod.mode === 'single' ? [sid] : [...seats, sid];
+  if (!mod.agents.includes(mod.merge_agent)) delete mod.merge_agent;
   if (mod.route_policy === 'designated' && !mod.agents.includes(mod.route_agent)) {
     mod.route_policy = 'auto';
     delete mod.route_agent;
@@ -2233,7 +2316,8 @@ function openModuleEditorModal(existingMod) {
             return `<button type="button" class="wf-seat-chip${checked ? ' active' : ''}" data-wfm-seat="${escapeHtml(sid)}"
               aria-pressed="${checked}">@${escapeHtml(sid)}</button>`;
           }).join('')}</div></div>` : '';
-        routes.innerHTML = picker + routeEditorHtml(node, {prefix:'wfm'});
+        routes.innerHTML = picker + mergeAgentPicker(node, 'wfm') + routeEditorHtml(node, {prefix:'wfm'});
+        routes.querySelector('#wfm-merge-agent')?.addEventListener('change', e => setMergeAgent(working, e.currentTarget.value));
         routes.querySelectorAll('[data-wfm-seat]').forEach(b => {
           b.onclick = () => {
             toggleModuleSeat(working, b.dataset.wfmSeat);
@@ -2300,7 +2384,7 @@ async function openStartRunModal() {
     wf.runDockCollapsed = false;
     wf.selectedRunId = active.id;
     const entry = active.entries?.find(e => e.id === active.current_entry_id);
-    if (active.workflow_id && active.status === 'waiting_human' && entry && !requiresRouteSelection(entry, active.nodes?.[entry.node_id])) {
+    if (active.workflow_id && active.status === 'waiting_human' && entry && !pendingMerge(active) && !requiresRouteSelection(entry, active.nodes?.[entry.node_id])) {
       await submitWorkflowAction({ action: 'reconnect' }, active);
     } else {
       await refreshWorkflowRun(cid, active.id);
@@ -2471,12 +2555,85 @@ async function openStartRunModal() {
 }
 
 // ==================== HUMAN RUN ACTIONS (IDEMPOTENT REQUEST_ID) ====================
-export async function submitWorkflowAction(actionPayload, run = wf.runState) {
+function pendingMerge(run) {
+  if (run?.status !== 'waiting_human') return null;
+  const review = run.entries?.find(e => e.id === run.current_entry_id)?.merge_review;
+  return ['decision','error','reviewing'].includes(review?.state) ? review : null;
+}
+
+// The backend owns the deadline. All views share one display timer, never a write request.
+let mergeClock = null;
+function syncMergeClock(review) {
+  const timed = review?.state === 'decision' && review.auto_choice && review.deadline_ms;
+  const id = timed ? `${review.key}:${review.deadline_ms}` : null;
+  if (id === mergeClock?.id) return;
+  if (mergeClock) {
+    clearTimeout(mergeClock.timer);
+    const form = $('wf-merge-form');
+    if (form?.dataset?.mergeTimed === mergeClock.key && !wf.busyAction) closeModal();
+    mergeClock = null;
+  }
+  if (!timed) return;
+  const until = Date.now() + (review.deadline_ms - (review.server_ms || Date.now()));
+  const clock = mergeClock = {id, key:review.key, until};
+  const tick = () => {
+    if (clock !== mergeClock) return;
+    const ms = until - Date.now();
+    for (const el of document.querySelectorAll?.('[data-wf-countdown]') || []) {
+      if (el.dataset.wfCountdown === review.key) el.textContent = mergeCountdownText(review, ms);
+    }
+    if (ms > 0) {
+      clock.timer = setTimeout(tick, Math.min(ms, 1000));
+    } else {
+      // Let the scheduler publish the selected tree. SSE can also complete this refresh first.
+      clock.timer = setTimeout(() => {
+        if (mergeClock === clock && !wf.busyAction) void refreshWorkflowRun();
+      }, 500);
+    }
+  };
+  tick();
+}
+
+function mergeCountdownText(review, ms) {
+  const target = review[review.auto_choice + '_label'] || '工作台版本';
+  return ms > 0 ? `${Math.ceil(ms / 1000)} 秒后自动采用「${target}」并继续` : '倒计时结束，正在核对合并结果…';
+}
+
+export function mergeCountdownHtml(review) {
+  if (review?.state !== 'decision') return '';
+  if (!review.deadline_ms || !review.auto_choice) return review.hold_reason
+    ? `<span class="wf-merge-countdown">${escapeHtml(review.hold_reason)}</span>` : '';
+  const ms = mergeClock?.key === review.key ? mergeClock.until - Date.now() : review.deadline_ms - (review.server_ms || Date.now());
+  return `<span class="wf-merge-countdown" role="timer" data-wf-countdown="${escapeHtml(review.key)}">${escapeHtml(mergeCountdownText(review, ms))}</span>`;
+}
+
+export async function submitWorkflowAction(actionPayload, run = wf.runState, onError) {
   const cid = state.activeChatId;
   if (!cid || !run || wf.busyAction) return;
   const entryId = run.current_entry_id;
   const restarting = actionPayload.action === 'restart';
   if (!entryId && !restarting) return;
+  const active = getActiveWorkflowRun();
+  const review = pendingMerge(active);
+  if (actionPayload.action === 'restore_merge') {
+    const live = wf.overviewRun;
+    const saved = live?.entries?.find(e => e.id === actionPayload.entry_id)?.merge_review;
+    if (wf.chatId !== cid || live?.id !== run.id || !['completed','waiting_human'].includes(live.status) ||
+        live.current_entry_id !== actionPayload.current_entry_id || review || !saved?.can_restore || !saved.key || saved.key !== actionPayload.key) {
+      onError?.(new Error('运行状态已变化，请重新打开 Git 树核对回退位置。'));
+      return;
+    }
+  } else if (['resolve_merge','recheck_merge','hold_merge'].includes(actionPayload.action)) {
+    if (wf.chatId !== cid || active?.id !== run.id || active.current_entry_id !== entryId ||
+        !review?.key || review.key !== actionPayload.key || (actionPayload.action !== 'recheck_merge' && review.state !== 'decision') ||
+        (actionPayload.action === 'hold_merge' && !review.deadline_ms)) {
+      onError?.(new Error('合并状态已变化，请关闭后重新查看。'));
+      return;
+    }
+  } else if (review && actionPayload.action !== 'cancel' && !(review.state !== 'decision' && actionPayload.action === 'resume')) {
+    toast('请先查看合并说明');
+    return;
+  }
 
   const base = { entry_id: entryId, ...actionPayload };
   const retryKey = `${run.id}:${entryId}:${JSON.stringify(base)}`;
@@ -2492,7 +2649,6 @@ export async function submitWorkflowAction(actionPayload, run = wf.runState) {
       ? await api.startWorkflowRun(cid, {request_id: reqId, restart_from: run.id, entry_id: entryId ?? null})
       : await api.workflowRunAction(cid, run.id, { ...base, request_id: reqId });
     if (wf.busyAction !== reqId) return;
-    wf.actionRetries.delete(retryKey);
     if (actionPayload.action === 'select') wf.actionNote = null;
     if (restarting) {
       observeWorkflow(null, result, true);
@@ -2507,6 +2663,7 @@ export async function submitWorkflowAction(actionPayload, run = wf.runState) {
     }
     await Promise.all([refreshWorkflowRun(cid, result.id), hooks.onRefreshChat()]);
     if (wf.busyAction !== reqId) return;
+    wf.actionRetries.delete(retryKey);
     const labels = {
       pause: '已请求暂停当前步骤',
       apply_draft: `已应用本群流程 v${result.revision}，仍处于暂停状态`,
@@ -2516,13 +2673,19 @@ export async function submitWorkflowAction(actionPayload, run = wf.runState) {
       select: '已提交人工出口选择',
       retry: '已提交重试',
       merge_only: '已合并到本地，工作流保持暂停',
+      hold_merge: '已停止倒计时，等待手动选择',
+      restore_merge: actionPayload.choice === 'redesign' ? '已提交恢复初始快照并重新设计的请求' : '已提交回退并继续的请求',
+      resolve_merge: actionPayload.choice === 'redesign' ? '已提交恢复初始快照并重新设计的请求' : '已提交代码树选择',
+      recheck_merge: '已请求重新核对主目录',
       reconnect: '已接回当前步骤',
       cancel: '已结束当前工作流运行',
     };
-    toast(labels[actionPayload.action] || '操作已提交');
+    toast(wf.runState?.id === result.id && wf.runState.wait_reason?.code === 'seat_removed'
+      ? wf.runState.wait_reason.message : labels[actionPayload.action] || '操作已提交');
     return result;
   } catch (err) {
     if (wf.busyAction !== reqId) return;
+    onError?.(err);
     if (err.status === 409) {
       wf.actionRetries.delete(retryKey);
       toast(err.message + '（已刷新最新状态）');
@@ -2720,6 +2883,188 @@ function renderEdgesSvgHtml(displayNodes, edges, { errors, loopCounts, selectedE
 }
 
 // ==================== RUN DOCK (HUMAN-READABLE SNAPSHOT ENTRIES) ====================
+function snapshotNumbers(entry, full = false) {
+  const review = entry.merge_review;
+  return [['初始快照', review?.base || entry.base_commit], ['检测时主目录', review?.current], ['写回', entry.merge_commit]]
+    .filter(([, id]) => id).map(([label, id]) =>
+      `<span class="wf-snapshot" title="${escapeHtml(id)}">${label} <code>#${escapeHtml(full ? id : id.slice(0,10))}</code></span>`
+    ).join('');
+}
+
+function mergeReviewButton(run, entry, label = entry.merge_review?.can_restore ? 'Git 树与回退' : 'Git 树') {
+  return `<button type="button" class="btn ${pendingMerge(run) && entry.id === run.current_entry_id ? 'btn-primary' : 'btn-secondary'} btn-xs"
+    data-wf-merge-review="${escapeHtml(entry.merge_review.key || '')}" data-flow-id="${run.id}" data-flow-entry="${entry.id}"
+    ${wf.busyAction ? 'disabled' : ''}>${label}</button>`;
+}
+
+function gitTreeButton(run) {
+  const entry = run.entries?.findLast(e => e.merge_review?.can_restore) ||
+    run.entries?.findLast(e => e.merge_review?.base);
+  return entry && !pendingMerge(run) ? mergeReviewButton(run, entry) : '';
+}
+
+function mergeGitTree(entry, selectable, restore) {
+  const r = entry.merge_review;
+  const base = r.base || entry.base_commit;
+  const versions = [
+    ['left', r.left_label || '左侧代码树', r.left],
+    ['right', r.right_label || '右侧代码树', r.right],
+  ].filter(([, , hash]) => hash);
+  const tip = hash => hash ? `<code title="${escapeHtml(hash)}">#${escapeHtml(hash.slice(0,10))}</code>` : '';
+  const workers = [...new Map((entry.tasks?.length ? entry.tasks : r.source_tips || []).filter(t => t.tip && (!t.status || t.status === 'succeeded'))
+    .map(t => [t.participant_id, t.tip]))];
+  const seats = workers.length ? `<div class="wf-git-seats">${workers.map(([seat, hash]) =>
+    `<span>@${escapeHtml(seat)} ${tip(hash)}</span>`).join('')}</div>` : '';
+  const card = (id, name, hash, hint, pick, selected = false) => {
+    const tag = pick ? 'label' : 'div';
+    return `<${tag} class="wf-merge-option wf-git-node${selected ? ' adopted' : ''}">
+      ${pick ? `<input type="radio" name="tree" value="${id}" required>` : ''}
+      <span><strong>${escapeHtml(name)}</strong>${tip(hash)}${hint ? `<small>${escapeHtml(hint)}</small>` : ''}</span>
+    </${tag}>`;
+  };
+  const branches = versions.map(([id, label, hash]) => {
+    const selected = r.choice === id;
+    const detail = selected ? r.auto_applied ? '超时自动采用' : '已采用' :
+      r.state === 'decision' && r.deadline_ms && r.auto_choice === id ? '超时默认采用' : '';
+    return `<div class="wf-git-branch">
+      ${id === 'right' && r.kind === 'external' ? seats : ''}
+      ${card(id, label, hash, detail, selectable, selected)}
+    </div>`;
+  }).join('');
+  const merged = entry.merge_commit || r.merged;
+  const canPickMerged = restore && r.merged && !versions.some(([, , hash]) => hash === r.merged);
+  const backup = r.backup && r.backup_branch && ![base, r.left, r.right, r.merged, merged].includes(r.backup);
+  const rows = [
+    ['初始快照', base], ['检测时主目录', r.current], ...versions.map(([id, label, hash]) => [label, hash, r[id + '_branch']]),
+    ['合并结果', r.merged], ['写回', entry.merge_commit], ['回退前备份', r.backup, r.backup_branch],
+  ].filter(([, hash]) => hash);
+  const status = {working:'席位实现中', reviewing:'合并核对中', decision:'等待选择', error:'合并核对暂停', redesign:'已返回初始快照'};
+  return `<section class="wf-git-tree" aria-label="Git 树，从上到下查看各版本">
+      ${card('redesign', selectable ? '回到初始快照，重新设计' : '初始快照', base, '', selectable && !!base)}
+      ${branches ? `<div class="wf-git-fork">${branches}</div>` : seats}
+      <div class="wf-git-outcome">
+        ${merged ? card('merged', canPickMerged && r.merged === merged ? '合并版本' : '写回结果', merged,
+          r.auto_applied ? '超时自动采用工作台版本' : '', canPickMerged && r.merged === merged, true)
+          : `<span>${status[r.state] || '尚未写回'}</span>`}
+      </div>
+      ${canPickMerged && r.merged !== merged ? card('merged', '原合并版本', r.merged, '', true) : ''}
+      ${backup ? card('backup', '回退前的主目录', r.backup, '已备份', restore) : ''}
+      ${branches && r.kind !== 'external' && seats ? `<div class="wf-git-workers">席位提交${seats}</div>` : ''}
+    </section>
+    <details class="wf-merge-files"><summary>分支与完整快照编号</summary>
+      ${rows.map(([name, hash, branch]) => `<div>${escapeHtml(name)}<code>${escapeHtml(branch || '')} #${escapeHtml(hash)}</code></div>`).join('')}
+    </details>`;
+}
+
+function mergeFiles(label, files) {
+  if (!files?.length) return '';
+  return `<details class="wf-merge-files"><summary>${label}（${files.length}）</summary>
+    ${files.map(path => `<code>${escapeHtml(path)}</code>`).join('')}</details>`;
+}
+
+export function openWorkflowMergeReview(button) {
+  const cid = state.activeChatId;
+  const {flowId, flowEntry, wfMergeReview} = button.dataset;
+  const run = [wf.overviewRun, wf.runState].find(r => r?.id === Number(flowId));
+  const entry = run?.entries?.find(e => e.id === Number(flowEntry));
+  const review = entry?.merge_review;
+  if (!cid || cid !== wf.chatId || wf.busyAction) return;
+  if (!review || (wfMergeReview && wfMergeReview !== review.key)) {
+    void refreshWorkflowRun(cid);
+    toast('合并状态已变化，请刷新后重新查看');
+    return;
+  }
+  const {key} = review;
+  const currentEntryId = run.current_entry_id;
+  const pending = entry.id === currentEntryId && pendingMerge(run) && review.state !== 'reviewing' && key;
+  const decision = pending && review.state === 'decision';
+  const timed = decision && review.auto_choice && review.deadline_ms;
+  const restore = review.can_restore && key && wf.overviewRun?.id === run.id && !pendingMerge(run) &&
+    ['completed','waiting_human'].includes(run.status);
+  const selectable = decision || restore;
+  const kind = {start:'实现前发现主目录变化', external:'主目录与并行实现', seats:'并行席位之间的修改'}[review.kind] || '并行实现';
+  const warning = restore
+    ? '回退会先备份当前主目录，再按所选整棵树覆盖或删除文件，从本块继续。重新设计会回到上一次讨论，没有讨论则重跑本块。'
+    : review.kind === 'seats'
+    ? '选择后只采用这一侧的整棵代码树，再合入其余席位的成果并核对主目录。另一侧的修改仍保留在分支中。'
+    : '选择后会按整棵代码树更新主目录，覆盖不同的文件，并删除所选树中没有的项目文件。另一侧的修改仍保留在分支中。';
+  const countdown = pending && mergeCountdownHtml(review);
+  const visits = run.entries.filter(e => e.merge_review?.base);
+  openModal(`
+    <div class="modal-head">
+      <div><h2 class="modal-title">Git 树 · ${decision ? '合并冲突，选择如何继续' : restore ? '回退并继续' : '合并说明'}</h2>
+        <p class="modal-sub">${escapeHtml(entry.node_name || run.nodes?.[entry.node_id]?.name || entry.node_id)} · ${kind} · 执行 #${entry.id}${review.restored_from ? ' · 从执行 #' + escapeHtml(String(review.restored_from)) + ' 回退' : ''}</p></div>
+      ${!pendingMerge(run) && visits.length > 1 ? `<select class="select" id="wf-merge-visit" aria-label="查看不同执行的 Git 树">
+        ${visits.map(e => `<option value="${e.id}" ${e.id === entry.id ? 'selected' : ''}>执行 #${e.id} · ${escapeHtml(e.node_name || e.node_id)}${e.merge_review.restored_from ? ' · 回退' : e.merge_review.auto_applied ? ' · 超时自动采用' : ''}</option>`).join('')}
+      </select>` : ''}
+      <button type="button" class="icon-btn" aria-label="关闭" data-close-modal>✕</button>
+    </div>
+    ${countdown ? `<div class="wf-merge-timer-row">${countdown}
+      ${timed ? '<button type="button" class="btn btn-secondary btn-xs" id="wf-merge-hold">停止倒计时</button>' : ''}</div>` : ''}
+    <form class="modal-body" id="wf-merge-form" data-flow-id="${run.id}" data-flow-entry="${entry.id}"
+      data-review-state="${escapeHtml(review.state)}" ${timed ? `data-merge-timed="${escapeHtml(key)}"` : ''}>
+      ${!restore && run.status === 'running' && review.state === 'published' ?
+        '<div class="wf-merge-box">工作流运行中。暂停并等待当前写入退出后，可在 Git 树中选择回退。</div>' : ''}
+      ${review.explanation || review.task_id || entry.error ? `
+      <div class="wf-merge-report"><strong>合并 Agent · @${escapeHtml(review.agent)}</strong>${review.task_id ? ` · 派发 #${escapeHtml(review.task_id)}` : ''}
+        <div>${escapeHtml(review.explanation || entry.error || '暂无合并说明。')}</div></div>` : ''}
+      ${mergeGitTree(entry, selectable, restore)}
+      ${mergeFiles('冲突文件', review.conflicts)}${mergeFiles('涉及文件', review.files)}
+      ${selectable ? `<div class="wf-merge-box">${warning}${decision ? ' 重新设计会恢复初始快照并回到上次讨论，若没有讨论则重跑本块。' : ''}</div>` : ''}
+      ${pending ? `<label class="wf-merge-option"><input type="radio" name="tree" value="recheck" required>
+        <span><strong>重新核对主目录</strong>重新比较最新快照，必要时再次派发合并 Agent。合并成功后会写回项目并继续。</span></label>` : ''}
+      <div id="wf-merge-error" class="form-error" role="alert" hidden></div>
+    </form>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-secondary" data-close-modal>${timed ? '关闭并继续计时' : pending ? '稍后处理' : '关闭'}</button>
+      ${pending || restore ? '<button type="submit" class="btn btn-primary" form="wf-merge-form" id="wf-merge-confirm" disabled>确认选择</button>' : ''}
+    </div>`, dialog => {
+    dialog.querySelectorAll('[data-close-modal]').forEach(b => b.onclick = closeModal);
+    const visit = dialog.querySelector('#wf-merge-visit');
+    if (visit) visit.onchange = () => openWorkflowMergeReview({dataset:{flowId, flowEntry:visit.value}});
+    if (!pending && !restore) return;
+    const form = dialog.querySelector('#wf-merge-form');
+    const confirm = dialog.querySelector('#wf-merge-confirm');
+    const error = dialog.querySelector('#wf-merge-error');
+    const hold = dialog.querySelector('#wf-merge-hold');
+    const report = err => {
+      error.textContent = err.message;
+      error.hidden = false;
+      error.scrollIntoView?.({block:'nearest'});
+    };
+    if (timed && hold) hold.onclick = async () => {
+      if (!form.isConnected || state.activeChatId !== cid || wf.busyAction) return;
+      hold.disabled = true;
+      const result = await submitWorkflowAction({action:'hold_merge', key}, run, report);
+      if (result && form.isConnected) openWorkflowMergeReview(button);
+      else hold.disabled = false;
+    };
+    let selected;
+    form.onchange = e => {
+      selected = e.target.value;
+      confirm.textContent = selected === 'redesign' ? '确认恢复并重新设计' : selected === 'recheck' ? '确认重新核对'
+        : restore ? '确认回退并继续' : '确认采用并继续';
+      confirm.disabled = false;
+      error.hidden = true;
+    };
+    form.onsubmit = async e => {
+      e.preventDefault();
+      if (!selected || !form.isConnected || state.activeChatId !== cid || wf.busyAction) return;
+      confirm.disabled = true;
+      const action = restore ? {action:'restore_merge', entry_id:entry.id, current_entry_id:currentEntryId, choice:selected}
+        : selected === 'recheck' ? {action:'recheck_merge'} : {action:'resolve_merge',choice:selected};
+      const options = dialog.querySelectorAll('input[name="tree"]');
+      options.forEach(option => option.disabled = true);
+      const result = await submitWorkflowAction({...action,key}, run, report);
+      if (result && form.isConnected) closeModal();
+      else {
+        options.forEach(option => option.disabled = false);
+        confirm.disabled = false;
+      }
+    };
+  });
+}
+
 export function workflowRouteChoices(run, entry) {
   if (Array.isArray(run.available_routes)) return run.available_routes;
   const node = run.nodes?.[entry?.node_id];
@@ -2762,9 +3107,12 @@ function renderRunPanelHtml() {
   const isRunning = run.status === 'running';
   const isWaiting = run.status === 'waiting_human';
   const reason = isWaiting && run.wait_reason;
+  const pending = pendingMerge(run);
   const isCurrentWorktree = currentNode?.mode === 'worktree' && !currentEntry?.reviewing;
-  const curTasks = currentEntry?.tasks || [];
-  const hasFailedTask = curTasks.some((t) => t.status && t.status !== 'succeeded' && t.status !== 'queued' && t.status !== 'running');
+  const latestTasks = new Map((currentEntry?.tasks || []).map(t => [t.participant_id, t]));
+  const curTasks = (currentEntry?.members || []).map(id => latestTasks.get(id));
+  const hasFailedTask = curTasks.some(t => t && ['failed','interrupted','needs_review'].includes(t.status));
+  const readyToMerge = isCurrentWorktree && curTasks.length && curTasks.every(t => t?.status === 'succeeded');
   const hasMergeConflict = Boolean(isCurrentWorktree && currentEntry?.merge_worktree && !currentEntry.merge_commit);
   const blockSelectUntilMerged = Boolean(isCurrentWorktree && !currentEntry?.merge_commit);
   const hasRetryableMember = Boolean(
@@ -2776,6 +3124,7 @@ function renderRunPanelHtml() {
   const canProceed = isWaiting && !wf.busyAction;
   const retryBtnLabel = currentEntry?.reviewing ? '重试审查选线' : hasMergeConflict
     ? '重试合并'
+    : readyToMerge ? '合并并继续'
     : isCurrentWorktree && hasFailedTask
       ? '仅重试未成功席位'
       : '重试当前步骤';
@@ -2801,7 +3150,18 @@ function renderRunPanelHtml() {
   const curTitle = currentEntry?.node_name || currentNode?.name || currentEntry?.node_id || '';
   const choices = workflowRouteChoices(run, currentEntry);
 
-  const controlsHtml = isStopping
+  const controlsHtml = pending
+    ? `<div class="wf-human-box wf-merge-alert" role="status">
+        <div class="ins-row">
+          <strong>${pending.state === 'decision' ? '合并冲突 · 两个分支已保留' : '合并核对已暂停'} · @${escapeHtml(pending.agent)}</strong>
+          <div>${mergeReviewButton(run, currentEntry, pending.state === 'decision' ? '查看说明并选择代码树' : pending.state === 'error' ? '查看说明并重试' : '查看合并详情')}
+            <button type="button" class="btn btn-ghost btn-xs" id="wf-act-cancel" ${canProceed ? '' : 'disabled'}>结束流程</button></div>
+        </div>
+        ${mergeCountdownHtml(pending)}
+        <div class="wf-merge-summary">${escapeHtml(pending.explanation || reason?.message || currentEntry.error || '请先核对快照再继续。')}</div>
+        <div class="wf-merge-snapshots">${snapshotNumbers(currentEntry)}</div>
+      </div>`
+    : isStopping
     ? `<div class="wf-stopping-banner">
         <span class="status-dot amber pulse"></span>
         <strong>正在等待原生任务退出…</strong>
@@ -2810,7 +3170,8 @@ function renderRunPanelHtml() {
     : isRunning && currentEntry
       ? `<div class="wf-run-action-bar">
           <span class="card-actor-role">正在执行：<strong>${escapeHtml(curTitle)}</strong>${
-            currentEntry.reviewing ? ' · 审查选线 @' + escapeHtml(currentEntry.reviewer) : isCurrentWorktree ? '（Git Worktree 并行）' : ''
+            currentEntry.merge_review?.state === 'reviewing' ? ' · 合并 Agent @' + escapeHtml(currentEntry.merge_review.agent) + ' 正在核对变更' :
+              currentEntry.reviewing ? ' · 审查选线 @' + escapeHtml(currentEntry.reviewer) : isCurrentWorktree ? '（Git Worktree 并行）' : ''
           }</span>
         </div>`
       : isWaiting && currentEntry
@@ -2844,6 +3205,7 @@ function renderRunPanelHtml() {
                   ? `<div class="fwd-share-warn" style="font-size:11.5px;padding:6px 9px">${
                       hasMergeConflict
                         ? '重试合并成功后会自动交接。只合并会停在这里，两者都保留已完成的成果。'
+                        : readyToMerge ? '当前席位已完成，继续时只合并已有成果。'
                         : hasFailedTask ? '仅重试未成功的席位，保留已完成席位的成果。' : '从当前项目创建本地快照，无需上传。'
                     }</div>`
                   : !reason && currentNode && currentNode.mode !== 'human' && !hasRetryableMember && !currentEntry.route_state
@@ -2884,7 +3246,11 @@ function renderRunPanelHtml() {
       const isCurrent = ent.id === run.current_entry_id;
       const entryReason = isCurrent && ent.status === 'waiting_human' && reason;
       const entNode = run.nodes?.[ent.node_id];
-      const isWt = (ent.mode ?? entNode?.mode) === 'worktree';
+      const mode = ent.mode ?? entNode?.mode;
+      const isWt = mode === 'worktree';
+      const members = ent.resume_members?.length ? ent.resume_members : ent.members || [];
+      const emptyMembers = mode === 'human' ? '人工确认'
+        : mode === 'review_panel' && !ent.task_id ? '该次未派发审查' : '无可用席位';
       const stepLabel = ent.node_name || entNode?.name || ent.node_id;
       const chosen = ent.edge_id && run.graph?.edges?.find(e => e.id === ent.edge_id && e.source === ent.node_id);
       const targetId = ent.target_node_id || chosen?.target;
@@ -2897,22 +3263,6 @@ function renderRunPanelHtml() {
                 <span class="ins-label">并行席位进度（${ent.tasks.filter((t) => t.status === 'succeeded').length}/${
                   (ent.members || []).length || ent.tasks.length
                 }）</span>
-                <div style="display:flex;gap:5px;flex-wrap:wrap">
-                  ${
-                    ent.base_commit
-                      ? `<span class="pill mono" title="基线提交：${escapeHtml(ent.base_commit)}">基线 ${escapeHtml(
-                          String(ent.base_commit).slice(0, 7),
-                        )}</span>`
-                      : ''
-                  }
-                  ${
-                    ent.merge_commit
-                      ? `<span class="sync-badge ready mono" title="合并提交：${escapeHtml(ent.merge_commit)}">已合并 ${escapeHtml(
-                          String(ent.merge_commit).slice(0, 7),
-                        )}</span>`
-                      : ''
-                  }
-                </div>
               </div>
               ${ent.tasks
                 .map((t) => {
@@ -2931,6 +3281,7 @@ function renderRunPanelHtml() {
                       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                         <span class="mono" style="font-size:11px;color:var(--text-muted)">#${t.id}</span>
                         <strong>@${escapeHtml(t.participant_id)}</strong>
+                        ${ent.members?.length && !ent.members.includes(t.participant_id) ? '<span class="pill">已移出本块</span>' : ''}
                         <span class="sync-badge ${tBadge}">${escapeHtml(RUN_STATUS_LABELS[t.status] || t.status)}</span>
                         ${t.retry_of ? `<span class="pill">重试 #${t.retry_of}</span>` : ''}
                       </div>
@@ -3009,13 +3360,18 @@ function renderRunPanelHtml() {
           </span>
         </summary>
         <div class="wf-entry-body">
+          ${isWt && !(isCurrent && pending) && (ent.base_commit || ent.merge_review || ent.merge_commit)
+            ? `<div class="wf-merge-snapshots">${snapshotNumbers(ent)}
+                ${ent.merge_review?.agent ? `<span>合并 Agent · @${escapeHtml(ent.merge_review.agent)}</span>` : ''}
+                ${ent.merge_review ? mergeReviewButton(run, ent) : ''}
+              </div>` : ''}
           ${ent.reviewer ? `<div class="card-actor-role">选线审查人 @${escapeHtml(ent.reviewer)} · 已收 ${ent.receipts?.length || 0} 份回执</div>` : ''}
           ${ent.route_actor && ent.route_actor !== 'user' && ent.route_voters?.length > 1 && entNode?.route_policy !== 'designated' && !(isWt && (!entNode?.route_policy || entNode.route_policy === 'auto'))
             ? `<div class="card-actor-role">同意该去向 · ${escapeHtml(ent.route_voters.join("、"))}</div>`
             : ent.route_actor ? `<div class="card-actor-role">选线人 · ${ent.route_actor === 'user' ? '你' : escapeHtml(ent.route_actor)}</div>` : ''}
           ${ent.route_reason ? `<div class="wf-route-note"><strong>选线理由</strong> ${escapeHtml(ent.route_reason)}</div>` : ''}
           ${ent.handoff && ent.handoff !== ent.route_reason ? `<div class="wf-route-note"><strong>交接说明</strong> ${escapeHtml(ent.handoff)}</div>` : ''}
-          <div class="card-actor-role">${ent.resume_members ? '继续后审查' : '成员'}：${(ent.resume_members || ent.members || []).map((m) => '@' + escapeHtml(m)).join('、') || (entNode?.mode === 'human' ? '人工确认' : '无可用席位')}${
+          <div class="card-actor-role">${ent.resume_members?.length ? '继续后审查' : '成员'}：${members.map(m => '@' + escapeHtml(m)).join('、') || emptyMembers}${
             ent.corrections ? ` · 纠偏 ×${ent.corrections}` : ''
           }</div>
           ${
@@ -3064,6 +3420,7 @@ function renderRunPanelHtml() {
           }
         </div>
         <div style="display:flex;gap:6px;align-items:center">
+          ${gitTreeButton(run)}
           <button type="button" class="btn btn-ghost btn-xs" id="wf-refresh-run">刷新</button>
           <button type="button" class="btn btn-ghost btn-xs" id="wf-toggle-dock">${wf.runDockCollapsed ? '展开 ▴' : '收起 ▾'}</button>
         </div>
@@ -3096,6 +3453,7 @@ function renderRightDrawerHtml(display) {
     const missingModErr = nodeErrors.find((e) => e.code === 'missing_module');
     const joined = new Set(participants.map(p => p.project_agent_id || p.agent_id));
     const available = readonly ? [] : state.agents.filter(agent => !joined.has(agent.id));
+    const missingSeats = node.agents.filter(sid => !participantsById.has(sid));
 
     const seatCardsHtml = (() => {
       if (node.mode === 'human') return '';
@@ -3231,10 +3589,15 @@ function renderRightDrawerHtml(display) {
             node.mode !== 'human'
               ? `<div class="wf-ins-section">
                   <div class="ins-row">
-                    <span class="ins-label">执行席位${canWrite ? '（多选自动并行）' : '（可多选，按顺序）'}</span>
-                    ${!readonly ? `<button type="button" class="link-btn" id="wfi-add-chat-seat">＋ 新增席位</button>` : ''}
+                    <span class="ins-label">${readonly ? '配置席位（运行记录只读）' : canWrite ? '执行席位（多选自动并行）' : '执行席位（可多选，按顺序）'}</span>
+                    ${!readonly ? '<button type="button" class="link-btn" id="wfi-add-chat-seat">＋ 新增席位</button>'
+                      : node.mode === 'review_panel' ? `<button type="button" class="link-btn" data-edit-reviewer="${escapeHtml(node.id)}">编辑审查席位</button>` : ''}
                   </div>
                   <div class="wf-seat-picker">
+                    ${missingSeats.map(sid => readonly
+                      ? `<span class="wf-seat-chip missing">@${escapeHtml(sid)} 已离群</span>`
+                      : `<button type="button" class="wf-seat-chip missing" data-wfi-remove-missing="${escapeHtml(sid)}">${node.agents.indexOf(sid) + 1}. @${escapeHtml(sid)} 已离群 · 从本块移除 ×</button>`
+                    ).join('')}
                     ${
                       participants.length
                         ? participants
@@ -3253,21 +3616,14 @@ function renderRightDrawerHtml(display) {
                     <div class="wf-seat-picker">${available.map(a =>
                       `<button type="button" class="wf-seat-chip" data-wfi-join-agent="${escapeHtml(a.id)}">＋ ${escapeHtml(agentLabel(a))}</button>`,
                     ).join('')}</div>` : ''}
-                  ${
-                    node.mode === 'worktree'
-                      ? `<div class="wf-wt-hint">各席位从同一份本地快照并行开发，合并后写回项目，无需提前提交或上传。</div>`
-                      : ''
-                  }
+                  ${mergeAgentPicker(node, 'wfi', readonly)}
                   ${seatCardsHtml}
                 </div>`
               : `<div class="wf-ins-section"><div class="card-actor-role">人工确认步骤不调用模型或读写文件，到达本步后会暂停等待你选择出口。</div></div>`
           }
 
-          ${node.mode === 'review_panel' && wf.runState?.wait_reason?.code === 'no_reviewer' && wf.runState.entries?.some(e =>
-              e.id === wf.runState.current_entry_id && e.node_id === node.id)
-              ? readonly
-                ? '<button type="button" class="btn btn-secondary btn-xs" data-edit-reviewer>编辑流程并调整审查席位</button>'
-                : '<div class="wf-wt-hint">上方席位负责评审，下方审查人负责选线。修改后点「设为默认并应用」，再点「继续」。</div>'
+          ${node.mode === 'review_panel' && !readonly && ['running','stopping','waiting_human'].includes(wf.runState?.status)
+              ? `<div class="wf-wt-hint">上方席位负责评审，下方审查人负责选线。要让本次运行采用修改，${wf.runState.status === 'waiting_human' ? '' : '先暂停，'}点「设为默认并应用」，再点「继续」。</div>`
               : ''}
           ${routeEditorHtml(node, {graph, readonly})}
 
@@ -3525,12 +3881,15 @@ function renderFloatingMenuHtml() {
 export function workflowNodes(graph, run) {
   const members = new Map((run?.entries || [])
     .filter(e => e.revision == null || e.revision === run.revision)
-    .map(e => [e.node_id, e.resume_members || e.members]));
+    .map(e => [e.node_id, e.resume_members?.length ? e.resume_members : e.members]));
   return graph.nodes.map(raw => {
     const node = resolveDisplayNode(
       run?.nodes ? { ...raw, ...run.nodes[raw.id], position: raw.position, size: raw.size } : raw, run?.nodes ? null : wf.modulesById,
     );
-    return members.get(raw.id) ? {...node, agents: members.get(raw.id)} : node;
+    const seats = members.get(raw.id);
+    // A legacy review can have been routed manually without dispatching any seats.
+    if (node.mode === 'review_panel' && !seats?.length) return node;
+    return seats ? {...node, agents: seats} : node;
   });
 }
 
@@ -3588,14 +3947,23 @@ export function workflowPlaybackHtml(run) {
   if (run.status === 'completed' && state.pendingSend.has(state.activeChatId)) return '';
   const button = (action, label, style, kind = 'play') => `<button type="button" class="btn ${style} btn-xs" data-wf-${kind}="${action}"
     data-flow-id="${run.id}" data-flow-entry="${run.current_entry_id ?? ''}" ${wf.busyAction ? 'disabled' : ''}>${label}</button>`;
-  if (run.status === 'running') return button('pause', '暂停', 'btn-danger');
+  const tree = state.workspaceMode === 'workflow' ? '' : gitTreeButton(run);
+  if (run.status === 'running') return tree + button('pause', '暂停', 'btn-danger');
   if (run.status === 'stopping') return '<button type="button" class="btn btn-secondary btn-xs" disabled>正在暂停…</button>';
   const restart = button('restart', '重新开始', 'btn-secondary');
   if (run.status === 'waiting_human') {
     const current = run.entries?.find(e => e.id === run.current_entry_id);
-    if (!current || requiresRouteSelection(current, run.nodes?.[current.node_id])) return restart;
+    const pending = pendingMerge(run);
+    if (pending?.state === 'reviewing') return button('resume', '继续合并核对', 'btn-primary');
+    if (pending) {
+      if (state.workspaceMode === 'workflow' && run === wf.runState) return '';
+      if (state.workspaceMode === 'chat' && state.stageActions?.wait_reason?.code === 'merge_decision') return '';
+      return mergeReviewButton(run, current);
+    }
+    if (run.wait_reason?.code === 'merge_decision') return '';
+    if (!current || requiresRouteSelection(current, run.nodes?.[current.node_id])) return tree + restart;
     const resumeLabel = current.outcome === 'stage_passed' ? '继续下一阶段' : '继续本次返工';
-    return button('resume', current.route_state === 'limited' ? resumeLabel : '继续', 'btn-primary') + restart;
+    return tree + button('resume', current.route_state === 'limited' ? resumeLabel : '继续', 'btn-primary') + restart;
   }
   if (run.status === 'completed' && run.current_entry_id) {
     const selection = run.smart_followup;
@@ -3606,7 +3974,7 @@ export function workflowPlaybackHtml(run) {
       return `<span class="pill" role="status">@${seat} · ${label}</span>` + (stopping ? '' :
         `<button type="button" class="btn btn-secondary btn-xs" data-stop-selection="${selection.id}" data-seat="${seat}">停止选块</button>`);
     }
-    return button('smart', '智能接续', 'btn-primary', 'followup')
+    return tree + button('smart', '智能接续', 'btn-primary', 'followup')
       + button('current', '继续当前块', 'btn-secondary', 'followup')
       + button('node', '指定块继续 ▾', 'btn-secondary', 'followup') + restart;
   }
@@ -3661,8 +4029,12 @@ function workflowNodeCards(displayNodes, { readonly, selectedNode, errNodes = ne
         `;
       }
 
-      const nativeSeats = node.agents.filter(hasNativePermissions);
-      const visibleSeats = node.agents.slice(0, 2).map(id =>
+      // Keep the frozen roster in history. On the live canvas distinguish departed seats from participants.
+      const departed = (!readonly || isCurrent) && Array.isArray(state.chatData?.participants)
+        ? node.agents.filter(id => !participantsById.has(id)) : [];
+      const seats = departed.length ? node.agents.filter(id => participantsById.has(id)) : node.agents;
+      const nativeSeats = seats.filter(hasNativePermissions);
+      const visibleSeats = seats.slice(0, 2).map(id =>
         seatIdentity(participantsById.get(id) || {id}, node.parameters?.model));
       const sameClient = visibleSeats[0]?.client === visibleSeats[1]?.client;
       const motionSeats = ids => readonly && node.mode === 'worktree'
@@ -3673,13 +4045,14 @@ function workflowNodeCards(displayNodes, { readonly, selectedNode, errNodes = ne
           : node.agents.length
             ? visibleSeats
                 .map((identity, i) => {
-                  const sid = node.agents[i];
+                  const sid = seats[i];
                   const seat = participantsById.get(sid);
-                  const caption = node.agents.length === 1 ? identity.title : sameClient || !identity.client ? '@' + sid : identity.client;
+                  const caption = seats.length === 1 ? identity.title : sameClient || !identity.client ? '@' + sid : identity.client;
                   return `<span class="wf-card-chip"${motionSeats([sid])} title="${escapeHtml(identity.title + ' · ' + identity.modelName)}">${actorBadgeHtml(seat || sid, 'xs')}<span class="wf-chip-label">${escapeHtml(caption)}</span></span>`;
                 })
-                .join('') + (node.agents.length > 2
-                  ? `<span class="wf-card-chip"${motionSeats(node.agents.slice(2))} title="${escapeHtml(node.agents.slice(2).map(id => seatIdentity(participantsById.get(id) || {id}).title).join('、'))}">+${node.agents.length - 2}</span>` : '')
+                .join('') + (seats.length > 2
+                  ? `<span class="wf-card-chip"${motionSeats(seats.slice(2))} title="${escapeHtml(seats.slice(2).map(id => seatIdentity(participantsById.get(id) || {id}).title).join('、'))}">+${seats.length - 2}</span>` : '')
+                + (departed.length ? `<span class="wf-card-chip missing" title="${escapeHtml(departed.map(id => '@' + id).join('、'))} 已离群，请在编辑流程中移除">已离群 ${departed.length}</span>` : '')
             : `<span class="wf-card-chip missing">待选席位</span>`;
 
       return `
@@ -3733,7 +4106,7 @@ export function renderWorkflowWorkspace({ fromPoll = false } = {}) {
   const display = activeDisplayGraph();
   const { graph, readonly, warnings, errors, loopCounts } = display;
   const paused = wf.runState?.status === 'waiting_human' ? wf.runState : null;
-  const showApply = paused && (!readonly || (!wf.dirty && wf.draftRevision > paused.revision));
+  const showApply = paused && !pendingMerge(paused) && (!readonly || (!wf.dirty && wf.draftRevision > paused.revision));
   const versionLabel = readonly && wf.runState
     ? wf.runState.temporary ? '仅本次运行' : `运行 v${wf.runState.revision}${wf.draftRevision > wf.runState.revision ? ' · 本群默认 v' + wf.draftRevision : ''}`
     : wf.dirty ? '当前修改 · 未设为默认' : wf.draftRevision ? `本群默认 v${wf.draftRevision}` : '未设置';
@@ -3989,7 +4362,7 @@ export function applyWorkflowModule(graph, raw, id, modules, participants) {
   if (!mod) throw new Error('复用步骤不存在');
   raw.module = id;
   raw.name = mod.name || raw.name;
-  for (const key of ['mode', 'outputs', 'output_labels', 'output_conditions', 'pause_outputs', 'route_policy', 'route_agent']) {
+  for (const key of ['mode', 'outputs', 'output_labels', 'output_conditions', 'pause_outputs', 'route_policy', 'route_agent', 'merge_agent']) {
     delete raw[key];
   }
   if (mod.mode === 'human') {
@@ -4165,18 +4538,21 @@ function bindWorkflowEvents(root, display) {
   root.querySelectorAll('#wf-fix-reviewer, [data-edit-reviewer]').forEach(button => {
     button.onclick = () => {
       if (!displayedRun || wf.runState?.id !== displayedRun.id ||
-          wf.runState.current_entry_id !== displayedRun.current_entry_id ||
-          wf.runState.wait_reason?.code !== 'no_reviewer' || wf.busyAction || wf.applyingDraft) return;
-      const entry = displayedRun.entries.find(e => e.id === displayedRun.current_entry_id);
-      if (!entry || !wf.draftGraph?.nodes.some(n => n.id === entry.node_id)) {
-        toast('当前流程缺少本次审查块，请先在「编辑流程」中恢复该步骤。');
+          wf.busyAction || wf.applyingDraft || wf.chatId !== state.activeChatId) return;
+      let id = button.dataset.editReviewer;
+      if (!id) {
+        if (wf.runState.current_entry_id !== displayedRun.current_entry_id ||
+            wf.runState.wait_reason?.code !== 'no_reviewer') return;
+        id = displayedRun.entries.find(e => e.id === displayedRun.current_entry_id)?.node_id;
+      }
+      const draft = wf.draftGraph?.nodes.find(n => n.id === id);
+      if (!draft || resolveDisplayNode(draft, wf.modulesById).mode !== 'review_panel') {
+        toast('当前编辑的流程没有对应审查块，请在「编辑流程」中核对步骤。');
         return;
       }
-      wf.canvasMode = 'draft';
-      wf.selection = {type:'node', id:entry.node_id};
-      wf.floatingMenu = null;
+      selectWorkflowDraft(id);
       renderWorkflowWorkspace();
-      root.querySelector('#wfi-route-agent')?.focus();
+      root.querySelector('[data-wfi-toggle-seat]')?.focus();
     };
   });
   root.querySelector('#wf-btn-apply')?.addEventListener('click', () => void applyDraftToPausedRun(displayedRun));
@@ -4777,13 +5153,18 @@ function bindInspectorEvents(root, display) {
     });
 
     const cid = state.activeChatId;
-    const setSeat = (sid, addOnly = false) => {
+    const setSeat = (sid, action = 'toggle') => {
       if (cid !== state.activeChatId || wf.canvasMode !== 'draft' || !wf.draftGraph.nodes.includes(raw)) return;
       const { agents, mode } = resolveDisplayNode(raw, wf.modulesById);
-      if (addOnly && agents.includes(sid)) return;
+      if (action === 'add' && agents.includes(sid)) return;
+      if (action === 'removeMissing' && (!agents.includes(sid) || state.chatData?.participants?.some(p => p.id === sid))) return;
       raw.agents = agents.includes(sid) ? agents.filter(id => id !== sid) : [...agents, sid];
       const next = resolveDisplayNode(raw, wf.modulesById);
-      if (next.route_policy === 'designated' && !raw.agents.includes(next.route_agent)) {
+      if (next.merge_agent && !raw.agents.includes(next.merge_agent)) setMergeAgent(raw, null, wf.modulesById);
+      if (action === 'removeMissing' && next.route_policy === 'reviewer' && next.route_agent === sid) {
+        raw.route_agent = null; // Override a stale reviewer inherited from a module, too.
+        toast('已移除离群席位，选线改为本块第一席');
+      } else if (next.route_policy === 'designated' && !raw.agents.includes(next.route_agent)) {
         raw.route_policy = 'auto';
         delete raw.route_agent;
         toast('指定席位已移除，选线方式已改为自动');
@@ -4799,13 +5180,21 @@ function bindInspectorEvents(root, display) {
       markDraftDirty();
       renderWorkflowWorkspace();
     };
-    const join = agent => hooks.onOpenAddSeat(agent, sid => setSeat(sid, true));
+    const join = agent => hooks.onOpenAddSeat(agent, sid => setSeat(sid, 'add'));
+    ins.querySelector('#wfi-merge-agent')?.addEventListener('change', e => {
+      if (cid !== state.activeChatId || wf.canvasMode !== 'draft' || !wf.draftGraph.nodes.includes(raw)) return;
+      setMergeAgent(raw, e.currentTarget.value, wf.modulesById);
+      markDraftDirty();
+    });
     ins.querySelector('#wfi-add-chat-seat')?.addEventListener('click', () => join());
     ins.querySelectorAll('[data-wfi-join-agent]').forEach(b => {
       b.onclick = () => join(state.agents.find(a => a.id === b.dataset.wfiJoinAgent));
     });
     ins.querySelectorAll('[data-wfi-toggle-seat]').forEach(b => {
       b.onclick = () => setSeat(b.dataset.wfiToggleSeat);
+    });
+    ins.querySelectorAll('[data-wfi-remove-missing]').forEach(b => {
+      b.onclick = () => setSeat(b.dataset.wfiRemoveMissing, 'removeMissing');
     });
 
     ins.querySelector('#wfi-task')?.addEventListener('input', (e) => {
@@ -4842,6 +5231,7 @@ function bindInspectorEvents(root, display) {
       raw.pause_outputs = [...disp.pause_outputs];
       raw.route_policy = disp.route_policy;
       if (disp.route_agent) raw.route_agent = disp.route_agent;
+      setMergeAgent(raw, disp.merge_agent);
       raw.agents = [...disp.agents];
       if (Object.keys(disp.agent_overrides || {}).length) {
         raw.agent_overrides = structuredClone(disp.agent_overrides);

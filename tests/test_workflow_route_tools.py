@@ -97,7 +97,7 @@ class RouteToolTests(unittest.TestCase):
         cfg = {}
         with workflow_tools.grant(options("review_panel"), cfg) as finish:
             base = dict(edge_id="end", reason="核对", completion=review_details())
-            invalid = [{"edge_id": ["back", "end"]}, {"edge_id": "end", "outcome": "other"},
+            invalid = [{"edge_id": ["back", "end"]}, {"edge_id": "end", "outcome": "other"}, {"proposal_version": 1},
                        {"reason": " "}, {"reason": "a" * 1001}, {"handoff": "a" * 4001},
                        {"completion": None}, {"completion": dict(review_details(), evidence=[])}]
             *bad, ok = exchange(cfg["workflow_server"], select(edge_id="end", reason="缺报告"),
@@ -115,24 +115,29 @@ class RouteToolTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 workflow_tools.choice(context, args)
 
-    def test_discussion_consensus_is_a_vote_on_current_version_only(self):
+    def test_discussion_version_is_internal_even_for_legacy_clients(self):
         cfg = {}
         opts = options("round_robin", workflow_proposal_version=2,
                        workflow_routes=[dict(edge_id="go", outcome="consensus"),
                                         dict(edge_id="timeout", outcome="round_limit"),
                                         dict(edge_id=None, outcome="pause")])
-        with workflow_tools.grant(opts, cfg) as finish:
-            available, *invalid, accepted = exchange(
-                cfg["workflow_server"], ("tools/call", dict(name="workflow_list_routes")),
-                select(edge_id="go", reason="缺版本"),
-                select(edge_id="go", reason="旧版", proposal_version=1),
-                select(edge_id="timeout", reason="不应手选", proposal_version=2),
-                select(edge_id="go", reason="同意", proposal_version=2))
-            self.assertEqual([r["edge_id"] for r in unpack(available)["routes"]], ["go"])
-            self.assertTrue(all(response["isError"] for response in invalid))
-            self.assertFalse(accepted["isError"])
-            result = json.loads(finish("已核对").split("[[WORKFLOW_RESULT ")[1][:-2])
-            self.assertEqual((result["outcome"], result["proposal_version"]), ("agree", 2))
+        for extra in ({}, {"proposal_version": 1}):
+            with self.subTest(extra=extra), workflow_tools.grant(opts, cfg) as finish:
+                methods, available, invalid, accepted = exchange(
+                    cfg["workflow_server"], ("tools/list", {}), ("tools/call", dict(name="workflow_list_routes")),
+                    select(edge_id="timeout", reason="不应手选"),
+                    select(edge_id="go", reason="同意", **extra))
+                self.assertTrue(invalid["isError"])
+                self.assertFalse(accepted["isError"])
+                self.assertNotIn("proposal_version", json.dumps(methods))
+                self.assertNotIn("proposal_version", unpack(available))
+                self.assertEqual([r["edge_id"] for r in unpack(available)["routes"]], ["go"])
+                output = finish("已核对")
+                self.assertEqual(json.loads(output.split("[[WORKFLOW_RESULT ")[1][:-2]),
+                                 dict(edge_id="go", reason="同意", outcome="agree"))
+                self.assertEqual(finish('已核对\n[[WORKFLOW_RESULT {"edge_id":"go","proposal_version":3}]]'), output)
+                with self.assertRaises(ValueError):
+                    finish('已核对\n[[WORKFLOW_RESULT {"edge_id":"timeout","proposal_version":3}]]')
 
     def test_no_tools_on_plain_dispatch_or_unsupported_runner(self):
         for opts, cfg in ((options(workflow_step=False), {}), (options(), None), (options(workflow_routes=[]), {})):
@@ -204,11 +209,11 @@ for line in sys.stdin:
 class RouteDispatchTests(FrameworkFixture, unittest.TestCase):
     def test_default_reviewer_alone_has_scoped_mcp_grant(self):
         value = graph()
-        value["nodes"][2]["agents"] = ["gemini"]
+        value["nodes"][2]["agents"] = ["gemini", "claude"]
         def respond(actor, role, prompt, native, cwd, callback, cancel, **options):
             server = options["settings"].get("workflow_server")
             self.calls.append((actor, bool(server)))
-            if actor != "claude":
+            if actor != "gemini":
                 return '已核对\n[[WORKFLOW_RESULT {"outcome":"completed"}]]', native or str(uuid.uuid4())
             result, = exchange(server, select(edge_id="c", reason="全量通过", completion=review_details()))
             self.assertFalse(result["isError"])
@@ -219,9 +224,9 @@ class RouteDispatchTests(FrameworkFixture, unittest.TestCase):
         path = f'/workflow/runs/{run["id"]}'
         self.wait(lambda _: self.api("GET", path)["status"] in ("completed", "waiting_human"))
         final = self.api("GET", path)
-        self.assertEqual(self.calls, [("gpt", False), ("gemini", False), ("claude", True)])
+        self.assertEqual(self.calls, [("gpt", False), ("claude", False), ("gemini", True)])
         self.assertEqual(final["status"], "completed", final["error"])
-        self.assertEqual(final["entries"][-1]["route_actor"], "claude")
+        self.assertEqual(final["entries"][-1]["route_actor"], "gemini")
 
     def run_turn(self, actor, role, prompt, native, cwd, callback, cancel, **options):
         server = options["settings"]["workflow_server"]
@@ -253,6 +258,15 @@ class RouteDispatchTests(FrameworkFixture, unittest.TestCase):
         self.assertEqual([r["node_id"] for r in run["entries"]], ["write", "review"])
         self.assertEqual(run["completion"]["basis"], "panel")
         self.assertEqual(len(self.calls), 2)
+
+    def test_discussion_mcp_vote_gets_its_version_from_the_dispatch(self):
+        value = graph()
+        value["nodes"][1] = dict(id="write", module="discussion", agents=["gpt"], route_policy="auto")
+        value["edges"][1]["outcome"] = "consensus"
+        run = self.drive(False, "completed", value)
+        vote, = run["entries"][0]["votes"]
+        self.assertEqual((vote["outcome"], vote["proposal_version"]), ("agree", 1))
+        self.assertNotIn("proposal_version", vote["text"])
 
     def test_interruption_does_not_advance_even_after_select(self):
         run = self.drive(True, "waiting_human")

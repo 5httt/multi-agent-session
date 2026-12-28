@@ -698,3 +698,9 @@ def listen(service):
                 next_check = now + 30
         except Exception:
             logging.exception("工作台暂未处理触发事件")
+        # A workflow deadline is independent of user-configured trigger rules.
+        try:
+            if expire := getattr(service, "expire_merges", None):
+                expire()
+        except Exception:
+            logging.exception("工作台暂未处理到期的合并选择")
