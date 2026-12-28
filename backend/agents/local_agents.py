@@ -144,6 +144,7 @@ def dispatch(source, cwd, options, cancel, *, role=None):
                 env = {**os.environ, **options.get("process_env", {})}
                 if kind == "acp":
                     settings = dict(options, agent_name=source.get("agent_name"))
+                    settings["workbuddy_method"] = source.get("local_catalog", {}).get("workbuddy_method")
                     if roots := options.get("skill_read_dirs"):
                         settings["skill_server"] = stack.enter_context(skill_reader.grant(roots))
                     client = AcpSession(stack, command, env, role, native, cwd, notify, cancel, settings)

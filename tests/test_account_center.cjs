@@ -175,6 +175,97 @@ test('WorkBuddy labels a catalog of route names without guessing upstream models
   assert.doesNotMatch(html,/已登录/);
 });
 
+test('WorkBuddy distinguishes account checks, session verification and an unavailable probe', t => {
+  const { normalizeModelsResponse } = require('../web/js/state.js');
+  const auth = {account_status:'logged_in', session_status:'unknown', checked_at:1700000000, session_checked_at:null};
+  const cat = normalizeModelsResponse({source:'acp', login_agent_id:'wb', login_status:'account_only',
+    workbuddy_auth:auth, models:{cached:{}}, auth_methods:[]});
+  const client = {agent_id:'wb', client_name:'WorkBuddy', login_status:'account_only', workbuddy_auth:auth};
+  const html = showAccounts(t, {clients:[client], modelsByAgent:new Map([['wb', cat]])});
+  assert.deepEqual(cat.workbuddy_auth, auth);
+  assert.match(html,/会话待验证/);
+  assert.match(html,/上次模型目录/);
+  assert.match(html,/data-local-check="wb">检查账号/);
+  assert.match(html,/data-local-models="wb">验证会话并刷新模型/);
+  assert.doesNotMatch(html,/1970|Invalid Date|已通过|可用模型/);
+  for (const [login, session, status, outcome] of [
+    ['session_rejected','rejected','会话授权被拒','被拒绝'],
+    ['temporarily_unavailable','verified','检测暂不可用','已通过'],
+    ['logged_in','verified','已登录','已通过'],
+  ]) {
+    client.login_status = login;
+    client.workbuddy_auth = {...auth,session_status:session,session_checked_at:1700000130};
+    renderHub();
+    const card = document.getElementById('hub-body').innerHTML;
+    assert.ok(card.includes('>' + status + '<'));
+    assert.ok(card.includes('上次会话验证 · ' + outcome));
+    assert.ok(card.includes(new Date(1700000130000).toLocaleString('zh-CN',{hour12:false})));
+    if (login !== 'logged_in') assert.doesNotMatch(card,/sync-badge ready|可用模型/);
+  }
+});
+
+test('WorkBuddy refreshes evidence even when the top-level status is unchanged and never probes sessions on open', async t => {
+  const { refreshLoginView, switchHubTab } = require('../web/js/hub.js');
+  const { loadSeatModels } = require('../web/js/inspector.js');
+  const agent = {id:'wb-auth', name:'Buddy', source_kind:'acp', source_config:{discovered_from:'wb.mjs', command:['node','wb.mjs']}};
+  const client = {agent_id:agent.id, client_name:'WorkBuddy', login_status:'temporarily_unavailable',
+    workbuddy_auth:{account_status:'unknown', session_status:'unknown', checked_at:1700000001, session_checked_at:null}};
+  const latest = {...client, workbuddy_auth:{...client.workbuddy_auth, session_status:'rejected', session_checked_at:1700000011}};
+  const cat = {...latest, source:'acp', can_refresh_models:true, catalog_loaded:false, models:[]};
+  showAccounts(t,{clients:[client], agents:[agent], modelsByAgent:new Map([[agent.id,client]]),
+    activeChatId:'c', inspectorTab:'project', modelsBySeat:new Map(), seatModelSerials:new Map()});
+  document.querySelectorAll = () => [];
+  t.mock.method(api,'listAccounts',async () => ({clients:[latest], accounts:[]}));
+  t.mock.method(api,'getAgentModels',async () => cat);
+  t.mock.method(api,'getParticipantModels',async () => cat);
+  const calls = [];
+  for (const name of ['agentLogin','refreshAgentModels']) t.mock.method(api,name,async () => { calls.push(name); return cat; });
+  await refreshLoginView();
+  assert.deepEqual(state.modelsByAgent.get(agent.id).workbuddy_auth,latest.workbuddy_auth);
+  assert.match(document.getElementById('hub-body').innerHTML,/上次会话验证 · 被拒绝/);
+  switchHubTab('agents');
+  switchHubTab('accounts');
+  await loadSeatModels('c','buddy',{discover:true});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+});
+
+test('WorkBuddy check and verify buttons use separate endpoints and do not log in', async t => {
+  const { bindLocalControls } = require('../web/js/hub.js');
+  const { toast } = require('../web/js/state.js');
+  const aid = 'wb-action';
+  const client = {agent_id:aid, client_name:'WorkBuddy', source:'acp', login_status:'session_rejected',
+    workbuddy_auth:{account_status:'logged_in', session_status:'rejected'}};
+  const catalog = () => ({...client, login_agent_id:aid, auth_methods:[], models:{saved:{}},
+    login_error:client.login_status === 'session_rejected' ? '旧会话被拒绝' : null});
+  showAccounts(t, {clients:[client]});
+  const message = {}, get = document.getElementById;
+  document.getElementById = id => id === 'toast' ? message : get(id);
+  t.after(() => clearTimeout(toast._t));
+  const check = {dataset:{localCheck:aid}}, verify = {dataset:{localModels:aid}};
+  bindLocalControls({querySelectorAll:s => ({'[data-local-check]':[check],'[data-local-models]':[verify]})[s] || []});
+  t.mock.method(api,'listAccounts',async () => ({accounts:[], clients:[client]}));
+  t.mock.method(api,'listAgents',async () => ({agents:[]}));
+  t.mock.method(api,'listProviders',async () => ({providers:[]}));
+  t.mock.method(api,'getAgentCapabilities',async () => null);
+  t.mock.method(api,'getAgentModels',async () => catalog());
+  const calls = [];
+  t.mock.method(api,'agentLogin',async () => calls.push('login'));
+  t.mock.method(api,'checkAgentCli',async id => { calls.push(['check',id]); return {login:client.login_status}; });
+  t.mock.method(api,'refreshAgentModels',async id => {
+    calls.push(['verify',id]);
+    client.login_status = 'logged_in';
+    client.workbuddy_auth.session_status = 'verified';
+    return catalog();
+  });
+  await check.onclick();
+  assert.deepEqual(calls,[['check',aid]]);
+  assert.match(message.textContent,/账号已登录.*会话授权被拒/);
+  await verify.onclick();
+  assert.deepEqual(calls,[['check',aid],['verify',aid]]);
+  assert.match(document.getElementById('hub-body').innerHTML,/上次会话验证 · 已通过/);
+});
+
 test('opening accounts checks an imported ACP client once and does not launch manual commands or Pi', async t => {
   const {switchHubTab} = require('../web/js/hub.js');
   const tracked = {id:'wb-import',name:'WorkBuddy',source_kind:'acp',

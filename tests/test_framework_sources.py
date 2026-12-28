@@ -98,7 +98,8 @@ class SourceTests(FrameworkFixture, unittest.TestCase):
         catalog = dict(models={"route":{}},model_labels={"route":"Primary"},model_providers={"route":"Team"},
                        login_status="available")
         with patch.object(agent_sources.installations,"authenticate",side_effect=pending), \
-             patch.object(agent_sources.installations,"acp_catalog",side_effect=[catalog,dict(catalog,login_status="logged_in")]):
+             patch.object(agent_sources.installations,"acp_catalog",side_effect=[
+                 catalog, dict(catalog, login_status="logged_in", session_status="verified")]):
             try:
                 self.request("POST",url + "/login",{})
                 self.assertTrue(registered.wait(1))
@@ -212,12 +213,13 @@ for line in sys.stdin:
         cmd = ["node", "codebuddy-lite-wb.mjs"]
         client = Mock()
         client.call.return_value = {"userInfo":{"userId":"private"}}
-        for code, status in ((-32603, "logged_in"), (-32000, "needs_login")):
+        for code, session in ((-32603, None), (-32000, "rejected")):
             failure = native_turns.RpcError("WorkBuddy", "session/new", {"code":code,"message":"failure"})
             with patch.object(installations, "acp_probe", return_value=nullcontext((client, {"agentCapabilities":{}}))), \
                     patch.object(native_turns, "acp_config_call", side_effect=failure):
                 result = installations.acp_catalog("WorkBuddy", cmd)
-            self.assertEqual(result["login_status"], status)
+            self.assertEqual(result["login_status"], "logged_in")
+            self.assertEqual(result.get("session_status"), session)
             self.assertTrue(result["catalog_error"])
             self.assertNotIn("models", result)
             self.assertNotIn("private", json.dumps(result))

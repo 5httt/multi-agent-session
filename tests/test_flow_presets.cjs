@@ -64,6 +64,15 @@ function form(steps = [], maxRounds = 7, flow = {steps:[]}) {
   };
 }
 
+test('配置页不提供画布执行方式开关，避免误改其他工作块', () => {
+  const steps = ['worktree','single'].map((mode,i) => ({
+    id:'part' + i, name:'步骤' + i, mode, policy:'reviewer', routes:1, agents:['gemini','gpt'],
+  }));
+  const f = form([], 7, {steps, editSerial:8, name:'文稿'});
+  assert.doesNotMatch(f.body.innerHTML, /data-flow-mode|工作流执行模式|fl-exec/);
+  assert.match(f.body.innerHTML, /data-edit-flow="part0"/);
+});
+
 test('画布接管后只提交群协作设置，不回写基础模式、角色和顺序', async () => {
   const f = form([], 7, {revision:3, name:'答辩', steps:[{id:'a',name:'审定',label:'由我选择',policy:'manual'}]});
   assert.match(f.body.innerHTML, /答辩[\s\S]*审定[\s\S]*由我选择/);

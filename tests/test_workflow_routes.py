@@ -283,6 +283,13 @@ class RoutingTests(FrameworkFixture, unittest.TestCase):
         members = ["gpt", "gemini", "claude"]
         votes = [dict(v, agent=p) for v, p in zip([a,b,b], members)]
         node = dict(mode="review_panel", _routes=[dict(v, terminal=False) for v in (a,b)])
+        for mode in ("single", "worktree"):
+            for policy, expected in ((dict(route_policy="auto"), "d"),
+                                     (dict(route_policy="designated", route_agent="gemini"), "api-fix"),
+                                     (dict(route_policy="majority"), "api-fix")):
+                block = dict(node, mode=mode, agents=members, outputs=["changes_requested"], **policy)
+                workflow_routes.validate_policy(block)
+                self.assertEqual(workflow_routes.decide(block, members, votes)[0]["edge_id"], expected)
         for policy, expected in ((dict(route_policy="designated", route_agent="gpt"), "d"),
                                  (dict(route_policy="majority"), "api-fix")):
             vote, reason = workflow_routes.decide(node | policy, members, votes)

@@ -78,7 +78,7 @@ export async function loadSeatModels(cid, seatId, { force = false, discover = fa
       return null; // Stale response from an earlier source/chat — discard cleanly.
     }
     let norm = normalizeModelsResponse(resp);
-    if (discover && norm.can_refresh_models && !norm.catalog_loaded) {
+    if (discover && norm.can_refresh_models && !norm.catalog_loaded && !norm.workbuddy_auth) {
       try {
         const catalog = normalizeModelsResponse(await api.refreshAgentModels(norm.agent_id));
         if (state.seatModelSerials.get(key) !== nextSerial || state.activeChatId !== cid) return null;
@@ -534,7 +534,7 @@ function renderSeatsTab(body) {
                   : ''
               }
               <div class="seat-catalog-foot">
-                ${['needs_login','quota_exhausted','blocked'].includes(loginStatus)
+                ${['needs_login','quota_exhausted','blocked','account_only','session_rejected','temporarily_unavailable'].includes(loginStatus)
                   ? `<span class="pill" title="${escapeHtml(catalog.login_error || loginAcc?.detail || '')}">${escapeHtml(LOGIN_LABELS[loginStatus])}</span>` : ''}
                 ${
                   catalogError
@@ -565,7 +565,7 @@ function renderSeatsTab(body) {
                         <button type="button" class="link-btn" data-seat-check-acc="${escapeHtml(loginAccId)}" data-seat-id="${escapeHtml(
                           seat.id,
                         )}" ${loginStatus === 'logging_in' ? 'disabled' : ''}>刷新模型</button>`
-                      : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(catalog.agent_id) : catalog.provider_id
+                      : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(catalog.agent_id, catalog) : catalog.provider_id
                         ? `<button type="button" class="link-btn" data-seat-test-prov="${escapeHtml(
                             catalog.provider_id,
                           )}" data-seat-id="${escapeHtml(seat.id)}">刷新提供方模型</button>`

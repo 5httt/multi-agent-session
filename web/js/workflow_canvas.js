@@ -280,8 +280,15 @@ const ROUTE_POLICIES = {
   designated: '指定执行席位', consensus: '全员一致', majority: '多数票',
 };
 
+const EXECUTION_MODES = {single: '顺序接力', worktree: '并行实现'};
+
+function modeLabel(node) {
+  return node.mode === 'single' && node.agents.length > 1
+    ? EXECUTION_MODES.single : WORKFLOW_MODE_LABELS[node.mode] || node.mode;
+}
+
 function policyOptions(mode) {
-  return mode === 'human' ? ['manual'] : mode === 'single' ? ['reviewer', 'manual', 'auto'] : Object.keys(ROUTE_POLICIES);
+  return mode === 'human' ? ['manual'] : Object.keys(ROUTE_POLICIES);
 }
 
 function requiredOutputs(node) {
@@ -402,22 +409,30 @@ function alignWorkflowOutputs(graph, raw, prev, next) {
   raw.pause_outputs = [...pauses].filter(out => !outputEdges(graph,raw.id,out).length);
 }
 
+function canSwitchExecutionMode(node, mode) {
+  if (mode !== 'worktree' || node.mode !== 'single' || node.outputs.includes('completed')) return true;
+  toast(`「${node.name}」缺少 completed 出口，未切换为并行实现`);
+  return false;
+}
+
 export function syncNodeModeAndEdges(graph, raw, nextMode, modules) {
   if (!raw) return raw;
   const prev = resolveDisplayNode(raw, modules);
+  if (!canSwitchExecutionMode(prev, nextMode)) return raw;
   raw.mode = nextMode;
-  if (nextMode !== 'worktree') delete raw.merge_agent;
-  if (nextMode === 'single') raw.agents = prev.agents.slice(0,1);
+  if (nextMode !== 'worktree') setMergeAgent(raw, null, modules);
   if (nextMode === 'human') {
     raw.agents = [];
     raw.agent_overrides = {};
   }
   if (nextMode === 'round_robin') raw.max_rounds = prev.max_rounds ?? null;
-  const defaults = nextMode === 'human' ? ['approved','rejected'] : nextMode === 'single' ? ['completed'] :
-    requiredOutputs({...prev, mode:nextMode});
-  const outputs = nextMode === prev.mode ? [...new Set([...prev.outputs,...defaults])] : defaults;
-  const next = resolveDisplayNode({ ...prev, mode:nextMode, outputs, pause_outputs:[] }, modules);
-  alignWorkflowOutputs(graph, raw, prev, next);
+  if (!Object.hasOwn(EXECUTION_MODES, prev.mode) || !Object.hasOwn(EXECUTION_MODES, nextMode)) {
+    const defaults = nextMode === 'human' ? ['approved','rejected'] : nextMode === 'single' ? ['completed'] :
+      requiredOutputs({...prev, mode:nextMode});
+    const outputs = nextMode === prev.mode ? [...new Set([...prev.outputs,...defaults])] : defaults;
+    const next = resolveDisplayNode({ ...prev, mode:nextMode, outputs, pause_outputs:[] }, modules);
+    alignWorkflowOutputs(graph, raw, prev, next);
+  }
   if (!policyOptions(nextMode).includes(prev.route_policy)) {
     raw.route_policy = policyOptions(nextMode)[0];
     delete raw.route_agent;
@@ -1409,6 +1424,7 @@ async function saveDraft({ silent = false } = {}) {
     if (!silent && wf.draftGraph === draftGraph && !wf.dirty && wf.draftRevision === res.revision) {
       const live = getActiveWorkflowRun();
       const hint = check && !check.valid ? '请修正画布中的错误后再启动' :
+        lockedParallelStep(live) ? '当前块已创建并行工作树，接力设置供新运行使用' :
         live?.temporary ? '本次运行保留原设置，可在暂停时手动应用' :
         live?.status === 'running' || live?.status === 'stopping' ? '手动暂停后应用' :
         pendingMerge(live) ? '请先处理当前合并' : live ? '可应用到本次运行' : '全群新任务将使用此版本';
@@ -2007,6 +2023,15 @@ function setMergeAgent(raw, sid, modules) {
   else delete raw.merge_agent;
 }
 
+function lockedParallelStep(live) {
+  const current = live?.entries?.find(entry => entry.id === live.current_entry_id);
+  if (!current?.base_commit) return '';
+  const raw = wf.draftGraph.nodes.find(step => step.id === current.node_id);
+  if (!raw) return '';
+  const node = resolveDisplayNode(raw, wf.modulesById);
+  return node.mode === 'single' ? node.id : '';
+}
+
 // The settings drawer edits the same graph as the canvas, never a run snapshot.
 export function workflowSettings() {
   if (wf.chatId !== state.activeChatId || !wf.chatId) return null;
@@ -2051,7 +2076,8 @@ export { saveDraft as saveWorkflowDefault };
 
 function routeEditorHtml(node, {graph, readonly = false, prefix = 'wfi'} = {}) {
   const disabled = readonly ? 'disabled' : '';
-  const policies = policyOptions(node.mode);
+  const policies = policyOptions(node.mode).filter(p => node.mode !== 'single' || node.agents.length > 1 ||
+    ['reviewer','manual','auto',node.route_policy].includes(p));
   const seats = (state.chatData?.participants || []).map(p => p.id);
   const routes = workflowRouteCount(node, graph);
   return `<div class="wf-ins-section wf-route-editor">
@@ -2189,8 +2215,7 @@ function bindRouteEditor(root, raw, {graph, modules, prefix = 'wfi', redraw, edi
 
 export function toggleModuleSeat(mod, sid) {
   const seats = mod.agents || [];
-  mod.agents = seats.includes(sid) ? seats.filter(id => id !== sid)
-    : mod.mode === 'single' ? [sid] : [...seats, sid];
+  mod.agents = seats.includes(sid) ? seats.filter(id => id !== sid) : [...seats, sid];
   if (!mod.agents.includes(mod.merge_agent)) delete mod.merge_agent;
   if (mod.route_policy === 'designated' && !mod.agents.includes(mod.route_agent)) {
     mod.route_policy = 'auto';
@@ -2242,7 +2267,7 @@ function openModuleEditorModal(existingMod) {
         <div class="field-group">
           <label class="ins-label" for="wfm-mode">执行模式</label>
           <select id="wfm-mode" class="select">
-            <option value="single" ${mod.mode === 'single' ? 'selected' : ''}>单席执行</option>
+            <option value="single" ${mod.mode === 'single' ? 'selected' : ''}>单席执行 / 顺序接力</option>
             <option value="worktree" ${mod.mode === 'worktree' ? 'selected' : ''}>并行实现 (Git Worktree)</option>
             <option value="round_robin" ${mod.mode === 'round_robin' ? 'selected' : ''}>多席讨论</option>
             <option value="review_panel" ${mod.mode === 'review_panel' ? 'selected' : ''}>审查评审</option>
@@ -2312,9 +2337,10 @@ function openModuleEditorModal(existingMod) {
         const picker = node.mode !== 'human' && seats.size ? `<div class="field-group">
           <span class="ins-label">默认席位（可选）</span>
           <div class="wf-seat-picker">${[...seats].map(sid => {
-            const checked = node.agents.includes(sid);
+            const index = node.agents.indexOf(sid);
+            const checked = index >= 0;
             return `<button type="button" class="wf-seat-chip${checked ? ' active' : ''}" data-wfm-seat="${escapeHtml(sid)}"
-              aria-pressed="${checked}">@${escapeHtml(sid)}</button>`;
+              aria-pressed="${checked}">${checked && node.agents.length > 1 ? (index + 1) + '. ' : ''}@${escapeHtml(sid)}</button>`;
           }).join('')}</div></div>` : '';
         routes.innerHTML = picker + mergeAgentPicker(node, 'wfm') + routeEditorHtml(node, {prefix:'wfm'});
         routes.querySelector('#wfm-merge-agent')?.addEventListener('change', e => setMergeAgent(working, e.currentTarget.value));
@@ -2334,6 +2360,7 @@ function openModuleEditorModal(existingMod) {
       dialog.querySelector('#wfm-mode').addEventListener('change', e => {
         dialog.querySelector('#wfm-rounds-field').hidden = e.target.value !== 'round_robin';
         syncNodeModeAndEdges(null, working, e.target.value);
+        e.target.value = working.mode;
         redraw();
       });
       dialog.querySelector('#wfm-form').onsubmit = async (e) => {
@@ -3345,7 +3372,8 @@ function renderRunPanelHtml() {
           <span class="wf-entry-head-left">
             <strong>${escapeHtml(stepLabel)}</strong>
             ${ent.revision && ent.revision !== run.revision ? `<span class="pill">v${ent.revision}</span>` : ''}
-            ${isWt ? `<span class="wf-mode-badge worktree">并行</span>` : ''}
+            ${isWt ? `<span class="wf-mode-badge worktree">并行</span>`
+              : mode === 'single' && members.length > 1 ? '<span class="wf-mode-badge single">顺序接力</span>' : ''}
             <span class="sync-badge ${
               ent.status === 'completed' ? 'ready' : ent.status === 'running' ? 'blue' : ent.status === 'waiting_human' ? waitingTone(entryReason) : ''
             }">${escapeHtml(entryReason?.label || RUN_STATUS_LABELS[ent.status] || ent.status)}</span>
@@ -3443,7 +3471,8 @@ function renderRightDrawerHtml(display) {
     if (!raw) return '';
     const node = readonly ? resolveDisplayNode({route_policy:'auto', ...wf.runState.nodes[raw.id]}, null) : resolveDisplayNode(raw, wf.modulesById);
     const isStep = node.kind === 'step';
-    const canWrite = node.mode === 'single' || node.mode === 'worktree';
+    const canWrite = Object.hasOwn(EXECUTION_MODES, node.mode);
+    const numberSeats = node.mode !== 'single' || node.agents.length > 1;
     const nodeErrors = errors.filter((e) => e.node_id === node.id);
     const generalNodeErrors = nodeErrors.filter((e) => !e.agent || !node.agents.includes(e.agent));
     const nodeWarnings = warnings.filter((w) => w.node_id === node.id);
@@ -3459,7 +3488,7 @@ function renderRightDrawerHtml(display) {
       if (node.mode === 'human') return '';
       if (!node.agents.length) {
         return `<div class="card-actor-role" style="font-size:11.5px">请先在上方勾选至少一个席位${
-          canWrite ? '；勾选 2 个及以上席位会自动启用 Git Worktree 并行实现。' : '。'
+          canWrite ? '，多选后可切换顺序接力或并行实现。' : '。'
         }</div>`;
       }
       return `<div class="wf-seat-cards">
@@ -3477,7 +3506,7 @@ function renderRightDrawerHtml(display) {
             return `<div class="wf-seat-card${isOpen ? ' is-open' : ''}${seatErrs.length ? ' is-error' : ''}">
               <button type="button" class="wf-seat-card-head" data-wfi-expand-seat="${escapeHtml(sid)}">
                 <span class="wf-seat-card-title">
-                  ${node.mode !== 'single' ? `<span class="mono" style="color:var(--text-muted)">${idx + 1}.</span>` : ''}
+                  ${numberSeats ? `<span class="mono" style="color:var(--text-muted)">${idx + 1}.</span>` : ''}
                   <strong>${escapeHtml(identity.title)}</strong>
                   <span class="card-actor-role">${escapeHtml(identity.modelName)}</span>
                   ${ov.role_card ? '<span class="wf-source-pill">含角色卡</span>' : ''}
@@ -3533,7 +3562,7 @@ function renderRightDrawerHtml(display) {
             <strong>${readonly ? '运行快照节点' : isStep ? '步骤设置' : node.kind === 'start' ? '开始节点' : '结束节点'}</strong>
             ${
               isStep
-                ? `<span class="wf-mode-badge ${escapeHtml(node.mode)}">${escapeHtml(WORKFLOW_MODE_LABELS[node.mode] || node.mode)}</span>`
+                ? `<span class="wf-mode-badge ${escapeHtml(node.mode)}">${escapeHtml(modeLabel(node))}</span>`
                 : ''
             }
           </div>
@@ -3567,12 +3596,30 @@ function renderRightDrawerHtml(display) {
               readonly ? 'disabled' : ''
             } />
           </div>
+          ${canWrite && node.agents.length > 1 ? `
+            <div class="field-group">
+              <div class="ins-row">
+                <span class="ins-label">执行方式</span>
+                ${readonly ? `<button type="button" class="link-btn" data-edit-execution="${escapeHtml(node.id)}">编辑执行方式</button>` : ''}
+              </div>
+              <div class="segmented" role="group" aria-label="执行方式">
+                ${Object.entries(EXECUTION_MODES).map(([mode, label]) =>
+                  `<button type="button" class="seg-btn${node.mode === mode ? ' active' : ''}" data-wfi-execution="${mode}" aria-pressed="${node.mode === mode}" ${readonly ? 'disabled' : ''}>${label}</button>`
+                ).join('')}
+              </div>
+              <div class="card-actor-role">${node.mode === 'single'
+                ? '按席位编号依次执行，下一席接收前序回执，在同一项目目录接手。'
+                : '各席在独立的 Git 工作树同时执行，完成后合并。'}</div>
+              ${!readonly && node.id === lockedParallelStep(getActiveWorkflowRun())
+                ? '<div class="fwd-share-warn">当前块已创建并行工作树，继续本轮仍按并行执行。接力设置供新运行使用。</div>' : ''}
+            </div>
+          ` : ''}
           ${
             isStep
               ? `<div class="field-group">
-                  <label class="ins-label" for="wfi-task">${node.mode === 'worktree' ? '本块公共任务' : '步骤任务'}</label>
+                  <label class="ins-label" for="wfi-task">${canWrite && numberSeats ? '本块公共任务' : '步骤任务'}</label>
                   <textarea id="wfi-task" class="textarea" rows="2" placeholder="${
-                    node.mode === 'worktree'
+                    canWrite && numberSeats
                       ? '说明本块整体目标，各席位可在下方展开填写各自细分分工…'
                       : '说明这一步要做什么、交付什么…'
                   }"${readonly ? ' disabled' : ''}>${escapeHtml(node.task || '')}</textarea>
@@ -3589,7 +3636,7 @@ function renderRightDrawerHtml(display) {
             node.mode !== 'human'
               ? `<div class="wf-ins-section">
                   <div class="ins-row">
-                    <span class="ins-label">${readonly ? '配置席位（运行记录只读）' : canWrite ? '执行席位（多选自动并行）' : '执行席位（可多选，按顺序）'}</span>
+                    <span class="ins-label">${readonly ? '配置席位（运行记录只读）' : '执行席位（可多选，按顺序）'}</span>
                     ${!readonly ? '<button type="button" class="link-btn" id="wfi-add-chat-seat">＋ 新增席位</button>'
                       : node.mode === 'review_panel' ? `<button type="button" class="link-btn" data-edit-reviewer="${escapeHtml(node.id)}">编辑审查席位</button>` : ''}
                   </div>
@@ -3606,17 +3653,17 @@ function renderRightDrawerHtml(display) {
                               const active = idx >= 0;
                               return `<button type="button" class="wf-seat-chip${active ? ' active' : ''}" data-wfi-toggle-seat="${escapeHtml(
                                 p.id,
-                              )}" aria-pressed="${active}" ${readonly ? 'disabled' : ''}>${active && node.mode !== 'single' ? `<span class="mono">${idx + 1}.</span>` : ''}${actorBadgeHtml(p, 'xs')}${escapeHtml(seatIdentity(p).title)}</button>`;
+                              )}" aria-pressed="${active}" ${readonly ? 'disabled' : ''}>${active && numberSeats ? `<span class="mono">${idx + 1}.</span>` : ''}${actorBadgeHtml(p, 'xs')}${escapeHtml(seatIdentity(p).title)}</button>`;
                             })
                             .join('')
                         : `<span class="card-actor-role">当前群暂无席位，请先添加席位</span>`
                     }
                   </div>
+                  ${mergeAgentPicker(node, 'wfi', readonly)}
                   ${available.length ? `<div class="card-actor-role">添加到群聊和当前步骤</div>
                     <div class="wf-seat-picker">${available.map(a =>
                       `<button type="button" class="wf-seat-chip" data-wfi-join-agent="${escapeHtml(a.id)}">＋ ${escapeHtml(agentLabel(a))}</button>`,
                     ).join('')}</div>` : ''}
-                  ${mergeAgentPicker(node, 'wfi', readonly)}
                   ${seatCardsHtml}
                 </div>`
               : `<div class="wf-ins-section"><div class="card-actor-role">人工确认步骤不调用模型或读写文件，到达本步后会暂停等待你选择出口。</div></div>`
@@ -3656,7 +3703,7 @@ function renderRightDrawerHtml(display) {
                 <div class="field-group">
                   <span class="card-actor-role">执行模式</span>
                   <select id="wfi-mode" class="select" ${readonly ? 'disabled' : ''}>
-                    <option value="single" ${node.mode === 'single' ? 'selected' : ''}>单席执行</option>
+                    <option value="single" ${node.mode === 'single' ? 'selected' : ''}>单席执行 / 顺序接力</option>
                     <option value="worktree" ${node.mode === 'worktree' ? 'selected' : ''}>并行实现 (Worktree)</option>
                     <option value="round_robin" ${node.mode === 'round_robin' ? 'selected' : ''}>多席讨论</option>
                     <option value="review_panel" ${node.mode === 'review_panel' ? 'selected' : ''}>审查评审</option>
@@ -4063,12 +4110,13 @@ function workflowNodeCards(displayNodes, { readonly, selectedNode, errNodes = ne
         }px">
           <div class="wf-card-top">
             <span class="wf-mode-dot" style="background:${MODE_ACCENT[node.mode] || 'var(--text-muted)'}" title="${escapeHtml(
-              WORKFLOW_MODE_LABELS[node.mode] || node.mode,
+              modeLabel(node),
             )}"></span>
             <span class="wf-card-title" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span>
             ${isCurrent && run.status === 'running' ? '<span class="wf-running-spinner" role="img" aria-label="运行中"></span>' : ''}
             ${reason ? `<span class="sync-badge ${waitingTone(reason)}" title="${escapeHtml(reason.message || '')}">${escapeHtml(reason.label)}</span>`
-              : node.mode === 'worktree' ? '<span class="wf-card-parallel-tag" title="Git Worktree 多席并行实现">并行</span>' : ''}
+              : node.mode === 'worktree' ? '<span class="wf-card-parallel-tag" title="Git Worktree 多席并行实现">并行</span>'
+              : node.mode === 'single' && node.agents.length > 1 ? '<span class="wf-card-parallel-tag" title="按席位顺序接力">接力</span>' : ''}
             ${isErr ? '<span class="wf-card-flag err" title="有待处理配置">!</span>' : isWarn ? '<span class="wf-card-flag warn" title="校验提示">⚠</span>' : ''}
           </div>
           <div class="wf-card-meta">
@@ -4370,8 +4418,8 @@ export function applyWorkflowModule(graph, raw, id, modules, participants) {
     delete raw.agent_overrides;
   } else if (mod.agents?.length) {
     raw.agents = moduleSeats(mod, participants);
-  } else if (mod.mode === 'single' && prev.agents.length > 1) {
-    raw.agents = prev.agents.slice(0, 1);
+  } else if (mod.mode === 'single' && prev.agents.length) {
+    raw.agents = [...prev.agents];
   } else if (mod.mode === 'worktree' && prev.agents.length < 2) {
     raw.agents = [...new Set([...prev.agents, ...participants.map(p => p.id)])].slice(0, 2);
   }
@@ -4535,24 +4583,27 @@ function bindWorkflowEvents(root, display) {
   root.querySelector('#wf-btn-save-lib')?.addEventListener('click', () => openSaveWorkflowModal());
   root.querySelector('#wf-btn-save')?.addEventListener('click', () => void saveDraft());
   const displayedRun = wf.runState;
-  root.querySelectorAll('#wf-fix-reviewer, [data-edit-reviewer]').forEach(button => {
+  root.querySelectorAll('#wf-fix-reviewer, [data-edit-reviewer], [data-edit-execution]').forEach(button => {
     button.onclick = () => {
       if (!displayedRun || wf.runState?.id !== displayedRun.id ||
           wf.busyAction || wf.applyingDraft || wf.chatId !== state.activeChatId) return;
-      let id = button.dataset.editReviewer;
+      const execution = button.dataset.editExecution;
+      let id = execution || button.dataset.editReviewer;
       if (!id) {
         if (wf.runState.current_entry_id !== displayedRun.current_entry_id ||
             wf.runState.wait_reason?.code !== 'no_reviewer') return;
         id = displayedRun.entries.find(e => e.id === displayedRun.current_entry_id)?.node_id;
       }
       const draft = wf.draftGraph?.nodes.find(n => n.id === id);
-      if (!draft || resolveDisplayNode(draft, wf.modulesById).mode !== 'review_panel') {
-        toast('当前编辑的流程没有对应审查块，请在「编辑流程」中核对步骤。');
+      const mode = draft && resolveDisplayNode(draft, wf.modulesById).mode;
+      if (execution ? !Object.hasOwn(EXECUTION_MODES, mode) : mode !== 'review_panel') {
+        toast(execution ? '当前编辑的流程没有对应执行块，请在「编辑流程」中核对步骤。'
+          : '当前编辑的流程没有对应审查块，请在「编辑流程」中核对步骤。');
         return;
       }
       selectWorkflowDraft(id);
       renderWorkflowWorkspace();
-      root.querySelector('[data-wfi-toggle-seat]')?.focus();
+      root.querySelector(execution ? '[data-wfi-execution][aria-pressed="true"]' : '[data-wfi-toggle-seat]')?.focus();
     };
   });
   root.querySelector('#wf-btn-apply')?.addEventListener('click', () => void applyDraftToPausedRun(displayedRun));
@@ -5170,10 +5221,7 @@ function bindInspectorEvents(root, display) {
         toast('指定席位已移除，选线方式已改为自动');
       }
       pruneSeatOverrides(raw, wf.modulesById);
-      if (mode === 'single' && raw.agents.length > 1) {
-        syncNodeModeAndEdges(wf.draftGraph, raw, 'worktree', wf.modulesById);
-        toast('已选多个席位，自动切换为 Git Worktree 并行实现');
-      } else if (mode === 'worktree' && raw.agents.length <= 1) {
+      if (mode === 'worktree' && raw.agents.length <= 1) {
         syncNodeModeAndEdges(wf.draftGraph, raw, 'single', wf.modulesById);
         toast('已切回单席执行');
       }
@@ -5181,6 +5229,19 @@ function bindInspectorEvents(root, display) {
       renderWorkflowWorkspace();
     };
     const join = agent => hooks.onOpenAddSeat(agent, sid => setSeat(sid, 'add'));
+    ins.querySelectorAll('[data-wfi-execution]').forEach(b => {
+      b.onclick = () => {
+        if (cid !== state.activeChatId || wf.canvasMode !== 'draft' || !wf.draftGraph.nodes.includes(raw)) return;
+        const mode = b.dataset.wfiExecution;
+        const node = resolveDisplayNode(raw, wf.modulesById);
+        if (!Object.hasOwn(EXECUTION_MODES, mode) || !Object.hasOwn(EXECUTION_MODES, node.mode) ||
+            node.agents.length < 2 || node.mode === mode) return;
+        syncNodeModeAndEdges(wf.draftGraph, raw, mode, wf.modulesById);
+        if (raw.mode !== mode) return;
+        markDraftDirty();
+        renderWorkflowWorkspace();
+      };
+    });
     ins.querySelector('#wfi-merge-agent')?.addEventListener('change', e => {
       if (cid !== state.activeChatId || wf.canvasMode !== 'draft' || !wf.draftGraph.nodes.includes(raw)) return;
       setMergeAgent(raw, e.currentTarget.value, wf.modulesById);
@@ -5256,7 +5317,7 @@ function bindInspectorEvents(root, display) {
     ins.querySelector('#wfi-mode')?.addEventListener('change', (e) => {
       const m = e.currentTarget.value;
       syncNodeModeAndEdges(wf.draftGraph, raw, m, wf.modulesById);
-      markDraftDirty();
+      if (raw.mode === m) markDraftDirty();
       renderWorkflowWorkspace();
     });
 

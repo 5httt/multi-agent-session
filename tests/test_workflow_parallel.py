@@ -557,6 +557,13 @@ class ParallelWorkflowTests(FrameworkFixture, unittest.TestCase):
         self.assertIsNone(entry["merge_commit"])
         self.assertFalse((self.project / "partial").exists())
         self.assertTrue(all(t["status"] == "interrupted" for t in entry["tasks"]))
+        self.node["mode"] = "single"
+        self.api("PUT", "/workflow", dict(revision=1, graph=self.graph))
+        with self.assertRaisesRegex(ApiError, "已创建并行工作树.*接力"):
+            self.action(wid, "apply_draft", run_revision=1, revision=2)
+        self.assertEqual(self.state(wid)["nodes"]["build"]["mode"], "worktree")
+        folder = next(t["worktree"] for t in entry["tasks"] if t["participant_id"] == "gpt")
+        self.assertEqual((Path(folder) / "partial").read_text(), "private worktree")
 
     def test_module_can_save_parallel_defaults_and_draft_can_rebind_one_seat(self):
         body = dict(name="共同实现", mode="worktree", agents=["gpt", "claude"], permissions={"read": ["."], "write": ["."]},

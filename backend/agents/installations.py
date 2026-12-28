@@ -480,38 +480,42 @@ def codebuddy_auth_status(client, command):
     return None
 
 
-def acp_catalog(name, command, *, methods_only=False, cancel=None):
+def acp_catalog(name, command, *, methods_only=False, cancel=None, workbuddy_method=None):
+    from backend.agents import workbuddy_auth
     from backend.agents.native_turns import RpcError, acp_config_call, acp_model_catalog
 
     with tempfile.TemporaryDirectory(prefix="workbench-models-") as tmp:
         with acp_probe(name, command, Path(tmp), 30, cancel, catalog_only=True) as (client, hello):
             capabilities = hello["agentCapabilities"]
             details = dict(auth_methods=auth_methods(hello))
-            if isinstance((capabilities.get("auth") or {}).get("status"), dict):
+            desktop = is_workbuddy(command)
+            if desktop:
+                details["login_status"] = workbuddy_auth.account_status(client, hello, command)
+            elif isinstance((capabilities.get("auth") or {}).get("status"), dict):
                 status = client.call("auth/status", {}).get("state")
                 details["login_status"] = {"authenticated":"logged_in", "unauthenticated":"needs_login",
                                            "not_required":"not_required"}.get(status, "unknown")
             if methods_only:
                 return details
-            # Wait for WorkBuddy to initialize its account before taking the session's model snapshot.
-            desktop = is_workbuddy(command)
-            if desktop and details.get("login_status", "unknown") == "unknown":
-                if status := codebuddy_auth_status(client, command):
-                    details["login_status"] = status
             try:
-                info = acp_config_call(client, "session/new", {"cwd": tmp, "mcpServers": []})
+                params = {"cwd": tmp, "mcpServers": []}
+                if desktop:
+                    info = workbuddy_auth.open_session(client, hello, command, details["login_status"],
+                                                       "session/new", params, selected=workbuddy_method)
+                else:
+                    info = acp_config_call(client, "session/new", params)
+            except workbuddy_auth.AuthRequired as exc:
+                if exc.workbuddy_account == "needs_login":
+                    return dict(details, catalog_error=str(exc))
+                return dict(details, session_status="rejected", catalog_error=str(exc))
             except RpcError as exc:
                 if desktop and details.get("login_status") == "logged_in" and exc.code == -32603:
-                    return dict(details, catalog_error="WorkBuddy 已登录，但会话初始化失败（-32603）。请刷新模型。")
+                    return dict(details, check_failed=True, catalog_error="WorkBuddy 已登录，但会话初始化失败（-32603）。请刷新模型。")
                 if exc.code != -32000:
                     raise
-                if desktop:
-                    message = ("桌面账号已登录，但 WorkBuddy 拒绝了本次会话授权。请在客户端确认账号后重新检测。"
-                               if details.get("login_status") == "logged_in" else None)
-                    return dict(details, login_status="needs_login", catalog_error=message)
                 return dict(details, models={}, model_labels={}, model_providers={}, login_status="needs_login")
             session = {"sessionId": info["sessionId"]}
-            if details.get("login_status", "unknown") == "unknown":
+            if not desktop and details.get("login_status", "unknown") == "unknown":
                 if status := codebuddy_auth_status(client, command):
                     details["login_status"] = status
             supported = capabilities.get("sessionCapabilities") or {}
@@ -521,7 +525,7 @@ def acp_catalog(name, command, *, methods_only=False, cancel=None):
                 client.call("session/close", session)
             details.setdefault("login_status", "available")
             if desktop:
-                details["catalog_error"] = None
+                details.update(catalog_error=None, session_status="verified", check_failed=False)
             return dict(details, **acp_model_catalog(info))
 
 

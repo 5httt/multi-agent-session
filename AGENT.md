@@ -37,6 +37,8 @@
 
 ## 分工与数据
 
+在画布的「步骤设置」里逐块选择执行方式。执行块的 `mode=single` 表示每次只派一席，多席时按 `agents` 顺序在项目目录接力，`cursor` 指向当前席位，后续席位接收同块已成功的回执。只有 `mode=worktree` 使用独立工作树。改动时核对 [接力与重试](tests/test_workflows.py)、[块间隔离](tests/test_canvas_edits.cjs) 和 [画布联动](tests/verify_workflow_routes.cjs)。
+
 画布和基础流程共用 [worktree_runs.py](backend/projects/worktree_runs.py) 的并行实现。每次从磁盘建立本地 Git 快照，席位在独立工作树写入，合并后只向项目写回变更，保留原仓库的 HEAD、暂存区和远端配置。历史运行已绑定原仓库工作树的，仍沿用其旧基线。见 [并行回归](tests/test_workflow_parallel.py)。
 
 画布并行块的外部改动核对、合并 Agent 派发、两侧分支保留与用户选择见 [workflow_merge.py](backend/workflow_merge.py)。检查写回保护和冲突弹窗时，配合 [快照测试](tests/test_merge_snapshots.py) 与 [画布测试](tests/test_canvas_edits.cjs)。

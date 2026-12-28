@@ -14,7 +14,7 @@ def validate_policy(node):
     mode = node["mode"]
     policy = node.get("route_policy", "manual" if mode == "human" else "reviewer")
     allowed = {"manual"} if mode == "human" else {"reviewer", "auto", "manual"}
-    if mode in ("round_robin", "review_panel", "worktree"):
+    if mode in ("round_robin", "review_panel", "worktree", "single"):
         allowed.update(("designated", "consensus", "majority"))
     if not isinstance(policy, str) or policy not in allowed:
         raise ValueError("选路策略与步骤执行模式不匹配")
@@ -145,7 +145,7 @@ def decide(node, members, votes):
         else:
             edge = resolve(node["_routes"], outcome, vote.get("edge_id"))
             keys.append((outcome, edge["edge_id"]))
-    delegated = policy == "designated" or policy == "auto" and node["mode"] == "worktree"
+    delegated = policy == "designated" or policy == "auto" and node["mode"] in ("worktree", "single")
     if delegated:
         owner = node.get("route_agent") if policy == "designated" else members[0]
         if owner not in members:

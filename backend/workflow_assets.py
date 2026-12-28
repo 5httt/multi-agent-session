@@ -114,8 +114,8 @@ def module_body(raw):
         validate_policy(body)
     except ValueError as exc:
         raise ApiError(400, str(exc)) from None
-    if mode == "human" and body["agents"] or mode == "single" and len(body["agents"]) > 1:
-        raise ApiError(400, "人工节点不能绑定 Agent，single 节点最多一位主执行者")
+    if mode == "human" and body["agents"]:
+        raise ApiError(400, "人工节点不能绑定 Agent")
     if body.get("merge_agent") is not None and (mode != "worktree" or body["merge_agent"] not in body["agents"]):
         raise ApiError(400, "合并负责人须为并行步骤的执行席位")
     limit = body.get("max_rounds")

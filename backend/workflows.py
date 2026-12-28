@@ -494,8 +494,9 @@ class Workflows:
                     raise ValueError("人工确认门不绑定 Agent")
                 if node["mode"] != "human" and not node["agents"]:
                     raise NodeError("missing_agent", "该节点待指定本群执行席位")
-                if node["mode"] == "single" and len(node["agents"]) != 1:
-                    raise ValueError("单席执行只能选一席；多人实现请选择 worktree 并行模式")
+                if (node["mode"] == "single" and module == "parallel_implement"
+                        and node["prompt"] == MODULES["parallel_implement"]["prompt"]):
+                    node["prompt"] = MODULES["implement"]["prompt"]
                 if node["mode"] == "worktree" and (len(node["agents"]) < 2 or "completed" not in node["outputs"]):
                     raise ValueError("并行实现至少需要两个不同席位，出口为 completed")
                 if node.get("merge_agent") is not None and (
@@ -1262,7 +1263,14 @@ class Workflows:
                  "显式输入及本次交接\n" + packed(inputs),
                  "本轮方案\n" + entry["proposal"] if node["mode"] == "round_robin" and entry["proposal_version"] > 1 else "",
                  HISTORY_INSTRUCTION if not prior else ""])
-        if node["_reviewing"]:
+        if node["mode"] == "single" and len(node["agents"]) > 1:
+            order = " → ".join("@" + seat for seat in node["agents"])
+            parts.append(f"顺序接力 {entry['cursor'] + 1}/{len(node['agents'])} · {order}。"
+                         "各席共用项目目录。先核对前序成果，按本席分工接续，不要重复已完成的操作。"
+                         "交接时写明修改位置、验证结果和待办事项。")
+            for report in json.loads(entry["votes"]):
+                parts.append(f"@{report['agent']} 回执 [#{report['event_id']}]\n" + workflow_statement(report["text"]))
+        elif node["_reviewing"]:
             parts.append("对照原任务和实际产物核验各席回执。意见冲突时说明采信依据，独立选择一条去向。勿重做原任务或修改项目。")
             if original["mode"] == "round_robin" and entry["proposal_version"] > 1:
                 parts.append(f"达成共识的方案 v{entry['proposal_version']}\n{entry['proposal']}")
@@ -1977,6 +1985,8 @@ class Workflows:
                     "UNION ALL SELECT 1 FROM workflow_calls WHERE entry_id=? AND status='started'", (eid, eid)).fetchone():
                 raise ApiError(409, "当前块有未交接的工作树或工具调用，请先继续原块核对结果")
             if entry["base_commit"]:
+                if node["mode"] == "single":
+                    raise ApiError(409, "当前块已创建并行工作树，无法在本次执行中改为接力。请保留原工作树，在新运行中使用接力。")
                 keep_parallel = self.can_drop_departed_workers(db, run, entry, before_block, after_block)
                 if not keep_parallel:
                     raise ApiError(409, "当前块有未交接的工作树。仅可移除无产出的离群席位，请保留其余席位顺序和原分工。")

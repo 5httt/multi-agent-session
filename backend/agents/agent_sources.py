@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import uuid
 from collections import Counter
@@ -15,7 +16,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
-from backend.agents import antigravity, cli_paths, drivers, installations, model_providers as api, pi_provider, runner_catalog
+from backend.agents import antigravity, cli_paths, drivers, installations, model_providers as api, pi_provider, runner_catalog, workbuddy_auth
 from backend.paths import resolved_folder
 from backend.projects import chat_index
 from backend.workbench import ApiError, fields, label
@@ -309,6 +310,7 @@ class Sources:
         self.local_logins = {}
         self.local_login_urls = {}
         self.local_probes = set()
+        self.workbuddy_checks = set()
         self.verified = {}
         self.login_lock = threading.RLock()
 
@@ -489,8 +491,11 @@ class Sources:
                           login_status="logging_in" if aid in self.local_logins else cached.get("dispatch_status") or cached.get("login_status", "unknown"),
                           login_error=cached.get("login_error") or cached.get("dispatch_error"))
             if desktop:
+                status, result["workbuddy_auth"] = workbuddy_auth.present(cached)
+                if aid not in self.local_logins:
+                    result["login_status"] = status
                 result["catalog_stale"] = (not result["models"] or set(result["models"]) <= installations.WORKBUDDY_TIERS
-                                           or bool(cached.get("catalog_error")) or result["login_status"] == "needs_login")
+                                           or bool(cached.get("catalog_error")) or status not in ("logged_in", "not_required"))
                 result["catalog_error"] = cached.get("catalog_error")
             if driver == "pi" and result["login_status"] in ("unknown","needs_login"):
                 result["login_status"] = "select_api"
@@ -771,7 +776,7 @@ class Sources:
             worker.start()
             return state
 
-    def record_local_result(self, db, source, availability=None, error=None):
+    def record_local_result(self, db, source, availability=None, error=None, *, workbuddy_account=None):
         if source["kind"] != "acp" and not (source["kind"] == "custom_cli" and source.get("adapter") in ("pi", "opencode", "dsh")):
             return
         status = {"authentication":"needs_login", "quota":"quota_exhausted"}.get(availability)
@@ -779,6 +784,19 @@ class Sources:
             return
         binding = (source["agent_id"], source["kind"], json.dumps(source["command"]))
         guard = " WHERE id=? AND source_kind=? AND json_extract(source_config,'$.command')=json(?)"
+        if source["kind"] == "acp" and installations.is_workbuddy(source["command"]) and status != "quota_exhausted":
+            now = time.time()
+            changes = dict(session_status="rejected" if error else "verified", session_checked_at=now,
+                           dispatch_status=status, dispatch_error=error, check_failed=False, login_error=None,
+                           catalog_error=None)
+            if workbuddy_account or not error:
+                changes.update(login_status=workbuddy_account or "logged_in", checked_at=now)
+            if workbuddy_account == "needs_login":
+                # The preflight stopped before opening a session.
+                changes.update(session_status=None, session_checked_at=None, dispatch_status=None, dispatch_error=None)
+            db.execute("UPDATE agents SET source_config=json_patch(source_config,json(?))" + guard,
+                       (json.dumps(dict(local_catalog=changes)), *binding))
+            return
         if status:
             db.execute("UPDATE agents SET source_config=json_set(source_config,'$.local_catalog.dispatch_status',?,"
                        "'$.local_catalog.dispatch_error',?)" + guard, (status, error, *binding))
@@ -796,7 +814,20 @@ class Sources:
                     current["source_config"].get("command") != agent["source_config"]["command"]):
                 raise ApiError(409, "Agent 接入已更改，请重新读取")
             catalog = dict(current["source_config"].get("local_catalog", {}))
-            if changes.get("login_status") in ("logged_in", "configured") and catalog.get("dispatch_status") == "needs_login":
+            if current["source_kind"] == "acp" and installations.is_workbuddy(current["source_config"]["command"]):
+                changes = dict(changes)
+                if "login_status" in changes:
+                    changes.update(checked_at=time.time())
+                    changes.setdefault("check_failed", False)
+                    if changes["login_status"] == "needs_login" and "session_status" not in changes:
+                        changes.update(session_status="unknown", session_checked_at=None)
+                    elif changes["login_status"] == "logged_in" and catalog.get("login_status") == "needs_login":
+                        changes.setdefault("catalog_error", None)
+                if changes.get("session_status") in ("verified", "rejected"):
+                    changes.update(session_checked_at=time.time())
+                    if catalog.get("dispatch_status") == "needs_login":
+                        changes.update(dispatch_status=None, dispatch_error=None)
+            elif changes.get("login_status") in ("logged_in", "configured") and catalog.get("dispatch_status") == "needs_login":
                 changes = dict(changes, dispatch_status=None, dispatch_error=None)
             elif changes.get("login_status") == "available" and catalog.get("login_status") == "logged_in":
                 changes = dict(changes, login_status="logged_in")
@@ -819,6 +850,73 @@ class Sources:
                 self.local_probes.discard(cancel)
                 self.s.condition.notify_all()
 
+    def check_workbuddy(self, agent):
+        aid = agent["id"]
+        command = agent["source_config"]["command"]
+        key = tuple(command)
+        with self.s.condition:
+            if key in self.workbuddy_checks:
+                self.s.condition.wait_for(lambda: key not in self.workbuddy_checks or self.s.stop.is_set())
+                return self.agent_catalog(aid)
+            if aid in self.local_logins:
+                return self.agent_catalog(aid)
+            started = time.time()
+            self.workbuddy_checks.add(key)
+        try:
+            with self.local_probe() as signal:
+                try:
+                    changes = workbuddy_auth.probe(command, signal)
+                    if changes["login_status"] == "unknown":
+                        changes.pop("login_status")
+                        changes["check_failed"] = True
+                except (OSError, ApiError, ValueError, RuntimeError):
+                    changes = dict(check_failed=True)
+                if changes.get("check_failed"):
+                    changes.update(login_error="WorkBuddy 账号检查暂不可用，已保留上次结果。")
+                else:
+                    changes.update(login_error=None)
+                with self.s.condition:
+                    if not self.s.stop.is_set():
+                        # Several seats may share one desktop. Never give an old check priority over a later dispatch.
+                        rows = self.db.execute("SELECT id FROM agents WHERE source_kind='acp' AND "
+                                               "json_extract(source_config,'$.command')=json(?)", (json.dumps(command),)).fetchall()
+                        for row in rows:
+                            current = self.one("agents", row[0])
+                            catalog = current["source_config"].get("local_catalog", {})
+                            if (row[0] not in self.local_logins and (catalog.get("checked_at") or 0) <= started
+                                    and (catalog.get("session_checked_at") or 0) <= started):
+                                self.save_local_catalog(current, changes)
+                    return self.agent_catalog(aid)
+        finally:
+            with self.s.condition:
+                self.workbuddy_checks.discard(key)
+                self.s.condition.notify_all()
+
+    def maintain_workbuddy(self):
+        # Schedule after startup; all native I/O happens outside the service lock.
+        delays = {}
+        due = {}
+        while not self.s.stop.wait(10):
+            with self.s.condition:
+                agents = [self.one("agents", row[0]) for row in self.db.execute(
+                    "SELECT id FROM agents WHERE source_kind='acp' AND json_extract(source_config,'$.discovered_from') IS NOT NULL")]
+            for agent in agents:
+                source = agent["source_config"]
+                key = tuple(source.get("command", []))
+                if self.s.stop.is_set():
+                    return
+                if time.monotonic() < due.get(key, 0):
+                    continue
+                try:
+                    if not workbuddy_auth.managed(source):
+                        continue
+                    result = self.check_workbuddy(agent)
+                    failed = result["workbuddy_auth"]["check_failed"]
+                except (ApiError, OSError, ValueError):
+                    failed = True
+                delays[key] = min(300, 2 * delays.get(key, 15)) if failed else 15
+                due[key] = time.monotonic() + (delays[key] if failed else 300)
+
     def refresh_local_catalog(self, agent, *, cancel=None):
         driver = installations.catalog_driver(agent)
         command = agent["source_config"].get("command")
@@ -833,7 +931,9 @@ class Sources:
         with self.local_probe(cancel) as signal:
             try:
                 if driver == "acp":
-                    changes = installations.acp_catalog(agent["name"], command, cancel=signal)
+                    method = agent["source_config"].get("local_catalog", {}).get("workbuddy_method")
+                    kwargs = {"workbuddy_method": method} if method else {}
+                    changes = installations.acp_catalog(agent["name"], command, cancel=signal, **kwargs)
                 elif driver == "dsh":
                     from backend.agents import dsh
                     changes = dsh.catalog(command, signal)
@@ -848,7 +948,8 @@ class Sources:
             # A browser may have returned to the desktop client, leaving authenticate blocked.
             # Only independent, positive authentication evidence can retire that pending call.
             if pending and not pending.reauthorizing and cancel is None and changes.get("login_status") == "logged_in":
-                self.cancel_local_login(agent["id"], expected=pending)
+                if not installations.is_workbuddy(command) or changes.get("session_status") == "verified":
+                    self.cancel_local_login(agent["id"], expected=pending)
             with self.s.condition:
                 if cancel is not None and pending and pending.dismissed.is_set():
                     return self.agent_catalog(agent["id"])
@@ -877,7 +978,11 @@ class Sources:
                 catalog = self.refresh_local_catalog(agent)
             return dict(login=catalog["login_status"], login_pending=False, methods=[], login_url=None,
                         detail=catalog.get("login_error"))
-        if check:
+        if (check and driver == "acp" and catalog["login_status"] != "logging_in"
+                and installations.is_workbuddy(agent["source_config"]["command"])):
+            catalog = self.check_workbuddy(agent)
+        elif check:
+            # An explicit return from browser login still needs a successful session handshake.
             catalog = self.refresh_local_catalog(agent)
         elif catalog["auth_methods"] is None:
             with self.local_probe() as signal:
@@ -909,9 +1014,13 @@ class Sources:
                     if dismissed.is_set():
                         return
                     authenticated = True
-                    self.save_local_catalog(agent, dict(login_status="logged_in", login_error=None,
-                                                        dispatch_status=None, dispatch_error=None))
-                self.refresh_local_catalog(agent, cancel=cancel)
+                    changes = dict(login_status="logged_in", login_error=None, dispatch_status=None, dispatch_error=None)
+                    if driver == "acp" and installations.is_workbuddy(agent["source_config"]["command"]):
+                        changes.update(session_status="unknown", session_checked_at=None, catalog_error=None,
+                                       workbuddy_method=method_id)
+                    self.save_local_catalog(agent, changes)
+                    latest = self.one("agents", aid)
+                self.refresh_local_catalog(latest, cancel=cancel)
             except Exception as exc:
                 with self.s.condition:
                     if self.s.stop.is_set() or dismissed.is_set():
@@ -933,7 +1042,8 @@ class Sources:
                     raise ApiError(409, "Agent 接入已更改，请重新选择")
                 worker = threading.Thread(target=finish, daemon=True)
                 # A separate login check can still see the previous account during a switch.
-                self.local_logins[aid] = PendingLogin(cancel, worker, dismissed, status in ("logged_in", "quota_exhausted"))
+                switching = status in ("logged_in", "quota_exhausted") or catalog.get("workbuddy_auth", {}).get("account_status") == "logged_in"
+                self.local_logins[aid] = PendingLogin(cancel, worker, dismissed, switching)
                 worker.start()
         return dict(response, login="logging_in", login_pending=True, detail=None)
 
@@ -1033,6 +1143,8 @@ class Sources:
                                            catalog_stale=catalog.get("catalog_stale", False),
                                            source=catalog["source"], provider_id=catalog.get("provider_id"),
                                            can_refresh_models=bool(catalog.get("can_refresh_models"))))
+                        if "workbuddy_auth" in catalog:
+                            groups[-1]["workbuddy_auth"] = catalog["workbuddy_auth"]
                     return 200, {"accounts": accounts, "clients": groups}
             case "POST", ["accounts"]:
                 fields(data, ("runner", "label", "mode"))

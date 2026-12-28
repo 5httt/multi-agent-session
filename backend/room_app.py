@@ -301,6 +301,9 @@ class RoomService:
             for n in range(8)
         ]
         self.threads.append(threading.Thread(target=triggers.listen, args=(self,), daemon=True, name="room-signals"))
+        if runner is None:
+            self.threads.append(threading.Thread(target=self.framework.sources.maintain_workbuddy,
+                                                 daemon=True, name="workbuddy-accounts"))
         for thread in self.threads:
             thread.start()
         if runner is None:

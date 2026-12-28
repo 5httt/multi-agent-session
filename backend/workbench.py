@@ -306,12 +306,18 @@ class Workbench:
                 continue  # An invalid model or source is reported by dispatch, not as a login failure.
             runner = src["runner"]
             local = src.get("local_catalog", {})
-            if (src["kind"] in ("acp", "custom_cli") and src.get("adapter") != "pi"
-                    and (local.get("dispatch_status") or local.get("login_status")) == "needs_login"):
+            if src["kind"] in ("acp", "custom_cli") and src.get("adapter") != "pi":
+                from backend.agents import installations, workbuddy_auth
+                status = local.get("dispatch_status") or local.get("login_status")
+                if src["kind"] == "acp" and installations.is_workbuddy(src.get("command") or []):
+                    status, _ = workbuddy_auth.present(local)
+                detail = {"session_rejected": "WorkBuddy 会话授权未通过，请到账号中心验证会话",
+                          "temporarily_unavailable": "WorkBuddy 账号检查暂不可用",
+                          "needs_login": "客户端要求登录"}.get(status)
                 aid = src["agent_id"]
-                if aid not in self.service.framework.sources.local_logins:
+                if detail and aid not in self.service.framework.sources.local_logins:
                     issues[member["id"]] = dict(runner=runner, agent_id=aid, client_name=self._agent(aid)["name"],
-                                                status="needs_login", detail="客户端要求登录")
+                                                status=status, detail=detail)
                 continue
             if src["kind"] not in ("cli", "local_profile") or src.get("borrow_runner"):
                 continue

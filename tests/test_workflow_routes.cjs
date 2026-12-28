@@ -110,7 +110,8 @@ test('切换模式保留额外出口和同出口多条线，旧单线没有 outc
     assert.deepEqual(graph.edges.map(e => e.target), ['front','back']);
     assert.equal(buildModulePayloadFromNode(raw, modules, '任务').output_conditions.branch, '不确定');
   }
-  assert.equal(raw.route_policy, 'reviewer');
+  assert.equal(raw.route_policy, 'designated');
+  assert.equal(raw.route_agent, 'b');
   delete graph.edges[0].outcome;
   assert.throws(() => connectWorkflowEdge(graph, {sourceId:'r', outcome:'completed', targetId:'front'}, modules));
 });
@@ -264,5 +265,6 @@ test('复用模块保留已保存的指定席位，不把别的群的席位替�
   assert.equal(mod.route_agent,undefined);
   const single = {mode:'single',agents:['a']};
   toggleModuleSeat(single,'b');
-  assert.deepEqual(single.agents,['b']);
+  assert.deepEqual(single.agents,['a','b']);
+  assert.deepEqual(moduleSeats(single,[{id:'b'},{id:'a'}]),['a','b']);
 });

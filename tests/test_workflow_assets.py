@@ -205,6 +205,12 @@ class WorkflowAssetTests(FrameworkFixture, unittest.TestCase):
         self.assert_error(409, "PUT", "/api/workflow-modules/implement", dict(revision=1, module=body))
         self.assert_error(400, "DELETE", "/api/workflow-modules/implement")
 
+    def test_module_preserves_sequential_seat_order(self):
+        seats = ["gemini", "gpt", "claude"]
+        created = self.call("POST", "/api/workflow-modules", dict(name="接力", module=dict(mode="single", agents=seats)))
+        self.assertEqual(created["agents"], seats)
+        self.assertEqual(created["mode"], "single")
+
     def test_invalid_modules_rejected_before_persistence(self):
         invalid = [dict(mode="other"), dict(outputs=[]), dict(outputs=["x", "x"]),
             dict(pause_outputs=["absent"]), dict(max_rounds=True), dict(max_rounds=101),

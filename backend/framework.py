@@ -2991,7 +2991,8 @@ class Framework:
                 if isinstance(exc, drivers.ProcessExitUnknown):
                     self.s.guard_process_exit(db, run, exc)
                 if not cancel.is_set():
-                    self.sources.record_local_result(db, src, availability, error)
+                    self.sources.record_local_result(db, src, availability, error,
+                                                     workbuddy_account=getattr(exc, "workbuddy_account", None))
                 self.fail(
                     db,
                     run,

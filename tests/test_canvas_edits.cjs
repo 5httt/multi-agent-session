@@ -19,10 +19,11 @@ function editor(t, methods = {}) {
   const template = { dataset: { wfEmptyApply: 'starter' } };
   const agent = { dataset: { wfiJoinAgent: 'gpt' } };
   const removed = { dataset: { wfiRemoveMissing: 'workbuddy' } };
+  const execution = ['single','worktree'].map(wfiExecution => ({ dataset: { wfiExecution } }));
   const listeners = {};
   const root = {
     querySelectorAll: selector => ({ '[data-wf-node]': [node], '[data-wf-empty-apply]': [template], '[data-wfi-join-agent]': [agent],
-      '[data-wfi-remove-missing]': [removed] }[selector] || []),
+      '[data-wfi-remove-missing]': [removed], '[data-wfi-execution]': execution }[selector] || []),
     querySelector(selector) {
       if (selector === '#wf-inspector') return this;
       return ['#wfi-task', '#wfi-merge-agent', '#wf-btn-save', '#wf-btn-apply', '#wf-btn-start', '#wf-btn-new', '#wf-btn-reload', '#wfi-add-chat-seat'].includes(selector)
@@ -62,10 +63,11 @@ function editor(t, methods = {}) {
   for (const [method, fn] of Object.entries(mocks)) t.mock.method(api, method, fn);
   state.workspaceMode = 'workflow';
   return {
-    requests, root, template, agent, removed, badge, dialog, fields,
+    requests, root, template, agent, removed, badge, dialog, fields, toastBox,
     cancel: () => cancel.onclick(),
     submit: () => fields['#wfs-form'].onsubmit({ preventDefault() {} }),
     mergeAgent: value => listeners['#wfi-merge-agent']({currentTarget:{value}}),
+    execution: mode => execution.find(b => b.dataset.wfiExecution === mode).onclick(),
     addAnother: () => listeners['#wfi-add-chat-seat'](),
     async select(cid) {
       state.activeChatId = cid;
@@ -191,6 +193,24 @@ test('已移出的工作树失败只作历史记录，当前两席完成后提�
   assert.match(ui.root.innerHTML, /@workbuddy[\s\S]*已移出本块/);
   assert.match(ui.root.innerHTML, /合并并继续/);
   assert.doesNotMatch(ui.root.innerHTML, /仅重试未成功席位/);
+});
+
+test('暂停后在工作块里切换接力，提示本轮保留原有工作树', async t => {
+  const {selectWorkflowDraft, renderWorkflowWorkspace} = require('../web/js/workflow_canvas.js');
+  const draft = sample('整理文稿');
+  const members = ['gemini','gpt'];
+  Object.assign(draft.graph.nodes[0], {mode:'worktree',agents:members});
+  const run = {id:7,current_entry_id:40,revision:3,status:'waiting_human',graph:structuredClone(draft.graph),
+    nodes:{work:structuredClone(draft.graph.nodes[0])},entries:[
+      {id:40,node_id:'work',status:'waiting_human',members,base_commit:'abc',tasks:[]}]};
+  const ui = editor(t, {getWorkflowDraft:async () => draft, listWorkflowRuns:async () => ({runs:[run]}),getWorkflowRun:async () => run});
+  await ui.select('edit-paused');
+  selectWorkflowDraft('work');
+  renderWorkflowWorkspace();
+  ui.execution('single');
+  assert.match(ui.root.innerHTML, /当前块已创建并行工作树.*新运行/);
+  assert.equal(run.nodes.work.mode, 'worktree');
+  assert.equal(ui.requests.length, 0);
 });
 
 test('合并 Agent 默认跟随本块首席，可指定本块其他席位，移除后回到默认', async t => {
@@ -576,7 +596,104 @@ test('Codex joins as the legacy gpt agent and the new seat is immediately bound 
   const saved = ui.requests[0].graph.nodes[0];
   assert.equal(saved.task, 'keep my draft');
   assert.deepEqual(saved.agents, ['gpt','gpt-2']);
-  assert.equal(saved.mode,'worktree');
+  assert.equal(saved.mode ?? 'single','single');
+  assert.ok(ui.root.innerHTML.includes('顺序接力'));
+  assert.ok(!ui.root.innerHTML.includes('wfi-merge-agent'));
+});
+
+test('多席写入块可在顺序接力和并行实现之间切换，重载保留顺序、分工和人工出口', async t => {
+  let draft = sample('整理文稿');
+  const agents = ['gemini','gpt','workbuddy'];
+  const agent_overrides = {gpt:{task:'修改文稿'},workbuddy:{role_card:'核对格式'}};
+  Object.assign(draft.graph.nodes[0], {mode:'worktree', agents, merge_agent:'gpt', agent_overrides,
+    route_policy:'manual', outputs:['completed','branch'], pause_outputs:['branch'], output_labels:{branch:'待确认'}});
+  const ui = editor(t, {
+    getWorkflowDraft: async () => structuredClone(draft),
+    saveWorkflowDraft: async (_, body) => (draft = {revision:body.revision+1, graph:body.graph}),
+  });
+  await ui.select('relay');
+  state.chatData.participants = agents.map(id => ({id}));
+  ui.edit('整理文稿');
+  const active = mode => ui.root.innerHTML.includes(`data-wfi-execution="${mode}" aria-pressed="true"`);
+  assert.ok(active('worktree'));
+  ui.execution('single');
+  assert.ok(active('single'));
+  assert.ok(!ui.root.innerHTML.includes('wfi-merge-agent'));
+  ui.click('save');
+  await tick();
+  const saved = draft.graph.nodes[0];
+  assert.equal(saved.mode,'single');
+  assert.equal(saved.merge_agent,undefined);
+  assert.deepEqual(saved.agents,agents);
+  assert.deepEqual(saved.agent_overrides,agent_overrides);
+  assert.equal(saved.route_policy,'manual');
+  assert.deepEqual(saved.pause_outputs,['branch']);
+  await ui.select('other');
+  await ui.select('relay');
+  state.chatData.participants = agents.map(id => ({id}));
+  ui.edit('整理文稿');
+  assert.ok(active('single'));
+  assert.ok(ui.root.innerHTML.includes('>顺序接力</span>'));
+  assert.match(ui.root.innerHTML, /data-wfi-toggle-seat="workbuddy"[^>]*><span class="mono">3\./);
+  ui.execution('worktree');
+  assert.ok(active('worktree'));
+  assert.ok(ui.root.innerHTML.includes('wfi-merge-agent'));
+  ui.click('save');
+  await tick();
+  assert.equal(draft.graph.nodes[0].mode,'worktree');
+  assert.deepEqual(draft.graph.nodes[0].agents,agents);
+  assert.equal(draft.graph.nodes[0].route_policy,'manual');
+});
+
+test('应用未绑定席位的接力模块与保存可复用步骤时保留多席和分工', () => {
+  const {applyWorkflowModule, buildModulePayloadFromNode, toggleModuleSeat} = require('../web/js/workflow_canvas.js');
+  const graph = sample('实现').graph;
+  const node = graph.nodes[0];
+  Object.assign(node, {mode:'worktree', agents:['b','a'], agent_overrides:{a:{task:'复核'}}});
+  const modules = new Map([['build',{mode:'single'}]]);
+  applyWorkflowModule(graph,node,'build',modules,[{id:'a'},{id:'b'}]);
+  const saved = buildModulePayloadFromNode(node,modules,'接力',{includeSeats:true});
+  assert.equal(saved.mode,'single');
+  assert.deepEqual(saved.agents,['b','a']);
+  assert.deepEqual(saved.agent_overrides,{a:{task:'复核'}});
+  toggleModuleSeat(saved,'c');
+  assert.deepEqual(saved.agents,['b','a','c']);
+});
+
+test('切换只改选中的执行块，保留同一画布上其他块和步骤库的模式', async t => {
+  const draft = sample('整理文稿');
+  const agents = ['gemini','gpt'];
+  const mod = {id:'build',mode:'worktree',agents,merge_agent:'gpt'};
+  draft.graph.nodes[0].module = 'build';
+  draft.graph.nodes.push({id:'write',mode:'worktree',agents}, {id:'check',mode:'review_panel',agents},
+    {id:'talk',mode:'round_robin',agents}, {id:'one',mode:'single',agents:['gpt']});
+  draft.graph.edges.push({id:'handoff',source:'work',outcome:'completed',target:'write'});
+  const ui = editor(t, {getWorkflowDraft:async () => draft,listWorkflowModules:async () => ({modules:[mod]})});
+  await ui.select('flow');
+  ui.edit('整理文稿');
+  ui.execution('single');
+  ui.click('save');
+  await tick();
+  assert.equal(ui.requests[0].graph.nodes[0].merge_agent,null);
+  assert.deepEqual(ui.requests[0].graph.edges,draft.graph.edges);
+  assert.equal(mod.merge_agent,'gpt');
+  assert.deepEqual(ui.requests[0].graph.nodes.map(n => n.mode),
+    ['single','worktree','review_panel','round_robin','single']);
+});
+
+test('仅有自定义出口的块提示缺少 completed，保留原出口和执行方式', async t => {
+  const draft = sample('整理文稿');
+  Object.assign(draft.graph.nodes[0], {mode:'single', agents:['gemini','gpt'], outputs:['accept','revise']});
+  const ui = editor(t, {getWorkflowDraft:async () => draft});
+  await ui.select('custom');
+  ui.edit('整理文稿');
+  ui.execution('worktree');
+  assert.match(ui.toastBox.textContent,/整理文稿.*completed/);
+  ui.click('save');
+  await tick();
+  const saved = ui.requests[0].graph.nodes[0];
+  assert.equal(saved.mode, 'single');
+  assert.deepEqual(saved.outputs,['accept','revise']);
 });
 
 test('离群席位仍可从并行块移除，清掉失效的选线人与分工，保留在群席位顺序', async t => {

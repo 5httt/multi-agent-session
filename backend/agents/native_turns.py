@@ -152,6 +152,8 @@ class JsonLines:
         exit_seen = None
         while True:
             self.check_cancel()
+            if (deadline := getattr(self, "auth_deadline", None)) and time.monotonic() >= deadline:
+                raise TimeoutError("WorkBuddy 授权恢复超时，请稍后重试")
             if (poll := getattr(self, "poll_input", None)) and self.incoming.empty():
                 poll()
             try:
@@ -506,8 +508,6 @@ class AcpSession(RpcProcess):
         self.last_denial = None
         self.workflow = bool(settings.get("workflow_step"))
         info = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-        if desktop:
-            installations.codebuddy_auth_status(self, command)
         agent_info = info.get("agentInfo") or {}
         if not gemini and isinstance(agent_info, dict):
             self.name = drivers._diagnostic(agent_info.get("title") or agent_info.get("name"), limit=100) or name
@@ -517,10 +517,19 @@ class AcpSession(RpcProcess):
             params["mcpServers"].append(dict(reader, name=skill_reader.SERVER, env=[]))
         if workflow := settings.get("workflow_server"):
             params["mcpServers"].append(dict(workflow, name=workflow_tools.SERVER, env=[]))
+        method = "session/load" if native else "session/new"
         if native:
-            info = acp_config_call(self, "session/load", dict(params, sessionId=native))
+            params["sessionId"] = native
+        if desktop:
+            from backend.agents import workbuddy_auth
+            status = workbuddy_auth.account_status(self, info, command)
+            info = workbuddy_auth.open_session(self, info, command, status, method, params,
+                                               selected=settings.get("workbuddy_method"))
+            if native and info.get("sessionId", native) != native:
+                raise RuntimeError("WorkBuddy 恢复的会话与请求不一致")
         else:
-            info = acp_config_call(self, "session/new", params)
+            info = acp_config_call(self, method, params)
+        if not native:
             self.native = info.get("sessionId")
         if not isinstance(self.native, str) or not self.native:
             raise ValueError(f"{self.name} 缺少原生会话 ID")

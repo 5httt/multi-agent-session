@@ -367,6 +367,62 @@ class WorkflowTests(FrameworkFixture, unittest.TestCase):
         self.service = room_app.RoomService(self.root, runner=self.run_turn, native_store=False)
         self.addCleanup(self.service.close)
 
+    def test_sequential_writers_share_files_and_resume_at_failed_seat(self):
+        value = graph()
+        seats = ["gemini", "gpt", "claude"]
+        value["nodes"][1].update(module="parallel_implement", mode="single", agents=seats,
+                                 agent_overrides={"gpt": {"task": "核对第二段"}})
+        self.save(value)
+        self.assertTrue(self.api("POST", "/workflow/validate", {})["valid"])
+
+        def relay(actor, role, prompt, native, cwd, *args, **kw):
+            path = cwd / "relay.txt"
+            prior = path.read_text("utf8") if path.exists() else ""
+            self.calls.append((actor, role, prompt, prior))
+            if len(self.calls) == 2:
+                raise RuntimeError("模拟第二席中断")
+            if role == "review":
+                return self.result("approved"), native or str(uuid.uuid4())
+            path.write_text(prior + actor, "utf8")
+            return actor + "交付\n" + self.result("completed", handoff=actor + "交接"), native or str(uuid.uuid4())
+
+        self.service.runner = relay
+        run = self.start()
+        paused = self.done(run, "waiting_human")["entries"][0]
+        self.assertEqual([c[0] for c in self.calls], seats[:2])
+        self.assertFalse(paused.get("base_commit"))
+        self.assertEqual(paused["cursor"], 1)
+        self.act(run, "resume")
+        self.done(run)
+        self.assertEqual([c[:2] for c in self.calls], [(s, "single") for s in ["gemini", "gpt", "gpt", "claude"]]
+                         + [("claude", "review")])
+        self.assertEqual([c[3] for c in self.calls], ["", "gemini", "gemini", "geminigpt", "geminigptclaude"])
+        self.assertNotIn("在自己的 Git 工作树", self.calls[0][2])
+        for prompt in [c[2] for c in self.calls[1:3]]:
+            self.assertIn("核对第二段", prompt)
+            self.assertIn("gemini交付", prompt)
+        last = self.calls[3][2]
+        self.assertIn("顺序接力", last)
+        self.assertLess(last.index("gemini交接"), last.index("gpt交接"))
+        self.assertEqual(last.count("[[WORKFLOW_RESULT "), 1)
+
+    def test_sequential_branch_reviewer_only_runs_after_all_receipts(self):
+        value = graph()
+        value["nodes"][1].update(agents=["gemini", "gpt"], outputs=["completed", "more"], pause_outputs=["more"])
+
+        def relay(actor, role, prompt, native, *args, **kw):
+            self.calls.append((actor, role, prompt))
+            outcome = "approved" if actor == "claude" else "completed"
+            return actor + "本席成果\n" + self.result(outcome), native or str(uuid.uuid4())
+
+        self.service.runner = relay
+        self.save(value)
+        self.done(self.start())
+        self.assertEqual([c[:2] for c in self.calls], [("gemini", "single"), ("gpt", "single"),
+                                                      ("gemini", "review"), ("claude", "review")])
+        for seat in ("gemini", "gpt"):
+            self.assertIn(seat + "本席成果", self.calls[2][2])
+
     def test_draft_validation_http_and_execution(self):
         self.use_http()
         value = graph()

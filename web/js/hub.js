@@ -97,7 +97,12 @@ export async function refreshLoginView() {
   try {
     const { accounts, clients } = await api.listAccounts();
     if (revision !== loginViewRevision || state.view !== 'hub' || state.hubTab !== 'accounts') return;
-    const changed = clients.filter(c => c.agent_id && state.modelsByAgent.get(c.agent_id)?.login_status !== c.login_status);
+    const changed = clients.filter(c => {
+      if (!c.agent_id) return false;
+      const cached = state.modelsByAgent.get(c.agent_id);
+      return cached?.login_status !== c.login_status ||
+        JSON.stringify(cached?.workbuddy_auth) !== JSON.stringify(c.workbuddy_auth);
+    });
     if (!changed.length && JSON.stringify(accounts) === JSON.stringify(state.accounts) &&
         JSON.stringify(clients) === JSON.stringify(state.clients)) return;
     const catalogs = await Promise.allSettled(changed.map(async c =>
@@ -467,6 +472,7 @@ export function localLoginControls(catalog) {
   if (!aid || catalog.auth_methods?.length === 0 || catalog.login_status === 'not_required') return '';
   const methods = catalog.auth_methods || [];
   const pending = catalog.login_status === 'logging_in';
+  const signedIn = catalog.login_status === 'logged_in' || catalog.workbuddy_auth?.account_status === 'logged_in';
   const selected = selectedLoginMethods.get(aid);
   const loginUrl = catalog.login_url || state.clients.find(c => c.agent_id === aid)?.login_url;
   const link = pending && /^https?:\/\//i.test(loginUrl || '') && URL.canParse(loginUrl);
@@ -482,7 +488,7 @@ export function localLoginControls(catalog) {
       ${methods.length > 1 ? '<option value="">选择登录方式</option>' : ''}
       ${methods.map((m) => `<option value="${escapeHtml(m.id)}"${m.id === selected ? ' selected' : ''}>${escapeHtml(m.name)}</option>`).join('')}
     </select>
-    <button type="button" class="btn btn-secondary btn-xs" data-local-login ${pending ? 'disabled' : ''}>${pending ? '等待授权…' : catalog.login_status === 'logged_in' ? '重新登录' : '登录'}</button>
+    <button type="button" class="btn btn-secondary btn-xs" data-local-login ${pending ? 'disabled' : ''}>${pending ? '等待授权…' : signedIn ? '重新登录' : '登录'}</button>
     ${pending && methods[0]?.type === 'terminal' && methods.length === 1 ? `<span class="card-actor-role">${escapeHtml(methods[0].name)}</span>` : ''}
   </span>${actions}`;
 }
@@ -503,6 +509,11 @@ async function recheckLocalLogin(aid, cancel = false, quiet = false) {
     if (state.view === 'hub') renderHub();
     if (quiet) return;
     const cat = state.modelsByAgent.get(aid);
+    if (!cancel && cat?.workbuddy_auth && cat.login_status !== 'logging_in') {
+      const rejected = cat.login_status === 'session_rejected' && cat.workbuddy_auth.account_status === 'logged_in';
+      toast(rejected ? '账号已登录，上次会话授权被拒。请验证会话并刷新模型。' : LOGIN_LABELS[cat.login_status] || '账号检查已完成');
+      return;
+    }
     toast(cancel ? '已取消等待' : cat?.login_status === 'logging_in'
       ? '客户端还未确认登录。请完成原生授权后重新检测。' : localIssue(cat) || LOGIN_LABELS[cat?.login_status] || '已更新');
   } catch (err) { if (!quiet) toast(err.message); }
@@ -563,22 +574,39 @@ export function bindLocalControls(root) {
   });
 }
 
-export function localRefreshButton(aid) {
+export function localRefreshButton(aid, catalog) {
+  if (catalog?.workbuddy_auth) {
+    if (catalog.login_status === 'logging_in') return '';
+    return `<button type="button" class="btn btn-ghost btn-xs" data-local-check="${escapeHtml(aid)}">检查账号</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-local-models="${escapeHtml(aid)}">验证会话并刷新模型</button>`;
+  }
   const label = state.agents.find(a => a.id === aid)?.source_kind === 'acp' ? '检查状态 / 刷新模型' : '刷新模型';
   return `<button type="button" class="btn btn-ghost btn-xs" data-local-models="${escapeHtml(aid)}">${label}</button>`;
 }
 
 function loginBadge(status = 'unknown') {
   const cls = ['logged_in', 'configured', 'available', 'not_required'].includes(status) ? 'ready'
-    : ['needs_login', 'blocked', 'quota_exhausted'].includes(status) ? 'err' : 'warn';
+    : ['needs_login', 'blocked', 'quota_exhausted', 'session_rejected'].includes(status) ? 'err' : 'warn';
   return `<span class="sync-badge ${cls}">${escapeHtml(LOGIN_LABELS[status] || status)}</span>`;
 }
 
-function accountModelList(models = [], clientName = '') {
+function workbuddyChecks(auth) {
+  if (!auth) return '';
+  const time = seconds => {
+    if (!Number.isFinite(seconds)) return '';
+    const date = new Date(seconds * 1000);
+    return Number.isFinite(date.getTime()) ? ' · ' + date.toLocaleString('zh-CN', {hour12:false}) : '';
+  };
+  const session = {verified:'已通过', rejected:'被拒绝'}[auth.session_status] || '尚未验证';
+  return `<div class="card-actor-role">账号检查 · ${escapeHtml(LOGIN_LABELS[auth.account_status] || '待确认')}${time(auth.checked_at)}</div>
+    <div class="card-actor-role">上次会话验证 · ${escapeHtml(session)}${time(auth.session_checked_at)}</div>`;
+}
+
+function accountModelList(models = [], clientName = '', cached = false) {
   if (!models.length) return '';
   const routesOnly = models.every(m => m.name?.startsWith('自动路由 · ')) ||
     (/workbuddy|codebuddy/i.test(clientName) && models.every(m => !m.provider && /^(fast|balanced|primary|deep)$/i.test(m.name || m.id)));
-  return `<details class="model-catalog"><summary>${routesOnly ? '自动路由' : '可用模型'}（${models.length}）</summary>
+  return `<details class="model-catalog"><summary>${cached ? '上次模型目录' : routesOnly ? '自动路由' : '可用模型'}（${models.length}）</summary>
     ${routesOnly ? '<div class="card-actor-role">客户端仅返回这些选项，未提供具体厂商和模型。</div>' : ''}
     <ul>${models.map(m => `<li><span title="${escapeHtml(m.id)}">${escapeHtml(m.name || m.id)}</span>
       <span>${escapeHtml((m.efforts || []).filter(level => level !== 'auto').map(level => EFFORT_LABELS[level] || level).join(' / '))}</span></li>`).join('')}</ul></details>`;
@@ -609,6 +637,7 @@ function renderHubAccounts(body) {
     const agent = state.agents.find(a => a.id === aid);
     const cat = { source: group.source || agent?.source_config?.adapter, ...state.modelsByAgent.get(aid),
       login_agent_id: aid, login_status: group.login_status };
+    if (group.workbuddy_auth) cat.workbuddy_auth = group.workbuddy_auth;
     const manual = group.can_refresh_models === false || (cat.source === 'manual' && !group.login_url && !cat.auth_methods);
     const provider = state.providers.find(p => p.id === cat.provider_id);
     return `<div class="hub-card"><div class="card-head"><div class="card-actor">
@@ -618,10 +647,11 @@ function renderHubAccounts(body) {
       ${cat.source === 'dsh' ? '<div class="card-actor-role">使用该客户端的本机模型配置。更换提供方后请刷新模型。</div>' : ''}
       ${manual ? '<div class="card-actor-role">在客户端配置账号，在 Agent 中填写模型 ID。</div>' : ''}
       ${group.legacy ? '<div class="card-actor-role">重启工作台后可使用此客户端的登录接口。</div>' : ''}
-      <div class="seat-action-bar">${group.legacy || manual ? '' : localLoginControls(cat) + localRefreshButton(aid)}
+      ${workbuddyChecks(cat.workbuddy_auth)}
+      <div class="seat-action-bar">${group.legacy || manual ? '' : localLoginControls(cat) + localRefreshButton(aid, cat)}
         <button type="button" class="btn btn-ghost btn-xs" data-local-edit="${escapeHtml(aid)}">配置 Agent</button></div>
       ${localIssue(cat) && cat.login_status !== 'logging_in' ? `<div class="form-error">${escapeHtml(localIssue(cat))}</div>` : ''}
-      ${accountModelList(cat.models, group.client_name)}</div>`;
+      ${accountModelList(cat.models, group.client_name, cat.workbuddy_auth && (group.catalog_stale || cat.login_status !== 'logged_in'))}</div>`;
   });
   const accounts = state.accounts.filter(acc => acc.id === (acc.login_account_id || acc.id));
   const accountCards = accounts.map(acc => {
@@ -892,7 +922,7 @@ function renderHubAgents(body) {
                   <button type="button" class="btn btn-ghost btn-xs" data-agent-check="${escapeHtml(a.id)}" ${
                     loginStatus === 'logging_in' ? 'disabled' : ''
                   }>检查状态 / 刷新模型</button>`
-                : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(a.id) : prov && DIRECT_API_IMPORT
+                : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(a.id, catalog) : prov && DIRECT_API_IMPORT
                   ? `<button type="button" class="btn btn-ghost btn-xs" data-edit-agent-prov="${escapeHtml(prov.id)}">配置提供方（${escapeHtml(
                       prov.name,
                     )}）</button>`
@@ -900,7 +930,7 @@ function renderHubAgents(body) {
             }
           </div>
           ${localIssue(catalog) && loginStatus !== 'logging_in' ? `<div class="form-error">${escapeHtml(localIssue(catalog))}</div>` : ''}
-          ${accountModelList(catalog.models, clientName)}
+          ${accountModelList(catalog.models, clientName, catalog.workbuddy_auth && loginStatus !== 'logged_in')}
           <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">${
             a.role_prompt
               ? escapeHtml(a.role_prompt.slice(0, 180)) + (a.role_prompt.length > 180 ? '…' : '')
@@ -1820,7 +1850,7 @@ export function openAgentModal(existing, prefill = {}) {
                   }</button>
                   <button type="button" class="btn btn-ghost btn-xs" id="ag-check-btn" ${isPending ? 'disabled' : ''}>刷新模型</button>`
                 : currentCatalog.can_refresh_models
-                  ? (isPi() ? '' : localLoginControls(currentCatalog)) + '<button type="button" class="btn btn-secondary btn-xs" id="ag-acp-models">读取模型</button>'
+                  ? (isPi() ? '' : localLoginControls(currentCatalog)) + `<button type="button" class="btn btn-secondary btn-xs" id="ag-acp-models">${currentCatalog.workbuddy_auth ? '验证会话并刷新模型' : '读取模型'}</button>`
                 : provSel.value && usesProvider()
                   ? `<button type="button" class="btn btn-ghost btn-xs" id="ag-test-prov-btn">${addingPiApi() ? '保存 API 并读取模型' : '刷新模型'}</button>`
                   : ''
@@ -1831,6 +1861,7 @@ export function openAgentModal(existing, prefill = {}) {
         bindLocalControls(catalogBar);
         const acpRefresh = catalogBar.querySelector('#ag-acp-models');
         if (acpRefresh) acpRefresh.onclick = async () => {
+          const label = acpRefresh.textContent;
           acpRefresh.disabled = true;
           acpRefresh.textContent = '正在读取…';
           const serial = ++catalogSerial;
@@ -1848,7 +1879,7 @@ export function openAgentModal(existing, prefill = {}) {
             toast('读取模型失败：' + err.message);
           } finally {
             acpRefresh.disabled = false;
-            acpRefresh.textContent = '读取模型';
+            acpRefresh.textContent = label;
           }
         };
 
@@ -2051,7 +2082,7 @@ export function openAgentModal(existing, prefill = {}) {
         dialog.querySelector('#ag-api-mode').value = '';
       }
       syncSections();
-      if (isEdit && currentCatalog.can_refresh_models && !currentCatalog.catalog_loaded) {
+      if (isEdit && currentCatalog.can_refresh_models && !currentCatalog.catalog_loaded && !currentCatalog.workbuddy_auth) {
         catalogBar.querySelector('#ag-acp-models')?.click();
       } else if (isEdit) {
         const serial = ++catalogSerial;

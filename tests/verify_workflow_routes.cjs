@@ -149,7 +149,7 @@ module.exports = async function verifyWorkflowRoutes(page, cid, shot) {
     const {revision} = await api.getWorkflowDraft(cid);
     await api.saveWorkflowDraft(cid, {revision, graph:{
       nodes:[{id:'start',kind:'start'},
-        {id:'write',module:'implement',agents:['gpt'],task:'审查席位修复验收'},
+        {id:'write',module:'implement',agents:['gpt','gemini'],task:'审查席位修复验收'},
         {id:'review',module:'review',agents:['gpt'],route_policy:'reviewer',route_agent:'gemini',task:'交叉审查验收',
           exclude_previous_writer:true,inputs:['write']},
         {id:'end',kind:'end'}],
@@ -171,6 +171,7 @@ module.exports = async function verifyWorkflowRoutes(page, cid, shot) {
   }, [cid, crossReview.id]);
   assert.equal(finished.status, 'completed', finished.error);
   assert.deepEqual(finished.entries.map(e => e.node_id), ['write', 'review']);
+  assert.deepEqual(finished.entries[0].members, ['gpt','gemini']);
   const panel = finished.entries.at(-1);
   assert.deepEqual(panel.receipts.map(r => r.agent), ['gpt']);
   assert.deepEqual(panel.route_voters, ['gemini']);
@@ -182,6 +183,11 @@ module.exports = async function verifyWorkflowRoutes(page, cid, shot) {
   await page.reload();
   await page.waitForSelector('#sse-indicator.live', {state:'attached'});
   await page.click('#tab-mode-workflow');
+  await page.click('[data-wf-mode="run"]');
+  await page.click('#wf-stage [data-wf-node="write"]');
+  assert.equal(await page.isDisabled('[data-wfi-execution="single"]'), true);
+  await page.click('[data-edit-execution="write"]');
+  assert.equal(await page.isEnabled('[data-wfi-execution="single"]'), true);
   await page.click('[data-wf-mode="run"]');
   const card = page.locator('#wf-stage [data-wf-node="review"]');
   await card.click();
@@ -261,4 +267,31 @@ module.exports = async function verifyWorkflowRoutes(page, cid, shot) {
   await openWrite();
   assert.equal(await removeMissing.count(), 0);
   assert.equal(await page.locator('#wf-stage [data-wf-node="write"] .wf-chip-label').count(), 2);
+  const single = page.locator('[data-wfi-execution="single"]');
+  const parallel = page.locator('[data-wfi-execution="worktree"]');
+  assert.equal(await parallel.getAttribute('aria-pressed'), 'true');
+  await single.click();
+  assert.equal(await single.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#wfi-merge-agent').count(), 0);
+  await parallel.click();
+  assert.equal(await parallel.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#wfi-merge-agent').count(), 1);
+  await single.click();
+  const relayPut = page.waitForResponse(r => r.url().endsWith('/workflow') && r.request().method() === 'PUT');
+  await page.click('#wf-btn-save');
+  const relay = (await (await relayPut).json()).graph.nodes.find(n => n.id === 'write');
+  assert.equal(relay.mode, 'single');
+  assert.deepEqual(relay.agents, ['gpt','gemini']);
+  await openWrite();
+  assert.equal(await single.getAttribute('aria-pressed'), 'true');
+  assert.match(await seat('gpt').innerText(), /1\./);
+  assert.match(await seat('gemini').innerText(), /2\./);
+  assert.match(await page.innerText('#wf-stage [data-wf-node="write"]'), /接力/);
+  await single.scrollIntoViewIfNeeded();
+  await shot('workflow-execution-mode');
+  await page.click('#btn-toggle-inspector');
+  await page.click('.ins-tab[data-tab="flow"]');
+  await page.locator('[data-flow-step="write"]').waitFor();
+  assert.equal(await page.locator('[data-flow-mode]').count(), 0);
+  await page.click('#btn-close-inspector');
 };
