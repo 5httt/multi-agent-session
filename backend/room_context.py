@@ -18,6 +18,7 @@ def role_updates(options, previous):
 WRITE_ROLES = ("backend", "frontend", "single", "worktree")
 VERIFICATION_HINT = (
     "审查须亲自核对，不能用他人回执代替。指定验收和复测必须执行。"
+    "审查复测请把日志和报告写到临时目录。脚本固定覆盖交付文件时，先在临时副本中复测。"
     "按需查阅代码，可沿用自己已核对且未变的内容。其余先测改动处，条件未变可复用本轮已通过的全量测试结果。"
 )
 ACTOR = {

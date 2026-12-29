@@ -11,7 +11,7 @@ function showProject(t, values) {
   t.after(() => { Object.assign(state, original); global.document = originalDocument; });
   const buttons = [];
   const body = {
-    dataset: {}, contains: () => false, querySelector: () => ({addEventListener(){}}),
+    dataset: {}, contains: () => false, querySelector: () => ({addEventListener(){},closest(){return null;}}),
     querySelectorAll: selector => {
       if (selector !== '[data-quota-refresh]') return [];
       buttons.length = 0;
@@ -159,7 +159,7 @@ test('WorkBuddy keeps a safe desktop return path and native provider labels', t 
   const html=showAccounts(t,{clients:[{client_name:'WorkBuddy',agent_id:'wb',login_status:'logging_in'}],
     modelsByAgent:new Map([['wb',cat]])});
   assert.match(html,/打开授权页/);
-  assert.match(html,/返回 WorkBuddy/);
+  assert.match(html,/切回工作台/);
   assert.match(html,/data-local-check="wb"/);
   assert.match(html,/Studio A/);
   assert.match(html,/data-cancel-login="wb"/);
@@ -359,4 +359,145 @@ test('polling surfaces a delayed authorization URL while the client is still wai
   pollPendingLogins();
   await new Promise(resolve => setImmediate(resolve));
   assert.match(document.getElementById('hub-body').innerHTML, /href="https:\/\/example.test\/authorize"/);
+});
+
+test('only an account with a published attempt offers to resume login', async t => {
+  const agy = {id:'google-quota',client_id:'antigravity',client_name:'Antigravity',status:'logging_in'};
+  const cli = {id:'gemini-cli',client_name:'Gemini CLI',status:'logging_in'};
+  const login_input = {attempt_id:'demo',status:'waiting'};
+  const html = showAccounts(t, {accounts:[agy,cli],runners:[]});
+  assert.doesNotMatch(html, /data-resume-login/);
+  t.mock.method(api,'listAccounts',async () => ({accounts:[{...agy,login_input},cli],clients:[]}));
+  pollPendingLogins();
+  await new Promise(resolve => setImmediate(resolve));
+  const body = document.getElementById('hub-body');
+  assert.equal(body.innerHTML.match(/data-resume-login/g)?.length,1);
+  assert.match(body.innerHTML,/继续授权/);
+  assert.match(body.innerHTML,/data-acc-login="gemini-cli" disabled/);
+  state.accounts[0].status = 'logged_in';
+  delete state.accounts[0].login_input;
+  renderHub();
+  assert.doesNotMatch(body.innerHTML,/data-resume-login/);
+});
+
+test('an expanded seat can resume an existing Antigravity login', t => {
+  const account = {id:'google-quota',client_name:'Antigravity',runner:'gemini',status:'logging_in'};
+  const body = showProject(t, {
+    inspectorTab:'seats',expandedSeatId:'writer',accounts:[account],
+    chatData:{chat:{id:'c'},participants:[{id:'writer',display_tag:'writer',agent_id:'gemini'}]},
+    modelsBySeat:new Map([['c:writer',{models:[],login_account_id:account.id}]]),
+  });
+  assert.doesNotMatch(body.innerHTML,/data-resume-login/);
+  account.login_input = {attempt_id:'demo',status:'waiting'};
+  renderInspector();
+  assert.match(body.innerHTML,/data-resume-login/);
+});
+
+test('each pending login resumes its own attempt; only advertised accounts offer device login', t => {
+  const waiting = (id) => ({attempt_id:id,status:'browser',label:id});
+  const html = showAccounts(t, {accounts:[
+    {id:'work',client_name:'Client A',status:'logging_in',login_input:waiting('attempt-a')},
+    {id:'device',client_name:'Client B',status:'needs_login',login_methods:[
+      {id:'device',name:'设备码登录'}, {id:'future',name:'其他登录方式'}]},
+    {id:'plain',client_name:'Client C',status:'needs_login'},
+  ],clients:[{client_name:'ACP',agent_id:'acp',login_status:'logging_in',login_input:waiting('attempt-b')}]});
+  assert.match(html,/data-resume-login="attempt-a"/);
+  assert.match(html,/data-resume-login="attempt-b"/);
+  assert.match(html,/data-acc-login="device" data-login-method="device">设备码登录/);
+  assert.match(html,/data-acc-login="device" data-login-method="future">其他登录方式/);
+  assert.equal(html.match(/data-login-method=/g).length,2);
+  const {normalizeModelsResponse} = require('../web/js/state.js');
+  assert.deepEqual(normalizeModelsResponse({login_input:waiting('seat')}).login_input,waiting('seat'));
+});
+
+test('native login API sends the chosen method and addresses the selected attempt', async t => {
+  const requests = [];
+  t.mock.method(global,'fetch',async (path,init) => {
+    requests.push([path,init.method,init.body ? JSON.parse(init.body) : null]);
+    return {ok:true,json:async () => ({})};
+  });
+  await api.accountLogin('team');
+  await api.accountLogin('team','device');
+  await api.loginAttempt('a/b');
+  await api.loginAttempt('a/b',{key:'enter'});
+  assert.deepEqual(requests,[
+    ['/api/accounts/team/login','POST',{}], ['/api/accounts/team/login','POST',{method_id:'device'}],
+    ['/api/login-attempts/a%2Fb','GET',null], ['/api/login-attempts/a%2Fb','POST',{key:'enter'}],
+  ]);
+});
+
+test('login links accept HTTPS and loopback HTTP, without URL credentials', () => {
+  const {loginLink} = require('../web/js/login_dialog.js');
+  for (const url of ['https://example.test/auth','http://localhost:8000/auth','http://127.0.0.2/auth','http://[::1]/auth'])
+    assert.equal(loginLink(url),url);
+  for (const url of [null,'//example.test','https://u:p@example.test/','http://localhost.evil/','http://example.test/','javascript:alert(1)','file:///etc/passwd'])
+    assert.equal(loginLink(url),'');
+});
+
+test('the live prompt preserves typed code, isolates attempts, handles device and terminal input', async t => {
+  const {openNativeLoginDialog} = require('../web/js/login_dialog.js');
+  const saved = global.document, posts = [];
+  const doc = {body:{append(d){ this.dialog = d; }},getElementById(){ return this.body.dialog; }};
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  doc.createElement = () => {
+    const nodes = new Map();
+    return {
+      dataset:{}, showModal(){this.open=true;}, close(){this.open=false; this.onclose();},
+      setAttribute(){}, removeAttribute(){}, remove(){}, querySelectorAll(){return [];},
+      querySelector(selector) {
+        if (!nodes.has(selector)) nodes.set(selector,{value:'',focus(){},removeAttribute(key){delete this[key];}});
+        return nodes.get(selector);
+      },
+    };
+  };
+  global.document = doc;
+  t.after(() => { if (doc.body.dialog.open) doc.body.dialog.close(); global.document=saved; });
+  let details = {attempt_id:'a',status:'browser',login_url:'https://example.test/oauth'};
+  t.mock.method(api,'loginAttempt',async (id,body) => {
+    if (!body) return details;
+    posts.push([id,body]);
+    details = {attempt_id:id,status:body.key ? 'terminal' : body.cancel ? 'cancelling' : 'submitted',menu:['next']};
+    return {status:details.status};
+  });
+  openNativeLoginDialog({attempt_id:'a',label:'First'});
+  await tick();
+  const first = doc.body.dialog, get = selector => doc.body.dialog.querySelector('#login-' + selector);
+  assert.equal(get('link').href,details.login_url);
+  assert.ok(get('code').disabled);
+  get('manual').onclick();
+  get('code').value=' one-time ';
+  openNativeLoginDialog({attempt_id:'a'});
+  assert.equal(get('code').value,' one-time ');
+  const submit = () => first.querySelector('form').onsubmit({preventDefault(){}});
+  await Promise.all([submit(),submit()]);
+  assert.deepEqual(posts,[['a',{code:'one-time'}]]);
+  assert.equal(get('code').value,'');
+  assert.equal(get('link').href,undefined);
+  details={attempt_id:'b',status:'device',device_code:'XX-YY',login_url:'http://localhost/verify'};
+  openNativeLoginDialog({attempt_id:'b'});
+  await tick();
+  assert.equal(first.open,false);
+  assert.equal(get('device-code').textContent,'XX-YY');
+  assert.ok(get('code-field').hidden);
+  get('close').onclick();
+  assert.equal(get('device-code').textContent,'');
+  details={attempt_id:'b',status:'terminal',menu:['▶ option','<script>'],login_url:'javascript:foo'};
+  openNativeLoginDialog({attempt_id:'b'});
+  await tick();
+  assert.equal(get('menu').textContent,'▶ option\n<script>');
+  assert.equal(get('link').href,undefined);
+  get('menu').onkeydown({key:'ArrowDown',preventDefault(){}});
+  await tick();
+  assert.equal(get('menu').textContent,'next');
+  assert.deepEqual(posts[1],['b',{key:'down'}]);
+  get('menu').onkeydown({key:'p',preventDefault(){assert.fail();}});
+  await get('cancel').onclick();
+  assert.deepEqual(posts[2],['b',{cancel:true}]);
+  get('close').onclick();
+  details = {attempt_id:'a',status:'waiting',login_url:'https://wrong.test/'};
+  openNativeLoginDialog({attempt_id:'b'});
+  await tick();
+  assert.ok(get('cancel').disabled);
+  assert.ok(get('code').disabled);
+  assert.equal(get('link').href,undefined);
 });

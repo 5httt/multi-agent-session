@@ -1,6 +1,7 @@
 'use strict';
 
 import { api } from './api.js';
+import { loginLink, openNativeLoginDialog } from './login_dialog.js';
 import { renderLibraryHubTab } from './library.js';
 import { mountClientDownloads } from './client_downloads.js';
 import { escapeHtml } from './markdown.js';
@@ -170,10 +171,18 @@ export function renderRunnerDots() {
   }).join('');
 }
 
-// ==================== NATIVE LOGIN FLOWS (PRESERVING ANTIGRAVITY / GEMINI / CLAUDE / CODEX) ====================
+export function resumeLoginButton(owner) {
+  const input = owner?.login_input;
+  if (!input?.attempt_id || input.status === 'idle') return '';
+  const label = ['submitted','cancelling'].includes(input.status) ? '查看授权状态' : '继续授权';
+  return `<button type="button" class="btn btn-primary btn-xs" data-resume-login="${escapeHtml(input.attempt_id)}" data-login-label="${escapeHtml(input.label || owner.client_name || '')}">${label}</button>`;
+}
+
 export function loginButtonHtml(runner) {
   const info = state.runners.find((r) => r.runner === runner);
   if (!info?.installed) return '<span class="sync-badge err">未安装 CLI</span>';
+  const resume = resumeLoginButton(info);
+  if (resume) return resume;
   const action = loginRequests.get(runner)?.action;
   if (action === 'account' || action === 'api_key') {
     return '<button type="button" class="btn btn-secondary btn-xs" disabled>正在切换…</button>';
@@ -230,6 +239,7 @@ export async function updateNativeLogin(runner, action = 'status', announce = fa
       result = { ...result, ...(await api.agentLogin(runner, true)) };
     }
     if (loginRequests.get(runner) !== req) return;
+    if (action === 'login' || action === 'account') openNativeLoginDialog(result.login_input);
     const info = state.runners.find((r) => r.runner === runner);
     const wasPending = pendingLogins.has(runner) || info?.login_pending || info?.cli_status === 'checking';
     const pending = result.login_pending || result.cli_status === 'checking';
@@ -295,16 +305,25 @@ async function pollAccountStatus() {
     const { accounts, clients } = await api.listAccounts();
     if (Array.isArray(clients)) state.clients = clients;
     const finished = [];
+    let inputChanged = false;
     state.accounts = state.accounts.map((account) => {
       if (!pending.includes(account)) return account;
       const updated = accounts.find((a) => a.id === account.id) || account;
       if (updated.status !== 'logging_in') finished.push(updated);
+      if (updated.login_input?.attempt_id !== account.login_input?.attempt_id ||
+          updated.login_input?.status !== account.login_input?.status) inputChanged = true;
       return updated;
     });
     const changed = local.filter((old) => {
       const current = clients?.find(c => c.agent_id === old.agent_id);
-      return current && (current.login_status !== old.login_status || current.login_url !== old.login_url);
+      return current && (current.login_status !== old.login_status || current.login_url !== old.login_url ||
+          current.login_input?.attempt_id !== old.login_input?.attempt_id || current.login_input?.status !== old.login_input?.status);
     });
+    if (inputChanged && !finished.length && !changed.length) {
+      if (state.view === 'hub') renderHub();
+      $('ag-form')?.dispatchEvent(new Event('catalogchange'));
+      hooks.onRenderAll();
+    }
     if (finished.length || changed.length) {
       if (finished.length && state.view === 'hub') toast(finished.map(accountStatusText).join(' · '));
       if (finished.length) await Promise.all([refreshSourcesData(), loadAgentModels()]);
@@ -464,6 +483,9 @@ export function renderHub() {
 
 export function localLoginControls(catalog) {
   const aid = catalog.login_agent_id;
+  const client = aid && state.clients.find(c => c.agent_id === aid);
+  const resume = resumeLoginButton(client) || resumeLoginButton(catalog);
+  if (resume) return resume;
   if (catalog.source === 'dsh' || (catalog.source === 'pi' && !DIRECT_API_IMPORT)) return '';
   if (aid && catalog.source === 'pi') {
     return `<button type="button" class="btn btn-secondary btn-xs" data-import-api="${escapeHtml(aid)}">导入 API</button>
@@ -474,14 +496,13 @@ export function localLoginControls(catalog) {
   const pending = catalog.login_status === 'logging_in';
   const signedIn = catalog.login_status === 'logged_in' || catalog.workbuddy_auth?.account_status === 'logged_in';
   const selected = selectedLoginMethods.get(aid);
-  const loginUrl = catalog.login_url || state.clients.find(c => c.agent_id === aid)?.login_url;
-  const link = pending && /^https?:\/\//i.test(loginUrl || '') && URL.canParse(loginUrl);
+  const loginUrl = loginLink(catalog.login_url || client?.login_url);
+  const link = pending && loginUrl;
   const actions = pending ? `<button type="button" class="btn btn-ghost btn-xs" data-cancel-login="${escapeHtml(aid)}">取消等待</button>` : '';
   if (link) {
-    const desktop = /(^|\.)workbuddy\.(ai|cn)$/i.test(new URL(loginUrl).hostname);
     return `<a class="btn btn-primary btn-xs" data-auth-link="${escapeHtml(aid)}" href="${escapeHtml(loginUrl)}" target="_blank" rel="noopener noreferrer">打开授权页</a>
       <button type="button" class="btn btn-secondary btn-xs" data-local-check="${escapeHtml(aid)}">已授权，重新检测</button>${actions}
-      ${desktop ? '<span class="card-actor-role">授权后浏览器会返回 WorkBuddy。切回工作台会重新检测。</span>' : ''}`;
+      <span class="card-actor-role">完成授权后切回工作台，会重新检测登录状态。</span>`;
   }
   return `<span data-local-auth="${escapeHtml(aid)}">
     <select class="select" aria-label="登录方式" ${methods.length > 1 ? '' : 'hidden'} ${pending ? 'disabled' : ''}>
@@ -521,6 +542,9 @@ async function recheckLocalLogin(aid, cancel = false, quiet = false) {
 }
 
 export function bindLocalControls(root) {
+  root.querySelectorAll('[data-resume-login]').forEach(b => {
+    b.onclick = () => openNativeLoginDialog({attempt_id:b.dataset.resumeLogin, label:b.dataset.loginLabel});
+  });
   root.querySelectorAll('[data-auth-link]').forEach(b => b.onclick = () => awaitingBrowserReturn.add(b.dataset.authLink));
   root.querySelectorAll('[data-local-check]').forEach(b => b.onclick = () => recheckLocalLogin(b.dataset.localCheck));
   root.querySelectorAll('[data-cancel-login]').forEach(b => b.onclick = () => recheckLocalLogin(b.dataset.cancelLogin, true));
@@ -534,7 +558,8 @@ export function bindLocalControls(root) {
       btn.disabled = true;
       try {
         if (!select.options.length) {
-          const { methods = [] } = await api.agentLogin(aid);
+          const { methods = [], login_input } = await api.agentLogin(aid);
+          if (login_input?.attempt_id) { openNativeLoginDialog(login_input); return; }
           if (!methods.length) { toast('此客户端未提供登录方式'); return; }
           select.replaceChildren(...methods.map((m) => new Option(m.name, m.id)));
           select.hidden = methods.length === 1;
@@ -547,7 +572,8 @@ export function bindLocalControls(root) {
         if (!select.value) { select.focus(); toast('请选择登录方式'); return; }
         const result = await api.agentLogin(aid, true, select.value);
         const client = state.clients.find(c => c.agent_id === aid);
-        if (client && result.login) Object.assign(client, {login_status:result.login, login_url:result.login_url});
+        if (client && result.login) Object.assign(client, {login_status:result.login, login_url:result.login_url, login_input:result.login_input});
+        openNativeLoginDialog(result.login_input);
         await Promise.all([refreshSourcesData(), loadAgentModels([aid])]);
         hooks.onCatalogChanged();
         if (state.view === 'hub') renderHub();
@@ -648,7 +674,7 @@ function renderHubAccounts(body) {
       ${manual ? '<div class="card-actor-role">在客户端配置账号，在 Agent 中填写模型 ID。</div>' : ''}
       ${group.legacy ? '<div class="card-actor-role">重启工作台后可使用此客户端的登录接口。</div>' : ''}
       ${workbuddyChecks(cat.workbuddy_auth)}
-      <div class="seat-action-bar">${group.legacy || manual ? '' : localLoginControls(cat) + localRefreshButton(aid, cat)}
+      <div class="seat-action-bar">${group.legacy || manual ? resumeLoginButton(group) || resumeLoginButton(cat) : localLoginControls(cat) + localRefreshButton(aid, cat)}
         <button type="button" class="btn btn-ghost btn-xs" data-local-edit="${escapeHtml(aid)}">配置 Agent</button></div>
       ${localIssue(cat) && cat.login_status !== 'logging_in' ? `<div class="form-error">${escapeHtml(localIssue(cat))}</div>` : ''}
       ${accountModelList(cat.models, group.client_name, cat.workbuddy_auth && (group.catalog_stale || cat.login_status !== 'logged_in'))}</div>`;
@@ -664,14 +690,16 @@ function renderHubAccounts(body) {
     }
     const pending = status === 'logging_in';
     const ready = ['logged_in', 'configured', 'quota_exhausted'].includes(status);
+    const methods = pending ? [] : acc.login_methods || [];
     const badge = {antigravity:'gemini', codex:'gpt'}[group.client_id] || group.client_id;
     const title = acc.label && acc.label !== group.client_name ? group.client_name + ' · ' + acc.label : group.client_name;
     return `<div class="hub-card"><div class="card-head"><div class="card-actor">
       ${actorBadgeHtml(badge)}<strong title="${escapeHtml(acc.config_dir || id)}">${escapeHtml(title)}</strong></div>
       ${acc.catalog_pending && status === 'unknown' ? '<span class="sync-badge warn">检查中</span>' : loginBadge(status)}</div>
       <div class="seat-action-bar">
-        <button type="button" class="btn ${ready ? 'btn-secondary' : 'btn-primary'} btn-xs" data-acc-login="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>${pending ? '等待授权…' : ready ? '重新登录' : '登录'}</button>
-        <button type="button" class="btn btn-ghost btn-xs" data-acc-check="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>检查状态 / 刷新模型</button>
+        ${resumeLoginButton(acc) || `<button type="button" class="btn ${ready ? 'btn-secondary' : 'btn-primary'} btn-xs" data-acc-login="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>${pending ? '等待授权…' : ready ? '重新登录' : '登录'}</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-acc-check="${escapeHtml(id)}" ${pending ? 'disabled' : ''}>检查状态 / 刷新模型</button>`}
+        ${methods.map(method => `<button type="button" class="btn btn-secondary btn-xs" data-acc-login="${escapeHtml(id)}" data-login-method="${escapeHtml(method.id)}">${escapeHtml(method.name || method.id)}</button>`).join('')}
         ${DIRECT_API_IMPORT && group.client_id === 'gemini' && id === 'gemini-cli' ? '<button type="button" class="btn btn-ghost btn-xs" data-gemini-key>配置 API Key</button>' : ''}
       </div>
       <div class="seat-action-bar">${(acc.agent_ids || state.agents.filter(a => a.login_account_id === id).map(a => a.id)).map(aid => {
@@ -708,7 +736,8 @@ function renderHubAccounts(body) {
     const prevText = btn.textContent;
     btn.textContent = isLogin ? '启动登录…' : '刷新中…';
     try {
-      const res = isLogin ? await api.accountLogin(accId) : await api.accountCheck(accId);
+      const res = isLogin ? await api.accountLogin(accId, btn.dataset.loginMethod) : await api.accountCheck(accId);
+      if (isLogin) openNativeLoginDialog(res.login_input);
       codexQuotas.delete(res.id || accId);
       await Promise.all([refreshSourcesData(), loadAgentModels()]);
       renderRunnerDots();
@@ -910,7 +939,7 @@ function renderHubAgents(body) {
           <div class="seat-action-bar">
             ${
               loginAccId
-                ? `<button type="button" class="btn ${
+                ? resumeLoginButton(loginAcc) || resumeLoginButton(catalog) || `<button type="button" class="btn ${
                     loginStatus === 'logged_in' || loginStatus === 'configured' ? 'btn-secondary' : 'btn-primary'
                   } btn-xs" data-agent-login="${escapeHtml(a.id)}" ${loginStatus === 'logging_in' ? 'disabled' : ''}>${
                     loginStatus === 'logging_in'
@@ -922,7 +951,7 @@ function renderHubAgents(body) {
                   <button type="button" class="btn btn-ghost btn-xs" data-agent-check="${escapeHtml(a.id)}" ${
                     loginStatus === 'logging_in' ? 'disabled' : ''
                   }>检查状态 / 刷新模型</button>`
-                : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(a.id, catalog) : prov && DIRECT_API_IMPORT
+                : (catalog.can_refresh_models || catalog.login_input) ? localLoginControls(catalog) + localRefreshButton(a.id, catalog) : prov && DIRECT_API_IMPORT
                   ? `<button type="button" class="btn btn-ghost btn-xs" data-edit-agent-prov="${escapeHtml(prov.id)}">配置提供方（${escapeHtml(
                       prov.name,
                     )}）</button>`
@@ -970,6 +999,7 @@ function renderHubAgents(body) {
     btn.textContent = isLogin ? '启动登录…' : '刷新中…';
     try {
       const res = isLogin ? await api.agentLogin(aid, true) : await api.checkAgentCli(aid);
+      if (isLogin) openNativeLoginDialog(res.login_input);
       await Promise.all([refreshSourcesData(), loadAgentModels([aid])]);
       renderRunnerDots();
       renderHub();
@@ -1845,12 +1875,12 @@ export function openAgentModal(existing, prefill = {}) {
           <div style="display:flex;gap:5px;flex-shrink:0">
             ${
               loginAccId
-                ? `<button type="button" class="btn btn-secondary btn-xs" id="ag-login-btn" ${isPending ? 'disabled' : ''}>${
+                ? resumeLoginButton(loginAcc) || resumeLoginButton(currentCatalog) || `<button type="button" class="btn btn-secondary btn-xs" id="ag-login-btn" ${isPending ? 'disabled' : ''}>${
                     isPending ? '等待授权…' : `登录 ${escapeHtml(cName || '客户端')}`
                   }</button>
                   <button type="button" class="btn btn-ghost btn-xs" id="ag-check-btn" ${isPending ? 'disabled' : ''}>刷新模型</button>`
-                : currentCatalog.can_refresh_models
-                  ? (isPi() ? '' : localLoginControls(currentCatalog)) + `<button type="button" class="btn btn-secondary btn-xs" id="ag-acp-models">${currentCatalog.workbuddy_auth ? '验证会话并刷新模型' : '读取模型'}</button>`
+                : currentCatalog.can_refresh_models || currentCatalog.login_input
+                  ? localLoginControls(currentCatalog) + (currentCatalog.can_refresh_models ? `<button type="button" class="btn btn-secondary btn-xs" id="ag-acp-models">${currentCatalog.workbuddy_auth ? '验证会话并刷新模型' : '读取模型'}</button>` : '')
                 : provSel.value && usesProvider()
                   ? `<button type="button" class="btn btn-ghost btn-xs" id="ag-test-prov-btn">${addingPiApi() ? '保存 API 并读取模型' : '刷新模型'}</button>`
                   : ''
@@ -1890,11 +1920,11 @@ export function openAgentModal(existing, prefill = {}) {
             btn.disabled = true;
             try {
               const useAgentApi = isEdit && existing.runner === runnerSel.value && (accSel.value || '') === (src.account_id || '');
-              if (useAgentApi) {
-                if (isLogin) await api.agentLogin(existing.id, true);
-                else await api.checkAgentCli(existing.id);
+              if (isLogin) {
+                const res = useAgentApi ? await api.agentLogin(existing.id, true) : await api.accountLogin(loginAccId);
+                openNativeLoginDialog(res.login_input);
               } else {
-                if (isLogin) await api.accountLogin(loginAccId);
+                if (useAgentApi) await api.checkAgentCli(existing.id);
                 else await api.accountCheck(loginAccId);
               }
               await Promise.all([refreshSourcesData(), loadAgentModels(isEdit ? [existing.id, runnerSel.value] : [runnerSel.value])]);

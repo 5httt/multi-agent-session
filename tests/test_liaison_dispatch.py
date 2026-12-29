@@ -155,10 +155,156 @@ class DispatchTests(FrameworkFixture, unittest.TestCase):
         self.save_approval()
         self.contact("开始", dict(action="start_workflow"))
         self.assertEqual(self.receipts[0]["status"], "waiting_human")
-        self.contact("继续", dict(action="resume_workflow"), dict(action="start_workflow"))
+        self.contact("继续", dict(action="resume_workflow"), dict(action="start_workflow"), dict(action="supplement"))
         self.assertTrue(all("error" in r for r in self.receipts[1:]))
         self.assertEqual(self.api("GET", "/workflow/runs")["runs"][0]["status"], "waiting_human")
         self.assertFalse(self.calls)
+
+    def wait_for_preview(self):
+        self.save()
+        def preview(actor, role, prompt, native, *args, **kwargs):
+            if role == "single":
+                self.calls.append((actor, role, prompt, native))
+                return "已生成样片，可以做整集吗？\n[[ASK_USER]]", native or "preview"
+            return self.run_turn(actor, role, prompt, native, *args, **kwargs)
+
+        self.service.runner = preview
+        flow = self.api("POST", "/workflow/runs", dict(request_id="preview"))
+        url = f"/workflow/runs/{flow['id']}"
+        self.wait(lambda _: self.api("GET", url)["status"] == "waiting_human")
+        return flow, url
+
+    def test_rework_after_workflow_question_resumes_only_the_asking_step(self):
+        self.use_http()
+        ref = self.api("POST", "/attachments?name=script.md", b"reference", content_type="text/markdown")
+        note = self.send("旧分镜第七段", mode="note", attachment_ids=[ref["id"]])["seq"]
+        flow, url = self.wait_for_preview()
+        self.contact("进度如何，先不做", dict(action="get_status"))
+        state = self.receipts[-1]
+        self.assertIn("可以做整集吗", state["workflow_question"]["text"])
+        self.assertIn("resume", state["resume_targets"])
+        self.assertEqual(state["route_targets"], {})
+        self.assertEqual(len(self.calls), 1)
+        file = self.api("POST", "/attachments?name=preview.md", b"changes", content_type="text/markdown")
+        answer = "开场换个例子。只重做样片，确认后再做整集。"
+        cmd = dict(action="supplement", text="根据反馈返工")
+        source = self.contact(answer, cmd, cmd, refs=[note], attachment_ids=[file["id"]])
+        receipt = self.receipts[-2]
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertTrue(self.receipts[-1]["replayed"])
+        self.assertEqual(receipt["entry_id"], flow["current_entry_id"])
+        self.assertEqual(receipt["jobs"][0]["seat"], "gpt")
+        self.assertIn("答复", receipt["summary"])
+        self.wait(lambda _: len(self.calls) == 2 and self.api("GET", url)["status"] == "waiting_human")
+        self.assertEqual(self.calls[1][2].count(answer), 1)
+        self.assertIn("preview.md", self.calls[1][2])
+        self.assertIn("旧分镜第七段", self.calls[1][2])
+        self.assertIn("script.md", self.calls[1][2])
+        with self.service.condition:
+            event = self.service.db.execute("SELECT forwarded_from,refs FROM events WHERE id=?", (receipt["seq"],)).fetchone()
+            self.assertEqual(event[0], source)
+            self.assertEqual(json.loads(event[1]), [note])
+            self.assertEqual(self.service.db.execute("SELECT marker FROM runs WHERE id=?", (receipt["jobs"][0]["id"],)).fetchone()[0],
+                             "workflow_question")
+        self.service.runner = self.run_turn
+        self.contact("这版可以，继续制作", dict(action="resume_workflow", target="resume"))
+        self.assertTrue(self.receipts[-1]["ok"], self.receipts[-1])
+        self.wait(lambda _: self.api("GET", url)["status"] == "completed")
+        self.assertIn("这版可以，继续制作", self.calls[2][2])
+        self.assertEqual([c[1] for c in self.calls], ["single", "single", "single", "review"])
+
+    def test_old_answer_cannot_resume_a_new_question_on_the_same_entry(self):
+        from backend import liaison_dispatch
+
+        flow, url = self.wait_for_preview()
+        def pin():
+            with self.service.condition:
+                db = self.service.db
+                return liaison_dispatch.context(self.service, db, self.service.find(db, self.rid))[1]
+        previous = pin()
+        self.api("POST", url + "/actions", dict(action="resume", request_id="again", entry_id=flow["current_entry_id"]))
+        self.wait(lambda _: len(self.calls) == 2 and self.api("GET", url)["status"] == "waiting_human")
+        self.assertNotEqual(previous, pin())
+        self.assertEqual(len(self.calls), 2)
+
+    def test_old_workflow_question_with_invalid_marker_can_still_be_answered(self):
+        flow, url = self.wait_for_preview()
+        with self.service.tx() as db:
+            db.execute("UPDATE runs SET marker='invalid_result' WHERE workflow_entry_id=?", (flow["current_entry_id"],))
+            db.execute("UPDATE workflow_runs SET error='成员提出问题；用户补充后可重试当前步骤' WHERE id=?", (flow["id"],))
+        self.service.runner = self.run_turn
+        self.contact("请按同一版继续", dict(action="resume_workflow"))
+        self.assertTrue(self.receipts[0].get("answered_seq"), self.receipts)
+        self.wait(lambda _: self.api("GET", url)["status"] == "completed")
+        self.assertIn("请按同一版继续", self.calls[1][2])
+
+    def test_queued_message_cannot_answer_a_question_asked_after_it_was_sent(self):
+        self.save()
+        busy, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def delayed_question(actor, role, prompt, native, *args, **kwargs):
+            if role == "single":
+                busy.set()
+                release.wait(5)
+                return "能发布吗？\n[[ASK_USER]]", native or "waiting"
+            return self.run_turn(actor, role, prompt, native, *args, **kwargs)
+
+        self.service.runner = delayed_question
+        flow = self.api("POST", "/workflow/runs", dict(request_id="delayed-question"))
+        self.assertTrue(busy.wait(3))
+        self.commands.append(dict(action="resume_workflow"))
+        self.send("继续之前的剪辑", task="liaison")
+        release.set()
+        self.wait(lambda _: self.receipts)
+        self.assertIn("停点已变化", self.receipts[0]["error"])
+        self.assertEqual(self.api("GET", f"/workflow/runs/{flow['id']}")["status"], "waiting_human")
+
+    def test_needs_human_can_receive_more_evidence_without_approving_the_review(self):
+        value = graph()
+        value["nodes"][2].update(outputs=["approved", "changes_requested", "needs_human"], pause_outputs=["needs_human"])
+        value["edges"].append(dict(id="wait", source="review", target=None, outcome="needs_human"))
+        self.save(value)
+        def held(actor, role, prompt, native, *args, **kwargs):
+            if role == "review":
+                self.calls.append((actor, role, prompt, native))
+                return '缺少证据\n[[WORKFLOW_RESULT {"outcome":"needs_human","reason":"请补充结果"}]]', native or "critic"
+            return self.run_turn(actor, role, prompt, native, *args, **kwargs)
+        self.service.runner = held
+        flow = self.api("POST", "/workflow/runs", dict(request_id="hold-review"))
+        url = f"/workflow/runs/{flow['id']}"
+        self.wait(lambda _: self.api("GET", url)["status"] == "waiting_human")
+        self.contact("请复核新版证据", dict(action="get_status"), dict(action="resume_workflow"))
+        self.assertEqual(set(self.receipts[0]["route_targets"]), {"c", "d"}, self.receipts)
+        self.assertTrue(self.receipts[1]["ok"], self.receipts)
+        self.wait(lambda _: self.api("GET", url)["status"] == "waiting_human")
+        self.assertEqual([c[1] for c in self.calls], ["single", "review", "review"])
+        self.assertIn("请复核新版证据", self.calls[2][2])
+
+    def test_contact_returns_classic_rejection_to_writer_then_review(self):
+        rejected = False
+        def runner(actor, role, prompt, native, *args, **kwargs):
+            nonlocal rejected
+            if role == "review":
+                if not rejected:
+                    rejected = True
+                    return "缺回归验证\n[[CHANGES_REQUESTED]]", native or "critic"
+                return super(DispatchTests, self).run_turn(actor, role, prompt, native, *args, **kwargs)
+            return self.run_turn(actor, role, prompt, native, *args, **kwargs)
+        self.service.runner = runner
+        self.api("PATCH", "/discussion", dict(manual_approval=True, max_rounds=1,
+                                            steps=[dict(role="backend", seat="gpt"), dict(role="review", seat="claude")]))
+        self.send("实现接口")
+        self.wait(lambda s: s["room"]["phase"] == "awaiting_approval")
+        self.api("POST", "/proposals/1/approve", dict(scope="backend"))
+        self.wait(lambda s: s["room"]["phase"] == "paused")
+        self.contact("按审查意见补齐空输入用例", dict(action="get_status"),
+                     dict(action="resume_workflow", target="write", text="请返工"))
+        self.assertIn("write", self.receipts[0]["resume_targets"])
+        self.assertTrue(self.receipts[1]["ok"], self.receipts)
+        self.wait(lambda s: s["room"]["phase"] == "done")
+        self.assertEqual([c[1] for c in self.calls[-2:]], ["backend", "review"])
+        self.assertIn("补齐空输入用例", self.calls[-2][2])
 
     def test_cancelled_flow_in_paused_room_can_only_start_a_new_run(self):
         self.save_approval()

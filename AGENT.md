@@ -32,6 +32,7 @@
 | 运行器与模型发现、账号、Antigravity、本地 Agent 和 HTTP 提供方 | [runner_catalog.py](backend/agents/runner_catalog.py)、[agent_sources.py](backend/agents/agent_sources.py)、[antigravity.py](backend/agents/antigravity.py)、[local_agents.py](backend/agents/local_agents.py)、[model_providers.py](backend/agents/model_providers.py) |
 | 聊天页、Agent 中心、成员检查器、代码视图 | [app.js](web/js/app.js)、[hub.js](web/js/hub.js)、[inspector.js](web/js/inspector.js)、[code_view.js](web/js/code_view.js) |
 | 启动与客户端检查 | [room_app.py](backend/room_app.py) 处理端口复用，[workbench.py](backend/workbench.py) 按客户端后台检查。缓存只保存模型目录和版本等元数据。登录与额度以客户端本次检测为准。见 [启动检查](tests/test_startup.py)。 |
+| 登录交互 | [login_session.py](backend/agents/login_session.py) 按账号和尝试编号管理授权提示，[login_terminal.py](backend/agents/login_terminal.py) 提供终端与协议管道，[login_dialog.js](web/js/login_dialog.js) 按状态显示操作。新增登录方式优先读取 ACP 声明，内置命令在 [runner_catalog.py](backend/agents/runner_catalog.py) 注册。见 [客户端登录回归](tests/test_login_clients.py)。 |
 | 侧栏汇总、群聊分页与断线恢复 | [workbench.py](backend/workbench.py) 提供侧栏，[framework.py](backend/framework.py) 组装群聊视图。向前翻页用 `before`，增量读取和 SSE 用服务端返回的 `cursor`。已结束的工具记录按派发 ID 展开，首屏最后一个可见事件的编号可能小于游标。见 [增量合并](web/js/chat_sync.js) 和 [群聊测试](tests/test_chat_view.py)。 |
 | 群内查找与编辑状态 | [timeline_nav.js](web/js/timeline_nav.js) 在当前公开时间线查找，按群和浏览器标签页保存阅读锚点。[app.js](web/js/app.js) 管理输入和拍板草稿，[inspector.js](web/js/inspector.js) 管理席位及流程设置，[workflow_canvas.js](web/js/workflow_canvas.js) 隔离各群的画布修改和迟到响应。 |
 
@@ -61,9 +62,13 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 对接问答用 `liaison_question` 和 `liaison_reply` 标记，不消耗全群补充。忙碌时，原生进程的读循环负责发送插话。Codex、Pi、DeepSeek Harness、Antigravity 和 Claude Code 分别按原生协议核对回执。不可用时复用原席位队列与会话绑定。明确拒绝后才允许回退重排，发送中断且未确认时不自动重发。进度条只展示公开活动，额外返回的对接答复不参与原任务的工作流选线。
 
+普通点名沿用 `user_command`。每个目标席位单独判断能否插入正在运行的非私聊任务。`LiveTurn` 在传输前将 `mention_pending` 改为 `mention_sending`，随后记录接收或未确认回执。只有客户端明确拒绝或未取走的消息可回退到同席位定向队列。独立的 `mention_reply` 不参加选线。私聊、单次参数覆盖、定向写入和审查沿用各自路径。回归见 [点名插话测试](tests/test_live_mentions.py)。
+
 对接人直改使用本群的 `liaison_edit_seat`，默认关闭，不写入新群默认值。发送和出队都校验当前席位，只有独立的对接 `direct` 请求能取得直改提示，保留原生权限、项目公约和会话。直改与同项目写入和审查互斥。按文件快照报告路径，有变更后同一问题不能再派发。项目快照排除 `.data/*.lock` 运行锁，其他不可读文件应报告项目相对路径。见 [快照回归](tests/test_project_paths.py) 和 [对接人回归](tests/test_liaison.py)。
 
-用户委托对接人调度独立于成员主动协作开关。模型通过末行 `[[COORDINATE …]]` 选择 `get_status`、`list_tasks`、`start_workflow`、`resume_workflow`、`supplement`、`assign_task`、`request_review` 或 `send_message`。普通对话不触发派发，禁止按自然语言关键词猜测操作。复核当前席位、原始问题、插话确认、工作流和草稿版本。任务和 `liaison_dispatch` 回执同事务保存，每个问题只允许一次成功调度。保留人工决策和写入保护。见 [调度回归](tests/test_liaison_dispatch.py)。
+用户委托对接人调度独立于成员主动协作开关。模型通过末行 `[[COORDINATE …]]` 选择 `get_status`、`list_tasks`、`start_workflow`、`resume_workflow`、`supplement`、`answer_question`、`select_route`、`assign_task`、`request_review` 或 `send_message`。普通对话不触发派发，禁止按自然语言关键词猜测操作。复核当前席位、原始问题、插话确认、工作流和草稿版本。任务和 `liaison_dispatch` 回执同事务保存，每个问题只允许一次成功调度。见 [调度回归](tests/test_liaison_dispatch.py)。
+
+画布中允许的 `[[ASK_USER]]` 标记为 `workflow_question`，兼容旧记录。对接人用 `resume_workflow` 恢复提问步骤，旧的 `supplement` 在该停点也按答复投递。普通公开提问走 [代答](backend/liaison_answers.py)，`question_id` 绑定用户原话，`target` 绑定待回答的问题。代选必须有用户明确决定，`target` 只能取冻结步骤已有的连线 ID。沿用人工操作的上限、写入和合并检查，禁止代办原生权限、私聊和分支选择。见 [公开提问](tests/test_liaison_answers.py) 和 [返工选线](tests/test_liaison_routes.py)。
 
 画布「仅本次运行」在启动请求中传入 `graph` 和基准 `revision`。校验后只冻结本次快照，运行版本记为 0，接口返回 `temporary=true`。本群默认版本从 1 开始。临时运行暂停时不自动采用本群默认图，重新开始沿用快照。显式应用本群版本时仍检查当前步骤、版本与工作树。见 [运行快照回归](tests/test_workflow_apply.py)。
 
@@ -73,7 +78,9 @@ DeepSeek Harness 按 `custom_cli/dsh` 接入。[安装扫描](backend/agents/ins
 
 工作流运行中只提供暂停。暂停或交付后，群聊输入框按 `stage_actions.continuations` 的首项接续，通常是最后实际执行的步骤。用户可以改选「直接改代码」。沿用消息接口，传入当前选项的 `continuation` 或原有的 `resume_task_id`。服务端在同一事务里校验停点、保存消息、派发任务。停点已变返回 409，人工确认和人工选线不自动推进。暂停或结束后点「重新开始」会从原图首块执行，保留群工作流编号和历史。启动、账号和测试步骤见[使用指南](GUIDE.md)。
 
-「智能接续」由 `backend/workflow_followup.py` 给本群对接人派发一次选块任务。候选只含运行快照里实际完成的业务块。提交时复核运行、停点、版本、对接人、唯一入口和理由，确认后在一个事务里发布理由并接续。失败或停止保留原交付，禁止关键词兜底或暗中重发。手动接续当前块或指定块直接执行。文件预览宽度只保存在浏览器本地。
+「智能接续」由 `backend/workflow_followup.py` 给本群对接人派发一次选块任务。每次派发独立收取选择，取消的回执不可复用。候选只含运行快照里实际完成的业务块。若只收到文字说明，可在同一原生会话公开请求补交一次入口和理由，不重发任务正文。提交时复核运行、停点、版本、对接人、唯一入口和理由，确认后在一个事务里发布理由并接续。失败或停止保留原交付，禁止关键词兜底或暗中重发。手动接续当前块或指定块直接执行。文件预览宽度只保存在浏览器本地。
+
+基础串行流程的后端交接清单由 [review_files.py](backend/projects/review_files.py) 排除 Git 明确忽略且未跟踪的运行日志和带版本号的 Python 虚拟环境。若差异仅限未跟踪的既有测试报告，原审查会话可复核一次，复核通过且最终摘要一致才更新保护版本。不要扩大到忽略整个项目快照或跳过画布终审。
 
 修改画布编排、工作流与步骤库、原生确认或工作流恢复时，先核对 [workflows.py](backend/workflows.py) 中的状态和接口。已保存工作流、群聊草稿和运行快照分别管理。修改或删除库定义不改变已启动运行。新工作流与原群聊阶段接口分离，启动时锁定整图、模块和 Agent 配置，同一群始终使用一个工作流编号。结束再开始会保存新的运行记录，重连沿用当前步骤和席位的原生会话。文件、终端和联网权限由每个原生 Agent 管理。原生确认在发起派发的频道应答，私聊可见范围和资料库授权由工作台管理。
 

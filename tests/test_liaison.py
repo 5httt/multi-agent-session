@@ -474,18 +474,28 @@ emit(type='result', subtype='success', result='original complete')
         self.assertEqual(json.dumps(requests[-1]).count("progress-marker"), 1)
         self.assertTrue(any("answer-2" in e["text"] and e["kind"] == "message" for e in snap["events"]))
 
-    def steer(self, outcome):
+    def steer(self, outcome, *, mention=False):
         command = [sys.executable, "-u", "-X", "utf8", "-c", APP_SERVER, outcome]
         self.enterContext(patch.object(drivers, "_native_command", return_value=(command, os.environ.copy())))
         self.service.runner = drivers.run_agent
-        self.api("POST", "/coordination", dict(action="liaison", seat="gpt"))
+        self.api("POST", "/coordination", dict(action="liaison", seat="gemini" if mention else "gpt"))
         self.send("running-job", targets=["gpt"])
         self.wait(lambda s: any(e["text"] == "READY" for e in s["events"]))
-        request = dict(task="liaison", text="check-now", client_request_id="ask-once")
+        request = dict(text="@gpt check-now" if mention else "check-now", client_request_id="ask-once")
+        if not mention:
+            request["task"] = "liaison"
         seq = self.api("POST", "/messages", request)["seq"]
         self.assertEqual(seq, self.api("POST", "/messages", request)["seq"])
         snap = self.wait(lambda s: all(r["status"] == "completed" for r in s["runs"]))
         return seq, snap
+
+    def test_mention_steers_codex_before_turn_finishes(self):
+        seq, snap = self.steer("accept", mention=True)
+        self.assertEqual(len(snap["runs"]), 1)
+        self.assertEqual([(e["refs"], e["run_id"]) for e in snap["events"] if e["event_type"] == "mention_accepted"],
+                         [([seq], snap["runs"][0]["id"])])
+        self.assertFalse(any(e["event_type"] == "liaison_accepted" for e in snap["events"]))
+        self.assertTrue(any(e["text"] == "READY OK" for e in snap["events"]))
 
     def test_steer_in_place_with_ack_does_not_spawn_another_run(self):
         seq, snap = self.steer("accept")

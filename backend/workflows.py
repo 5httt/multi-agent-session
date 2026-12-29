@@ -631,7 +631,7 @@ class Workflows:
         run["entries"] = []
         run["available_routes"] = []
         by_node, by_entry, parallel, outgoing = {}, {}, {}, {}
-        can_restore = workflow_merge.can_restore_run(db, run)
+        can_restore = None
         for edge in snapshot["graph"]["edges"]:
             outgoing.setdefault(edge["source"], []).append(edge)
         for record in db.execute("SELECT * FROM workflow_entries WHERE workflow_run_id=? ORDER BY id", (wid,)):
@@ -679,6 +679,8 @@ class Workflows:
                     if review.get("deadline_ms"):
                         review["server_ms"] = time.time_ns() // 1_000_000
                     if review["state"] == "published":
+                        if can_restore is None:
+                            can_restore = workflow_merge.can_restore_run(db, run)
                         review["can_restore"] = bool(can_restore and not archived and review.get("key"))
                     if review.get("key") and review["state"] in ("reviewing", "decision", "error"):
                         staging = worktree_runs.worktree_path(self.s.root, rid, review["key"])
@@ -1652,15 +1654,16 @@ class Workflows:
             self.event(db, task["room_id"], "本步骤未检测到文件变更，请结合正文验收。", run_id=task["id"])
         try:
             if reply.strip().endswith("[[ASK_USER]]") and snap["agents"][node["id"]][task["participant_id"]]["options"].get("ask_user"):
-                raise NodeError("question", "成员提出问题；用户补充后可重试当前步骤")
+                raise NodeError("question", "成员提出问题，可通过对接人答复并继续当前步骤")
             value = result(reply, node, entry)
         except ValueError as exc:
             reason = str(exc) if isinstance(exc, NodeError) else str(exc) + "，已纠偏一次"
             if parallel:
                 self.failed(db, task, reason, "failed")
             else:
-                db.execute("UPDATE runs SET status='succeeded',marker='invalid_result',"
-                           "params=json_remove(params,'$._discussion_native') WHERE id=?", (task["id"],))
+                marker = "workflow_question" if isinstance(exc, NodeError) and exc.code == "question" else "invalid_result"
+                db.execute("UPDATE runs SET status='succeeded',marker=?,"
+                           "params=json_remove(params,'$._discussion_native') WHERE id=?", (marker, task["id"]))
                 suffix = "，请重试当前席位" if node["_collect"] or node["_reviewing"] else "，请选择出口"
                 self.wait_human(db, entry["id"], reason if isinstance(exc, NodeError) else reason + suffix)
             return

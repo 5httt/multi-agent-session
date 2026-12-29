@@ -30,6 +30,139 @@ def workbuddy_launcher(root):
 
 
 class SourceTests(FrameworkFixture, unittest.TestCase):
+    def _login_channel(self, attempt):
+        browser = workbench_browser(self.server)
+
+        def channel(data=None):
+            req = Request(self.host + "/api/login-attempts/" + attempt,
+                          data=json.dumps(data).encode() if data else None, headers={"Content-Type": "application/json"})
+            with browser.open(req, timeout=3) as response:
+                self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+                return json.load(response)
+        return channel
+
+    def _until_login(self, read, condition):
+        for _ in range(100):
+            value = read()
+            if condition(value):
+                return value
+            time.sleep(.03)
+        self.fail("login state did not change in time")
+
+    def test_antigravity_browser_code_reaches_only_the_originating_terminal(self):
+        wb = self.service.workbench
+        wb._save_connection("account", dict(wb.catalog["gemini"], login="needs_login", models={},
+                                            model_source="antigravity", cli_status="unchecked", cli_detail=""))
+        route = "/api/accounts/google-quota/login"
+        page = "https://accounts.google.com/o/oauth2/v2/auth?state=mock-login-state"
+        script = f"""
+import sys
+from pathlib import Path
+if sys.argv[1:] == ['login', '--status']:
+    sys.exit(0 if Path({str(self.root / 'accepted')!r}).exists() else 1)
+assert sys.argv[1:] == ['login', '--no-browser']
+assert sys.stdin.isatty()
+print('{page}', file=sys.stderr)
+print('Paste authorization code: ', file=sys.stderr, end='', flush=True)
+assert input() == '4/mock-only+code'
+Path({str(self.root / 'accepted')!r}).touch()
+print('secret-echo-should-never-leave-process')
+"""
+        self.enterContext(patch("backend.agents.antigravity.launcher", return_value=[sys.executable, "-c", script]))
+        quota = self.enterContext(patch("backend.agents.antigravity.quota", return_value=("needs_login", "unchecked", "")))
+        self.enterContext(patch("backend.agents.antigravity.model_catalog", return_value=({"fake": {}}, "fake")))
+        start = self.request("POST", "/api/agents/gemini/login", {})
+        attempt = start["login_input"]["attempt_id"]
+        channel = self._login_channel(attempt)
+        self.assertEqual(self.request("POST", route, {})["login_input"]["attempt_id"], attempt)
+        waiting = self._until_login(channel, lambda data: data["status"] == "waiting")
+        self.assertEqual(waiting["login_url"], page)
+        with self.assertRaises(HTTPError) as err:
+            self.request("GET", "/api/login-attempts/" + attempt)
+        self.assertEqual(err.exception.code, 403)
+        err.exception.close()
+        accounts = self.request("GET", "/api/accounts")["accounts"]
+        self.assertNotIn("mock-login-state", str(accounts))
+        self.assertEqual(next(a for a in accounts if a["id"] == "google-quota")["login_input"],
+                         {"attempt_id": attempt, "status": "waiting", "label": "Antigravity"})
+        for code in ["bad\ncommand", page, "x" * 4097]:
+            with self.assertRaises(HTTPError) as err:
+                channel(dict(code=code))
+            self.assertEqual(err.exception.code, 400)
+            self.assertNotIn(code, err.exception.read().decode())
+            err.exception.close()
+        quota.return_value = "unknown", "unknown", "还未取得额度"
+        submit = dict(code="4/mock-only+code")
+        self.assertEqual(channel(submit), {"status": "submitted"})
+        with self.assertRaises(HTTPError) as err:
+            channel(submit)
+        self.assertEqual(err.exception.code, 409)
+        err.exception.close()
+        result = self._until_login(lambda: self.request("GET", "/api/agents/gemini/login"),
+                                   lambda data: not data["login_pending"])
+        self.assertTrue((self.root / "accepted").exists())
+        self.assertEqual(result["login"], "logged_in")
+        self.assertIsNone(result["login_error"])
+        self.assertEqual(channel(), {"status": "idle"})
+        self.assertNotIn("mock-only", str(self.request("GET", "/api/accounts")))
+
+    def test_inactive_antigravity_account_legacy_prompt_cancel_and_retry(self):
+        script = """
+import sys
+if sys.argv[1:] == ['login', '--no-browser']:
+    sys.exit('unknown command "login"')
+assert sys.argv[1:] == ['acp', '--login']
+print('https://accounts.google.com.example.invalid/auth?state=ignore')
+print('https://accounts.google.com@other.invalid/ignore')
+print('Enter the \\x1b[32mauthorization code\\x1b[0m: ', end='', flush=True)
+assert input() == 'mock-2'
+"""
+        self.enterContext(patch("backend.agents.antigravity.launcher", return_value=[sys.executable, "-c", script]))
+        check = self.enterContext(patch.object(agent_sources.subprocess, "run",
+            return_value=agent_sources.subprocess.CompletedProcess([], 0, '{"status":"logged_in","models":{"mock":{}}}')))
+        sources = self.service.framework.sources
+        route = "/api/accounts/google-quota/login"
+        self.assertNotEqual("google-quota", self.service.workbench.default_account_id("gemini"))
+        with self.service.tx() as db:
+            db.execute("UPDATE auth_accounts SET status='logged_in',models=? WHERE id='google-quota'",
+                       (json.dumps({"previous": {}}),))
+        old = self.request("POST", route, {})["login_input"]["attempt_id"]
+        channel = self._login_channel(old)
+        worker = sources.logins["google-quota"]
+        waiting = self._until_login(channel, lambda data: data["status"] == "waiting")
+        self.assertIsNone(waiting["login_url"])
+        self.assertEqual(channel(dict(cancel=True)), {"status": "cancelling"})
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(channel(), {"status": "idle"})
+        check.assert_not_called()
+        self.assertEqual(sources.one("auth_accounts", "google-quota")["models"], {"previous": {}})
+        new = self.request("POST", route, {})["login_input"]["attempt_id"]
+        worker = sources.logins["google-quota"]
+        self.assertNotEqual(new, old)
+        channel = self._login_channel(new)
+        self._until_login(channel, lambda data: data["status"] == "waiting")
+        with self.assertRaises(HTTPError) as err:
+            self._login_channel(old)(dict(code="stale"))
+        self.assertEqual(err.exception.code, 409)
+        err.exception.close()
+        self.assertEqual(channel(dict(code="mock-2")), {"status": "submitted"})
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(check.call_args.args[0][-1], "check")
+        self.assertEqual(sources.one("auth_accounts", "google-quota")["models"], {"mock": {}})
+
+    def test_antigravity_timeout_closes_input_without_replaying_login(self):
+        with patch("backend.agents.antigravity.launcher", return_value=[sys.executable, "-c", "import time; time.sleep(10)"]), \
+             patch("backend.agents.runner_catalog.LOGIN_TIMEOUT", .2):
+            login = self.request("POST", "/api/accounts/google-quota/login", {})["login_input"]
+            channel = self._login_channel(login["attempt_id"])
+            self._until_login(channel, lambda d: d["status"] == "idle")
+            with self.assertRaises(HTTPError) as err:
+                channel({"code": "too-late"})
+            self.assertEqual(err.exception.code, 409)
+            err.exception.close()
+
     def test_accounts_are_addressable_by_their_client_in_the_registered_directory(self):
         isolated = self.request("POST", "/api/accounts", {"runner":"gpt","label":"Team"})
         for mode in ("gemini_cli", "account"):
@@ -60,6 +193,7 @@ class SourceTests(FrameworkFixture, unittest.TestCase):
         with patch.object(agent_sources.installations, "authenticate") as login, self.assertRaises(HTTPError) as err:
             self.request("POST", url + "/login", {})
         self.assertEqual(err.exception.code, 409)
+        err.exception.close()
         login.assert_not_called()
         p = self.request("POST", "/api/providers", dict(name="Chosen", protocol="openai_compatible", base_url=self.url))
         with self.service.tx() as db:
@@ -299,6 +433,7 @@ for line in sys.stdin:
             self.assertEqual(self.request("POST", url + "/models/refresh", {})["login_status"], expected)
 
     def test_switch_waits_for_pending_client_login(self):
+        self.enterContext(patch("backend.agents.runner_catalog.run_login"))
         sources = self.service.framework.sources
         started, finish = threading.Event(), threading.Event()
         models = {"agy-model": {}}
@@ -319,6 +454,7 @@ for line in sys.stdin:
                 with self.assertRaises(HTTPError) as err:
                     self.request("POST", "/api/agents/gemini/connection", {"mode": "account"})
                 self.assertEqual(err.exception.code, 409)
+                err.exception.close()
                 accounts = self.request("GET", "/api/accounts")["accounts"]
                 self.assertEqual(next(a for a in accounts if a["id"] == "google-quota")["status"], "logging_in")
             finally:
@@ -398,6 +534,7 @@ for line in sys.stdin:
         with patch.object(self.service.workbench, "login", side_effect=AssertionError("started native login")), self.assertRaises(HTTPError) as err:
             self.request("POST", f"/api/agents/{agent['id']}/login", {})
         self.assertEqual(err.exception.code, 409)
+        err.exception.close()
         self.request("PATCH", self.base + "/participants/gpt", {"overrides": source})
         seat = self.request("GET", self.base + "/participants/gpt/models")
         self.assertEqual((seat["provider_id"], seat["model_options"]), (provider["id"], catalog["model_options"]))

@@ -104,4 +104,11 @@ module.exports = async function verifyMotion(page) {
   assert.deepEqual(await animation('error'),['flash']);
   await page.waitForFunction(()=>!document.querySelector('#code-workspace [data-activity]').getAnimations().length);
   assert.deepEqual(await animation('refresh'),[]);
+  // Exercise a finished animation before the JS elapsed-time guard expires.
+  await page.evaluate(async () => {
+    await window.replay('pause');
+    await window.replay('error');
+    document.querySelector('#code-workspace [data-activity]').getAnimations()[0].finish();
+  });
+  assert.deepEqual(await animation('refresh'),[]);
 };

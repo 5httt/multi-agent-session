@@ -9,9 +9,9 @@ import tempfile
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from backend.agents import cli_paths
+from backend.agents.login_session import browser_url
 from backend.workbench import ApiError
 
 BUNDLED_WORKBUDDY = Path("resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs")
@@ -529,43 +529,25 @@ def acp_catalog(name, command, *, methods_only=False, cancel=None, workbuddy_met
             return dict(details, **acp_model_catalog(info))
 
 
-def terminal_login(command, cwd, env, cancel):
-    from backend.agents import drivers
-
-    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) | drivers.SUSPENDED
-    with subprocess.Popen(command, cwd=cwd, env=env, creationflags=flags, start_new_session=os.name != "nt") as proc:
-        with drivers._process_tree(proc, suspended=bool(drivers.SUSPENDED)):
-            while proc.poll() is None:
-                if cancel.wait(.2):
-                    raise RuntimeError("登录已取消")
-            if proc.returncode:
-                raise RuntimeError(f"登录终端已退出（{proc.returncode}）")
+def terminal_login(command, cwd, env, interaction):
+    if not interaction:
+        raise ValueError("登录方式已变为终端，请重新读取客户端配置")
+    interaction.run(command, cwd, env, menu_enabled=True)
 
 
 def browser_login_url(message):
     if message.get("method") != "_codebuddy.ai/authUrl" or not isinstance(message.get("params"), dict):
         return None
-    url = message["params"].get("authUrl")
-    if not isinstance(url, str) or len(url) > 8192 or re.search(r"[\x00-\x20\x7f\\]", url):
-        return None
-    try:
-        parts = urlsplit(url)
-        if not parts.hostname or parts.username is not None or parts.password is not None:
-            return None
-        if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")):
-            return url
-    except ValueError:
-        pass
-    return None
+    return browser_url(message["params"].get("authUrl"))
 
 
-def authenticate(agent, method_id, cancel, on_url):
+def authenticate(agent, method_id, cancel, on_url, *, interaction=None):
     driver = catalog_driver(agent)
     command = agent["source_config"]["command"]
     with tempfile.TemporaryDirectory(prefix="workbench-login-") as tmp:
         if driver != "acp":
             args = ["auth", "login"] if driver == "opencode" else ["--no-session"]
-            terminal_login([*command, *args], tmp, None, cancel)
+            terminal_login([*command, *args], tmp, None, interaction)
             return
         with acp_probe(agent["name"], command, Path(tmp), 360, cancel) as (client, info):
             method = next((m for m in info.get("authMethods", []) if m.get("id") == method_id), None)
@@ -576,7 +558,25 @@ def authenticate(agent, method_id, cancel, on_url):
                     if url := browser_login_url(message):
                         on_url(url)
 
-                client.call("authenticate", {"methodId": method_id}, event=track_link)
+                result = client.call("authenticate", {"methodId": method_id}, event=track_link)
+                # Some clients return the browser challenge instead of sending a notification.
+                if isinstance(result, dict) and result.get("authenticated") is not True:
+                    if result.get("authUrl"):
+                        url = browser_url(result["authUrl"])
+                        if not url:
+                            raise ValueError("客户端返回的授权地址无效")
+                        on_url(url)
+                        auth = (info.get("agentCapabilities") or {}).get("auth") or {}
+                        for _ in range(180):
+                            if cancel.wait(2):
+                                raise InterruptedError()
+                            if isinstance(auth.get("status"), dict):
+                                status = client.call("auth/status", {})
+                                if isinstance(status, dict) and status.get("state") == "authenticated":
+                                    return
+                        raise RuntimeError("等待浏览器授权超时，请重新登录")
+                    if result.get("authenticated") is False:
+                        raise ValueError("客户端未完成授权")
                 return
             if method.get("type") != "terminal":
                 raise ValueError("客户端未提供可用的登录流程")
@@ -587,4 +587,4 @@ def authenticate(agent, method_id, cancel, on_url):
             if os.name == "nt" and command[0].lower().endswith((".cmd", ".bat")) and any(
                     not re.fullmatch(r"[\w./:@=+-]+", a) for a in args):
                 raise ValueError("该登录参数需要直接绑定可执行文件")
-            terminal_login([*command, *args], tmp, {**os.environ, **env}, cancel)
+            terminal_login([*command, *args], tmp, {**os.environ, **env}, interaction)

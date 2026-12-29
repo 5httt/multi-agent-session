@@ -43,11 +43,38 @@ def walk_project(start, data_root, *, snapshot=False):
         pending.extend((base / name, prefix + name + "/") for name in reversed(dirs))
 
 
+def _windows_snapshot_opener(path, flags):
+    try:
+        return os.open(path, flags)
+    except PermissionError:
+        # The CRT denies delete sharing. A live NamedTemporaryFile already holds
+        # delete access, even when its owner permits other processes to read it.
+        import _winapi
+        import msvcrt
+        share = 1 | 2 | 4  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, share, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            return msvcrt.open_osfhandle(handle, flags)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+
+
 def file_state(cwd, data_root):
+    try:
+        return _file_state(cwd, data_root)
+    except FileNotFoundError:
+        # A file or directory disappeared after scandir. Rebuild once from disk
+        # so real deletions remain visible and no partial snapshot is returned.
+        return _file_state(cwd, data_root)
+
+
+def _file_state(cwd, data_root):
     # Reuse one buffer, but always hash the bytes. Review must catch edits even
     # when a program has restored both the old file length and timestamp.
     files = {}
     buffer = memoryview(bytearray(256 * 1024))
+    opener = _windows_snapshot_opener if os.name == "nt" else None
     for prefix, _, entries in walk_project(resolved_folder(cwd), data_root, snapshot=True):
         for item in entries:
             # Runtime mutexes can be byte-locked for the application's whole lifetime.
@@ -57,7 +84,7 @@ def file_state(cwd, data_root):
             relative = prefix + item.name
             digest = hashlib.sha256()
             try:
-                with open(item.path, "rb", buffering=0) as stream:
+                with open(item.path, "rb", buffering=0, opener=opener) as stream:
                     while size := stream.readinto(buffer):
                         digest.update(buffer[:size])
             except PermissionError as exc:

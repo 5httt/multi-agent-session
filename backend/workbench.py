@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from backend import workflow_status
 from backend.agents import antigravity, drivers, runner_catalog
+from backend.agents.login_session import LoginSessions
 from backend.paths import WORKSPACES, portable_name, resolved_folder, same_folder
 from backend.projects import chat_index, project_sync
 from backend.projects.folder_picker import choose_directory
@@ -132,6 +133,7 @@ class Workbench:
         self.folder_dialog = threading.Lock()
         self.login_locks = {actor: threading.RLock() for actor in chat_index.ACTORS}
         self.login_attempts = {}
+        self.login_sessions = LoginSessions(service.stop)
         self.gemini_check = None
         self.gemini_account_stamp = None
         saved = self.db.execute("SELECT mode FROM runner_connections WHERE runner='gemini'").fetchone()
@@ -1030,6 +1032,7 @@ class Workbench:
         pending = attempt in ACTIVE_LOGINS
         client = "antigravity" if actor == "gemini" and self.gemini_mode == "account" else actor
         return dict(client_id=client, client_name=runner_catalog.CLIENT_NAMES[client],
+                    **self.login_sessions.fields(("account", self.default_account_id(actor))),
                     login_account_id=self.default_account_id(actor),
                     login_pending=pending, reauth_pending=attempt == "reauthorizing",
                     login_error=None if pending else attempt, cli_status=access, cli_detail=detail,
@@ -1075,7 +1078,7 @@ class Workbench:
                 self.gemini_check = None
             self.gemini_account_stamp = stamp
 
-    def _login_status(self, actor, refresh=False):
+    def _login_status(self, actor, refresh=False, completed_login=None):
         if actor != "gemini" or self.gemini_mode != "account":
             status = runner_catalog.login_status(actor)
             if actor == "gemini" and self.gemini_mode == "api_key" and status != "missing":
@@ -1088,27 +1091,37 @@ class Workbench:
         if not refresh and time.monotonic() - self.quota_checked < ttl:
             return self.catalog[actor]["login"]
         status, access, detail = antigravity.quota()
+        if status == "unknown" and completed_login and completed_login.confirmed():
+            status = "logged_in"
         with self.service.condition:
             self.quota_checked = time.monotonic()
             current = self.catalog[actor]
-            if access == "unknown" and (current["cli_status"] == "blocked" or current["login"] == "needs_login"):
+            if access == "unknown" and (current["cli_status"] == "blocked"
+                                        or current["login"] == "needs_login" and not completed_login):
                 return current["login"]
             self.catalog[actor] = dict(current, cli_status=access, cli_detail=detail)
         return status
 
-    def _finish_login(self, actor, was_ready):
+    def _finish_login(self, actor, was_ready, interactive, method_id):
         error = None
+        account_id = self.default_account_id(actor)
         try:
-            if actor == "gemini" and self.gemini_mode == "account":
-                runner_catalog.run_login(actor, account=True)
-            else:
-                runner_catalog.run_login(actor)
+            runner_catalog.run_login(actor, account=account_id == "google-quota",
+                                     interaction=interactive, method_id=method_id)
         except Exception as exc:
             error = runner_catalog.login_failure(exc)
+        finally:
+            self.login_sessions.finish(("account", account_id), interactive)
         with self.login_locks[actor]:
-            status = self._login_status(actor, refresh=True)
+            if self.service.stop.is_set():
+                return
+            status = self._login_status(actor, refresh=True, completed_login=interactive if not error else None)
+            if status == "unknown" and not error:
+                error = "授权流程已结束，账号状态暂时无法确认，请稍后刷新模型。"
             catalog = self._login_catalog(actor, status, refresh=was_ready and not error)
             with self.service.condition:
+                if self.service.stop.is_set():
+                    return
                 self._record_login(actor, status, catalog)
                 if status in runner_catalog.READY_LOGINS:
                     self.login_attempts[actor] = error + "原账号仍可用。" if error and was_ready else None
@@ -1122,11 +1135,14 @@ class Workbench:
         return dict(runner=actor, login=current["login"], installed=current["installed"],
                     catalog_pending=bool(current.get("catalog_pending")), **self._login_fields(actor))
 
-    def login(self, actor, *, start=False, check_cli=False, account_id=None, for_turn=False):
+    def login(self, actor, *, start=False, check_cli=False, account_id=None, for_turn=False, method_id=None):
         with self.login_locks[actor]:
             if account_id is not None and account_id != self.default_account_id(actor):
                 return None
             with self.service.condition:
+                if (actor == "gemini" and self.gemini_mode == "account"
+                        and self.login_attempts.get(actor) in ACTIVE_LOGINS):
+                    return self._login_snapshot(actor)
                 if not start and self.catalog[actor].get("catalog_pending"):
                     # Reading the hub is immediate. An explicit check or a turn shares
                     # only its own client's probe, never the slowest client's.
@@ -1152,7 +1168,9 @@ class Workbench:
                     self.login_attempts[actor] = "reauthorizing" if was_ready else "pending"
                     if actor == "gemini":
                         self.gemini_check = None
-                    threading.Thread(target=self._finish_login, args=(actor, was_ready),
+                    client = self._login_fields(actor)["client_name"]
+                    interactive = self.login_sessions.begin(("account", self.default_account_id(actor)), client)
+                    threading.Thread(target=self._finish_login, args=(actor, was_ready, interactive, method_id),
                                      daemon=True).start()
                 elif (previous != status and status in runner_catalog.READY_LOGINS
                       and self.login_attempts.get(actor) not in ACTIVE_LOGINS):

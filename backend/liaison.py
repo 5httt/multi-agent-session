@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 from backend import coordination, liaison_dispatch, media
 from backend.projects import file_library
+from backend.room_context import excerpt
 from backend.workbench import ApiError
 
 
@@ -114,6 +115,49 @@ def question(service, db, room, run, seq, text):
             + "\n" + briefing(db, room, run) + f"\n[user][#{seq}] {text}")
 
 
+def offer_mention(framework, db, rid, pid, seq):
+    """One durable offer per addressed seat, including during native startup."""
+    from backend.framework import tagged
+
+    window = framework.live_turns.get((rid, pid))
+    run = window.run if window else next((
+        r for r in framework.s.claimed.values()
+        if r["room_id"] == rid and (r["participant_id"] or r["actor"]) == pid and r["visibility"] != "private"
+    ), None)
+    if not run or run["visibility"] == "private":
+        return False
+    cancel = framework.s.active.get(run["id"])
+    params = json.loads(run["params"])
+    if (params.get("_peer") or params.get("_smart_followup") or not cancel or cancel.is_set()
+            or not db.execute("SELECT 1 FROM runs WHERE id=? AND status='running'", (run["id"],)).fetchone()):
+        return False
+    tagged(db, rid, "progress", pid, "正在插入本轮", event_type="mention_pending",
+           run_id=run["id"], visibility="directed", targets=[pid], refs=[seq])
+    run["_has_mentions"] = True
+    if window:
+        window.pending.append(seq)
+    return True
+
+
+def pending_mentions(db, run):
+    return [r[0] for r in db.execute(
+        "SELECT json_extract(refs,'$[0]') FROM events WHERE room_id=? AND id>? AND run_id=? "
+        "AND event_type='mention_pending' ORDER BY id", (run["room_id"], run["cutoff"] or 0, run["id"]))]
+
+
+def defer_mentions(db, run):
+    """Only offers never taken by a transport may fall back after exit or restart."""
+    from backend.framework import enqueue
+
+    for seq in pending_mentions(db, run):
+        seat = run["participant_id"] or run["actor"]
+        note = db.execute("SELECT visibility FROM events WHERE room_id=? AND id=? AND event_type='user_command' "
+                          "AND visibility!='private' AND superseded_by IS NULL AND ? IN (SELECT value FROM json_each(targets))",
+                          (run["room_id"], seq, seat)).fetchone()
+        if note:
+            enqueue(db, run["room_id"], seat, "direct", seq, seq, visibility=note["visibility"])
+
+
 class LiveTurn:
     """Window between native start and completion, with at most one unacknowledged request."""
 
@@ -129,6 +173,7 @@ class LiveTurn:
         self.pending = deque()
         self.inflight = None
         self.supplement = None
+        self.mention = None
 
     @contextmanager
     def open(self):
@@ -141,6 +186,8 @@ class LiveTurn:
                     "AND event_type='user_interjection' AND superseded_by IS NULL AND json_array_length(refs)=0 "
                     "AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id",
                     (self.key[0], self.run["cutoff"], self.run["supplement_ids"] or "[]")))
+            if self.run.get("_has_mentions"):
+                self.pending = deque(sorted(set(self.pending).union(pending_mentions(self.service.db, self.run))))
             self.windows[self.key] = self
         try:
             yield self
@@ -173,6 +220,8 @@ class LiveTurn:
                     text = question(self.service, db, self.service.find(db, self.key[0]), self.run, seq, row[0])
                     self.inflight = seq
                     return text
+                if self.run.get("_has_mentions") and (text := self.take_mention(db, seq)):
+                    return text
                 if not self.broadcast:
                     continue
                 note = db.execute("SELECT text,attachments FROM events WHERE room_id=? AND id=? "
@@ -198,11 +247,74 @@ class LiveTurn:
         return db.execute("SELECT text FROM events WHERE id=? AND room_id=? AND owner_run_id=? "
                           "AND event_type='liaison_question'", (seq, self.key[0], self.run["id"])).fetchone()
 
+    def take_mention(self, db, seq):
+        from backend.framework import CONTENT
+
+        rid, pid = self.key
+        note = db.execute(
+            "SELECT text,visibility,refs,attachments FROM events WHERE room_id=? AND id=? AND actor='user' "
+            "AND event_type='user_command' AND visibility!='private' AND superseded_by IS NULL "
+            "AND ? IN (SELECT value FROM json_each(targets))", (rid, seq, pid)).fetchone()
+        if not note:
+            return None
+        # Persist the hand-off before pipe IO. A disconnect from here on is ambiguous.
+        if not db.execute("UPDATE events SET event_type='mention_sending' WHERE room_id=? AND id>? AND run_id=? "
+                          "AND event_type='mention_pending' AND json_extract(refs,'$[0]')=?",
+                          (rid, seq, self.run["id"], seq)).rowcount:
+            return None
+        lines = ["用户在当前任务中点名你。及时回应并按要求调整，保留当前职责、权限和原任务交付格式。"
+                 "这是定向插话，不授予对接人权限，不能代替工作流选线。",
+                 f"[user][#{seq}] {note['text']}"]
+        files = {f["id"]: dict(f, event_id=seq) for f in json.loads(note["attachments"])}
+        for ref in dict.fromkeys(json.loads(note["refs"])):
+            quoted = db.execute(
+                "SELECT text,attachments FROM events WHERE room_id=? AND id=? AND superseded_by IS NULL "
+                f"AND kind IN {CONTENT} AND event_type IS NOT 'native_approval' "
+                "AND id>=coalesce((SELECT history_floor FROM rooms WHERE id=?),0) AND (visibility='public' OR "
+                "(visibility='directed' AND ? IN (SELECT value FROM json_each(targets))))", (rid, ref, rid, pid)).fetchone()
+            if quoted:
+                lines.append(f"引用 #{ref}：{excerpt(quoted['text'], 4000)}")
+                for f in json.loads(quoted["attachments"]):
+                    files.setdefault(f["id"], dict(f, event_id=ref))
+        files = list(files.values())
+        if files and not file_library.permitted(db, self.run):
+            for f in files:
+                media.track_reference(db, self.run["id"], f["id"], f["event_id"], False)
+            files = []
+            lines.append("本席位无权读取所附资料。")
+        self.inflight = seq
+        self.mention = note["visibility"], files
+        return "\n".join(lines) + media.reference_text(files)
+
     def settle(self, outcome, reply=""):
-        from backend.framework import tagged
+        from backend.framework import enqueue, tagged
 
         with self.service.tx() as db:
             seq, self.inflight = self.inflight, None
+            if self.mention is not None:
+                visibility, files = self.mention
+                self.mention = None
+                rid, pid = self.key
+                if outcome == "rejected" and db.execute(
+                        "SELECT 1 FROM runs WHERE id=? AND status='running'", (self.run["id"],)).fetchone():
+                    enqueue(db, rid, pid, "direct", seq, seq, visibility=visibility)
+                    return
+                accepted = outcome == "accepted"
+                tagged(db, rid, "progress", pid, "已插入本轮" if accepted else "客户端未确认插话",
+                       event_type="mention_accepted" if accepted else "mention_uncertain",
+                       run_id=self.run["id"], visibility="directed", targets=[pid], refs=[seq])
+                if accepted and files:
+                    for f in files:
+                        media.track_reference(db, self.run["id"], f["id"], f["event_id"], True)
+                    self.run["_references"] = [f["id"] for f in files]
+                    ids = set(json.loads(self.run["supplement_ids"] or "[]"))
+                    ids.update(f["event_id"] for f in files if f["event_id"] > self.run["cutoff"])
+                    self.run["supplement_ids"] = json.dumps(sorted(ids | {seq}))
+                    self.service.record_delivery(self.run)
+                if accepted and reply.strip():
+                    tagged(db, rid, "message", pid, reply.strip(), event_type="mention_reply",
+                           visibility="directed", targets=[pid], refs=[seq])
+                return
             if self.supplement is not None:
                 files, self.supplement = self.supplement, None
                 # A separate answer after the original result cannot certify that

@@ -401,6 +401,7 @@ export function normalizeModelsResponse(resp) {
     client_name: resp.client_name || '',
     login_account_id: resp.login_account_id ?? null,
     login_agent_id: resp.login_agent_id ?? null,
+    login_input: resp.login_input ?? null,
     login_url: resp.login_url || null,
     provider_name: resp.provider_name || '',
     auth_methods: resp.auth_methods ?? null,
@@ -720,6 +721,11 @@ export function cleanStreamText(raw) {
   return text.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// These update status on the user's original message, never the run's tool stream.
+export const DELIVERY_RECEIPTS = new Set([
+  'liaison_accepted', 'liaison_uncertain', 'mention_pending', 'mention_sending', 'mention_accepted', 'mention_uncertain',
+]);
+
 export function chatTimelineEvents(events, runs) {
   const workflowRuns = new Set(runs.filter(r => r.workflow_entry_id).map(r => r.id));
   for (const e of events) {
@@ -733,8 +739,8 @@ export function chatTimelineEvents(events, runs) {
     !(e.kind === 'system' && e.event_type === 'control' &&
       events[i - 1]?.kind === 'control' && events[i - 1].text === e.text) &&
     !(e.kind === 'progress' && e.event_type === 'member_status' && e.text?.startsWith('已派发 ')) &&
-    !['workflow_status', 'workflow_tool', 'question_joined', 'native_approval_answer',
-      'liaison_accepted', 'liaison_uncertain'].includes(e.event_type) &&
+    !['workflow_status', 'workflow_tool', 'question_joined', 'native_approval_answer'].includes(e.event_type) &&
+    !DELIVERY_RECEIPTS.has(e.event_type) &&
     !(workflowRuns.has(e.run_id) && (e.kind === 'tool' || (e.kind === 'progress' && e.event_type === 'member_status')))
   );
 }

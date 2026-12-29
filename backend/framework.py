@@ -856,7 +856,7 @@ def history_receipt(db, room, run, mid, page):
     return dict(ok=False, error="本轮不可见的消息或页码")
 
 
-def board_prompt(db, room, run, tag, cursor, resumed=False, delivered=()):
+def board_prompt(db, room, run, tag, cursor, prior=None):
     where, args = history_filter(run, room)
     latest_proposal = db.execute(
         "SELECT * FROM proposals WHERE room_id=? AND event_id BETWEEN ? AND ? ORDER BY version DESC LIMIT 1",
@@ -910,13 +910,20 @@ def board_prompt(db, room, run, tag, cursor, resumed=False, delivered=()):
         + " AND id>? ORDER BY id DESC LIMIT 36)) ORDER BY id",
         [*args, json.dumps(pinned), *args, cursor],
     ).fetchall()
-    if resumed:
+    if prior:
         refs = set(json.loads(focus[0]))
         if run["retry_of"]:
             refs.add(run["source_id"])
         # A late supplement is an individual delivery. Advancing the whole
         # cursor to its ID would also skip intervening peer messages.
-        seen = set(delivered)
+        seen = set(json.loads(prior["supplement_ids"] or "[]"))
+        # Only deduplicate live input on this native session. A new session
+        # still needs the transcript, and an explicit quote always wins.
+        if any(r["event_type"] == "user_command" and r["id"] != run["source_id"] for r in selected):
+            steered = {r[0] for r in db.execute(
+                "SELECT json_extract(refs,'$[0]') FROM events WHERE room_id=? AND id>? AND run_id=? "
+                "AND event_type IN ('mention_accepted','mention_uncertain')", (room["id"], cursor, prior["id"]))}
+            selected = [r for r in selected if r["id"] not in steered or r["id"] in refs or r["id"] == run["source_id"]]
         selected = [r for r in selected if r["kind"] not in ("message", "whisper", "published", "user", "note")
                     or r["id"] in refs or (r["id"] > cursor and r["id"] not in seen and r["actor"] != run["participant_id"])]
     budget = max(120, 22000 // max(1, len(selected)))
@@ -1015,7 +1022,7 @@ def board_prompt(db, room, run, tag, cursor, resumed=False, delivered=()):
         parts.append("持续分歧或缺少关键偏好时，引用相关发言编号和备选观点，合并为一个需要用户决定的问题。")
     if run["role"] in ("idea", "critique", "judge"):
         parts.append("单独以 [[STANCE:propose|refine|agree|block|abstain]] 的一个实际值结尾。")
-    parts.append(f"本轮聚焦发言 #{run['source_id']}。" + ("" if resumed else HISTORY_INSTRUCTION))
+    parts.append(f"本轮聚焦发言 #{run['source_id']}。" + ("" if prior else HISTORY_INSTRUCTION))
     supplements = [r["id"] for r in selected if (r["id"] != run["source_id"] or run["role"] in STAGES)
                    and r["event_type"] in ("user_interjection", "user_note", "question_answer")]
     return "\n".join(parts), supplements
@@ -1658,6 +1665,9 @@ class Framework:
                 if window and not ids and not refs and not data.get("overrides") and window.offer(db, source):
                     return dict(ok=True, seq=source)
             for pid in targets:
+                if (not contact and task == "direct" and vis != "private" and not cfg
+                        and liaison.offer_mention(self, db, rid, pid, source)):
+                    continue
                 enqueue(
                     db,
                     rid,
@@ -2507,8 +2517,7 @@ class Framework:
                 exclusive = [*exclusive, *(s[0] for s in waiting)]
             row["supplement_ids"] = json.dumps(sorted({*(r[0] for r in added), *exclusive,
                                                        *json.loads(row["supplement_ids"] or "[]")}))
-            delivered = json.loads(prior["supplement_ids"] or "[]") if prior else ()
-            prompt, included = board_prompt(db, room, row, m["display_tag"], cursor, resumed=bool(prior), delivered=delivered)
+            prompt, included = board_prompt(db, room, row, m["display_tag"], cursor, prior)
             row["supplement_ids"] = json.dumps(included)
         elif added:
             prompt += "\n此次重试新增的用户补充\n" + "\n".join(f"[user][#{m['id']}] {m['text']}" for m in added)
@@ -2815,6 +2824,7 @@ class Framework:
             recent_parts = []
             streamed_any = False
             target = opts if src["kind"] == "acp" else cli_settings
+            can_resume = cli_settings is not None or src["kind"] == "acp" or src.get("adapter") == "dsh"
             with (workflow_tools.grant(opts, target) as route_result,
                   self.dispatch(run, cwd, cancel, cli_settings) as send):
                 while True:
@@ -2833,8 +2843,7 @@ class Framework:
 
                     if run["visibility"] != "private" and not selection:
                         step_notify.steering = liaison.LiveTurn(self, run, cancel).open
-                    resumes = native and (cli_settings is not None or src["kind"] == "acp"
-                                          or src.get("adapter") == "dsh")
+                    resumes = native and can_resume
                     with self.s.tx() as db:
                         if cancel.is_set():
                             raise InterruptedError("本轮已取消")
@@ -2849,7 +2858,9 @@ class Framework:
                             latest = file_library.receipt_text(result, None if resumes else recent_parts)
                             tagged(db, rid, "tool", pid, file_library.read_notice(result), **mask)
                             library_request = None
-                    if (transcript or latest) and resumes:
+                    if selection and transcript:
+                        query = transcript[-1]
+                    elif (transcript or latest) and resumes:
                         query = "继续本次任务。" + header[len(previous):] + references + "\n本次工具回执\n" + (latest or transcript[-1])
                         if run.get("workflow_turn"):
                             query += "\n" + run["workflow_turn"]
@@ -2863,6 +2874,10 @@ class Framework:
                     if cli_settings is not None and self.s.runner is not drivers.run_agent:
                         notify("request_sent", "")
                     reply, session = send(query, native, step_notify)
+                    if selection and transcript and session != native and not cancel.is_set():
+                        raise ValueError("智能接续选块失败，原交付保留。补交时未能确认原会话，可重试或指定块继续。")
+                    if "report_versions" in run and session != native and not cancel.is_set():
+                        raise ValueError("报告复核时原审查会话已变更，请重新审查。")
                     if session:
                         native = session
                     if cancel.is_set():
@@ -2872,6 +2887,13 @@ class Framework:
                     if selected_reply:
                         reply = selected_reply
                     if selection:
+                        # Only a confirmed native conversation can supply a missing receipt without replaying the task.
+                        if (not transcript and not selected_reply and stripped and "[[" not in stripped and "]]" not in stripped
+                                and session and (not starting_native or session == starting_native)
+                                and (can_resume or src.get("adapter") in ("opencode", "pi", "qwen"))):
+                            with self.s.tx() as db:
+                                transcript.append(workflow_followup.correction(self.s.workflows, db, run, selection))
+                            continue
                         break
                     last_line = stripped.rsplit("\n", 1)[-1].strip() if stripped else ""
                     if request := coordination.REQUEST.fullmatch(last_line):
@@ -2905,6 +2927,10 @@ class Framework:
                     if not read:
                         if last_line.startswith("[[TOOL ") and last_line.endswith("]]"):
                             raise ValueError("工作台文件工具已停用，请使用该席位的原生文件工具")
+                        if (role == "review" and session and can_resume
+                                and (check := self.s.report_recheck(run, reply))):
+                            transcript.append(check)
+                            continue
                         if run["workflow_entry_id"]:
                             with self.s.tx() as db:
                                 correction = self.s.workflows.correction(db, run, reply)
@@ -2945,6 +2971,7 @@ class Framework:
             )
             if run.get("review_can_finish"):
                 run["review_changes"], changes = changes, None
+            self.s.prepare_review_files(run, changes)
             if (
                 role == "worktree"
                 and not run["workflow_entry_id"]

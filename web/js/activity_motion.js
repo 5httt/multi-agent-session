@@ -148,11 +148,17 @@ export function paintWorkflowMotion(root, run) {
   let delay = start - performance.now();
   if (delay < -1900) return;
   if (cue.error) {
+    // The document timeline can finish a frame before the wall-clock cutoff.
+    // Repaint a running pulse on a replaced node, but never restart a finished one.
+    if (cue.pulse?.playState === 'finished') return;
     const node = root.querySelector('[data-activity="error"]');
-    if (node && delay > -620) errorPulse = node.animate([
-      {boxShadow:'0 0 0 2px var(--err)'},
-      {boxShadow:'0 0 0 10px transparent'},
-    ], {duration:620,delay,easing:'ease-out'});
+    if (node && delay > -620) {
+      errorPulse = node.animate([
+        {boxShadow:'0 0 0 2px var(--err)'},
+        {boxShadow:'0 0 0 10px transparent'},
+      ], {duration:620,delay,easing:'ease-out'});
+      cue.pulse = errorPulse;
+    }
     return;
   }
   if (cue.join) {
@@ -226,7 +232,7 @@ export function completionBurst(box) {
 export function activityEvent(event) {
   if (!enabled || state.view !== 'chat' || event.visibility === 'private' || state.workspaceMode === 'workflow') return;
   const type = event.event_type;
-  const insertion = type === 'liaison_accepted' || type === 'supplement_delivered';
+  const insertion = type === 'liaison_accepted' || type === 'mention_accepted' || type === 'supplement_delivered';
   const peer = type === 'agent_request' || type === 'agent_reply';
   if (!insertion && !peer) {
     if (event.kind === 'error') burst(badge(event.actor), 'err');

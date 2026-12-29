@@ -10,6 +10,47 @@ from tests.test_framework import FrameworkFixture
 
 
 class ReviewReworkTests(FrameworkFixture, unittest.TestCase):
+    def test_serial_reviewer_checks_new_evidence_without_rerunning_the_task(self):
+        from backend.projects.worktree_runs import git
+
+        self.use_http()
+        root = self.service.workspace(self.rid)
+        git(root, "init", "-q")
+        (root / ".gitignore").write_text(".logs/\n", "utf8")
+        prompts = []
+
+        def runner(actor, role, prompt, native, cwd, callback, cancel, **opts):
+            report = cwd / "reports" / "metrics.json"
+            log = cwd / ".logs" / "case.csv"
+            if role == "backend":
+                for output in (report, log):
+                    output.parent.mkdir()
+                    output.write_text("1", "utf8")
+            if role == "review":
+                prompts.append((prompt, native))
+                if len(prompts) == 1:
+                    report.write_text("2", "utf8")
+                    log.write_text("2", "utf8")
+                    return "初次检查通过\n[[APPROVED]]", native or "review-session"
+                return "已复核新报告\n[[APPROVED]]", native
+            return self.run_turn(actor, role, prompt, native, cwd, callback, cancel, **opts)
+
+        self.service.runner = runner
+        self.api("PATCH", "/discussion", dict(max_rounds=1, execution="serial", manual_approval=True))
+        self.send("实现后端并复测。")
+        self.wait(lambda s: s["room"]["phase"] == "awaiting_approval")
+        self.api("POST", "/proposals/1/approve", {"scope":"backend"})
+        snap = self.wait(lambda s: s["room"]["phase"] in ("paused", "done"))
+        self.assertEqual(snap["room"]["phase"], "done", snap["runs"][-1]["error"])
+        first, second = prompts
+        self.assertNotIn(".logs/case.csv", first[0])
+        self.assertEqual(second[1], first[1] or "review-session")
+        self.assertIn("reports/metrics.json", second[0])
+        self.assertNotIn("实现后端并复测", second[0])
+        self.assertEqual([r["role"] for r in snap["runs"] if r["role"] in ("backend", "review")],
+                         ["backend", "review"])
+        self.assertTrue(any(e["text"] == "已复核新报告" for e in snap["events"]))
+
     def rejected_plan(self, steps, scope):
         feedback = "开头证据。" * 700 + "第二项必须修复" + "结尾证据。" * 700
         reviewed = False

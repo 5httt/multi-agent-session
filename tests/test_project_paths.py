@@ -182,6 +182,55 @@ class ProjectPathTests(FrameworkFixture, unittest.TestCase):
             os.utime(item, (1600000000, 1600000000))
             self.assertEqual(self.service.file_state(self.external), {"source.txt": hashlib.sha256(value).hexdigest()})
 
+    def test_snapshot_reads_open_temporary_file_and_keeps_nearby_sources(self):
+        folder = self.external / "tmp" / "ca-review-1229-kpenpv44"
+        folder.mkdir(parents=True)
+        source = folder / "main.py"
+        source.write_bytes(b"source")
+        expected = {source.relative_to(self.external).as_posix(): hashlib.sha256(b"source").hexdigest()}
+        with tempfile.NamedTemporaryFile(dir=folder) as active:
+            active.write(b"sample")
+            active.flush()
+            name = Path(active.name).relative_to(self.external).as_posix()
+            self.assertEqual(self.service.file_state(self.external),
+                             expected | {name: hashlib.sha256(b"sample").hexdigest()})
+        self.assertEqual(self.service.file_state(self.external), expected)
+
+    def test_snapshot_rechecks_disk_after_temp_cleanup_during_scan(self):
+        source = self.external / "main.py"
+        source.write_bytes(b"old")
+        removed = self.external / "old.py"
+        removed.touch()
+        self.assertIn("old.py", self.service.file_state(self.external))
+        scratch = self.external / "tmp"
+        scratch.mkdir()
+        pending = scratch / "tmp12345678"
+        pending.touch()
+
+        def cleanup(path, *args, **kwargs):
+            if Path(path) == pending:
+                pending.unlink()
+                removed.unlink()
+                source.write_bytes(b"new")
+            return open(path, *args, **kwargs)
+
+        with patch.object(workspace_files, "open", cleanup, create=True):
+            self.assertEqual(self.service.file_state(self.external), {"main.py": hashlib.sha256(b"new").hexdigest()})
+
+    @unittest.skipUnless(os.name == "nt", "Windows 文件共享")
+    def test_snapshot_rejects_exclusive_lock_even_under_tmp(self):
+        import _winapi
+        folder = self.external / "tmp"
+        folder.mkdir()
+        source = folder / "tmp12345678"
+        source.touch()
+        handle = _winapi.CreateFile(str(source), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            with self.assertRaisesRegex(PermissionError, "tmp/tmp12345678"):
+                self.service.file_state(self.external)
+        finally:
+            _winapi.CloseHandle(handle)
+
     def test_snapshot_skips_runtime_locks_but_requires_source_and_dependency_files(self):
         runtime = self.external / ".data"
         runtime.mkdir()

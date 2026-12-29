@@ -7,7 +7,7 @@ import { entriesByFolder, mergeChatEvents, sidebarCounts, sidebarResults, waitin
 import { initTimelineNav } from './timeline_nav.js';
 import { closePlanHistory, openPlanHistory } from './plan_history.js';
 import { closeCoordination, openCoordination, renderCoordinationBar } from './coordination.js';
-import { contactDeliveries, progressText, recipientMode } from './liaison.js';
+import { contactDeliveries, mentionDeliveries, progressText, recipientMode } from './liaison.js';
 import { closeTriggers } from './triggers.js';
 import { closeReports, completionCard, checkCompletions, notifyCompletion, workflowTimeHtml } from './completion.js';
 import { openNativePermissions, chooseNativePermissions } from './native_permissions.js';
@@ -93,6 +93,7 @@ import {
   getActiveRuns,
   getParticipantById,
   chatTimelineEvents,
+  DELIVERY_RECEIPTS,
   nativeApprovalHtml,
   parseToolEvent,
   supplementDeliveryIndex,
@@ -987,7 +988,7 @@ function connectChatStream(cid, afterSeq) {
       if (['workflow_status', 'workflow_result', 'workflow_tool', 'workflow_completed', 'workflow_followup_error'].includes(payload.event_type)) {
         onWorkflowSseEvent(payload);
       }
-      if (['supplement_delivered','liaison_accepted','liaison_uncertain'].includes(payload.event_type)) {
+      if (DELIVERY_RECEIPTS.has(payload.event_type) || ['supplement_delivered','mention_reply'].includes(payload.event_type)) {
         scheduleRefreshFromSse();
         return;
       }
@@ -1953,7 +1954,7 @@ function renderMessageAttachmentsHtml(event, deliveriesByEvent, deliveryStatus) 
 }
 
 // ==================== SHARED TIMELINE RENDERING ====================
-function buildEventElement(event, runById, contractId, actions, qMeta, deliveriesByEvent, deliveryStatus, recipients, withdrawal) {
+function buildEventElement(event, runById, contractId, actions, qMeta, deliveriesByEvent, deliveryStatus, recipients, withdrawal, mentions) {
   if (event.event_type === 'workflow_completed') return completionCard(event);
   const actor = String(event.author_id || event.actor || 'system');
   const tag = event.author_tag || actor;
@@ -2122,6 +2123,9 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
           ${isReject ? `<span class="pill stance-block">❌ 否认方案 v${event.proposal_version || ''}</span>` : ''}
           ${event.event_type === 'liaison_question'
             ? `<span class="pill directed" data-contact-delivery>对接人 @${escapeHtml(targets[0])} · ${escapeHtml(deliveryStatus)}</span>`
+            : mentions?.some(([, label]) => label) ? mentions.map(([seat, label]) =>
+                `<span class="pill directed" data-mention-delivery="@${escapeHtml(seat)}">@${escapeHtml(seat)}${label ? ' · ' + escapeHtml(label) : ''}</span>`
+              ).join('')
             : targets.length && !isQuestionAnswer ? `<span class="pill directed">→ ${targets.map((t) => '@' + escapeHtml(t)).join(' ')}</span>` : ''}
           <a class="msg-id-link mono" href="#message-${seq}">#${seq}</a>
           <span>${escapeHtml(time)}</span>
@@ -2188,7 +2192,7 @@ function buildEventElement(event, runById, contractId, actions, qMeta, deliverie
     const isProposal = event.event_type === 'proposal' && event.proposal_version;
     const isWorkflowResult = event.event_type === 'workflow_result';
     const isPublished = event.kind === 'published';
-    const roleLabel = runLabel(run);
+    const roleLabel = event.event_type === 'mention_reply' ? '点名回复' : runLabel(run);
     const stance = event.stance && STANCE_META[event.stance] ? STANCE_META[event.stance] : null;
     const modelStr = run?.model_used || run?.model_requested || '';
     const effStr = run?.effort_used || run?.effort_requested || '';
@@ -2343,7 +2347,7 @@ function isFoldableToolEvent(ev) {
   if (ev.kind === 'tool') return true;
   if (
     ev.kind === 'progress' &&
-    !['liaison_accepted','liaison_uncertain'].includes(ev.event_type) &&
+    !DELIVERY_RECEIPTS.has(ev.event_type) &&
     ev.event_type !== 'exec_report' &&
     ev.event_type !== 'member_status' &&
     !['supplement_delivered','supplement_withdrawn'].includes(ev.event_type) &&
@@ -2596,6 +2600,7 @@ function renderTimeline() {
   const recipients = supplementRecipients(runs, ledger, pending);
   const withdrawals = new Map((ledger || []).map(item => [item.id, supplementWithdrawalButton(item)]));
   const contactStatus = contactDeliveries(allEvents, runs, contactApprovals);
+  const mentionStatus = mentionDeliveries(allEvents, runs, contactApprovals);
   const activeRunIds = new Set(getActiveRuns(runs).map((r) => r.id));
 
   // Rebuild live stream buffers for still-running turns from snapshot delta events (never reasoning_delta!)
@@ -2768,6 +2773,7 @@ function renderTimeline() {
         evDeliveries.map((d) => [d.attachment_id, d.participant_id, d.run_id, d.status, d.run_status, d.error || d.detail]),
         seq === contractId,
         deliveryStatus,
+        mentionStatus.get(seq),
         recipients.get(seq),
         withdrawal,
         deliveryStatus === 'pending' && Boolean(state.chatData?.chat?.review_decision),
@@ -2797,6 +2803,7 @@ function renderTimeline() {
           deliveryStatus,
           recipients.get(seq),
           withdrawal,
+          mentionStatus.get(seq),
         );
     }
 
@@ -4518,7 +4525,7 @@ async function readChat(cid, serial) {
     // animate newly observed receipts, never older messages or a full reload.
     const seen = Math.max(after, previous?.events?.at(-1)?.id || 0);
     const receipts = chatData.after ? chatData.events.filter(e => e.id > seen &&
-      ['liaison_accepted', 'supplement_delivered', 'agent_request', 'agent_reply'].includes(e.event_type)) : [];
+      ['liaison_accepted', 'mention_accepted', 'supplement_delivered', 'agent_request', 'agent_reply'].includes(e.event_type)) : [];
     if (chatData.after) chatData.history_before = previous?.history_before;
     olderMessages.hidden = !chatData.history_before;
     chatData.events = mergeChatEvents(previous?.events || [], chatData, after);

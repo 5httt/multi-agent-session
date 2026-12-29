@@ -172,7 +172,9 @@ class WorkBuddyAuthTests(FrameworkFixture, unittest.TestCase):
                 self.assertEqual(cat['login_status'], 'session_rejected')
         self.mode('recover')
         self.send('@buddy check again')
-        self.wait(lambda s: any(event['text'] == 'ok' for event in s['events']))
+        # A streamed delta arrives before the transaction that verifies the session.
+        self.wait(lambda s: s['runs'][-1]['status'] == 'completed' and
+                  any(e['kind'] == 'message' and e['text'] == 'ok' for e in s['events']))
         self.assertEqual(self.trace().count('session/prompt'), 1)
         cat = self.request('GET', self.url + '/models')
         self.assertEqual(cat['login_status'], 'logged_in')

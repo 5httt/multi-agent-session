@@ -86,6 +86,20 @@ class WebFixture(FrameworkFixture, unittest.TestCase):
         if role == "direct" and "模拟对接派发验收" in prompt:
             assert "start_workflow" in prompt
             return '[[COORDINATE {"action":"start_workflow"}]]', native or str(uuid.uuid4())
+        if role == "direct" and "点名插话验收" in prompt:
+            with callback.steering() as inbox:
+                callback("delta", "正在等点名")
+                for expected in ("先看入口", "再看日志"):
+                    for _ in range(300):
+                        if cancel.wait(.05):
+                            raise InterruptedError("已停止点名测试")
+                        if text := inbox.take():
+                            assert expected in text
+                            inbox.settle("accepted")
+                            break
+                    else:
+                        raise TimeoutError("未收到点名插话")
+                return "本轮收到两次点名", native or str(uuid.uuid4())
         if role == "direct":
             for index in range(32):
                 callback("delta", "正在检查" if index == 0 else "。")

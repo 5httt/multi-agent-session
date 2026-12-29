@@ -356,4 +356,24 @@ module.exports = async (page, cfg, shot) => {
   await page.locator('#phase-badge').filter({hasText:'Codex 会话被占用'}).waitFor({state:'hidden'});
   await page.locator('#workflow-mode-badge').filter({hasText:'Codex 会话被占用'}).waitFor({state:'hidden'});
   await page.locator('.chat-link.active .chat-status').filter({hasText:'Codex 会话被占用'}).waitFor({state:'hidden'});
+
+  // The simulated reader cannot finish until both mention entry points reach this turn.
+  await page.click('[data-new-chat="' + cfg.pid + '"]');
+  await page.waitForFunction(() => document.querySelector('#crumb-chat').textContent === '新题目' &&
+    document.querySelectorAll('[data-comp-target]').length === 2);
+  const live = await page.getAttribute('[data-open-chat].active','data-open-chat');
+  await send('@gpt 点名插话验收');
+  await page.getByText('正在等点名', {exact:false}).first().waitFor();
+  await send('@gpt 先看入口');
+  const receipts = page.locator('[data-mention-delivery="@gpt"]').filter({hasText:'已插入本轮'});
+  await receipts.first().waitFor();
+  await page.click('[data-comp-target="gpt"]');
+  await send('再看日志');
+  await receipts.nth(1).waitFor();
+  await page.locator('#timeline').getByText('本轮收到两次点名').first().waitFor();
+  await page.reload();
+  await receipts.nth(1).waitFor();
+  const result = await page.evaluate(async id => (await (await import('/js/api.js')).api.chatView(id)), live);
+  assert.deepEqual(result.runs.map(r => r.status), ['completed']);
+  assert.equal(result.events.filter(e => e.event_type === 'mention_accepted').length, 2);
 };

@@ -98,8 +98,8 @@ def describe(row):
     if row["marker"] == "stale_review" or detail.startswith(("终审时文件版本", "终审暂停期间", "无法重新核对终审")):
         return reason("stale_review", "终审需重做", "无法确认文件与终审版本一致，旧票已失效。",
                       "点「继续」让审查席位重新核对当前文件。", "warning")
-    if detail.startswith("成员提出问题"):
-        return reason("question", "等待补充", "成员提出了问题。", "请在全群补充后继续当前步骤。", task=True)
+    if row["marker"] == "workflow_question" or detail.startswith("成员提出问题"):
+        return reason("question", "等待答复", "成员提出了问题。", "可通过对接人答复并继续，或在全群补充后继续当前步骤。", task=True)
     if row["marker"] == "invalid_result":
         return reason("invalid_result", "步骤结果无效", "未能从回复中确认有效的步骤结果。",
                       "查看详情后重试或选择出口。", "error", task=True)

@@ -23,7 +23,8 @@
 
 | 入口 | 能做什么 |
 | --- | --- |
-| 项目群聊 | 默认和对接人商量、问进度或安排任务。可单独点名成员，也可为对接人开启「允许直改」 |
+| 项目群聊 | 和对接人商量、派发任务、答复提问或打回返工。开启「允许直改」后，对接人可以直接处理小改动 |
+| 运行中点名 | 用 `@成员` 向正在工作的席位插话。支持实时插话的客户端可在本轮接收，消息旁会显示各席位的回执 |
 | 全群 | 新群设好默认工作流后，第一次发往全群会从起点启动流程。运行中可追加要求，按成员查看投递状态，[撤回尚未发出的补充](GUIDE.md#查看和撤回补充) |
 | 代码实现 | 分栏查看各成员的命令、文件操作和执行进度，点击文件路径预览源码 |
 | 文件与资料库 | 浏览项目文件、共享资料，按成员授权访问 |
@@ -32,7 +33,9 @@
 
 ## 下载启动
 
-**Windows、Linux、macOS 共用同一份代码。** [下载 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip) 并解压，或在终端克隆项目。
+**Windows x64** 可直接[下载最新版（含 Python）](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-Windows-x64.zip)，完整解压后双击 `workbench.cmd`。[版本说明和校验文件](https://github.com/5httt/multi-agent-session/releases/latest)
+
+**Windows、Linux、macOS 共用同一份源码。** [下载源码 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip) 并解压，或在终端克隆项目。
 
 ```sh
 git clone https://github.com/5httt/multi-agent-session.git
@@ -49,7 +52,7 @@ cd multi-agent-session
 ### 接入成员并启动工作流
 
 1. 在左下角「模型与账号」里扫描本机客户端，或进入「下载与更新」选择客户端并检查版本。
-2. 在原生客户端完成登录或模型配置，回工作台刷新模型。新建项目或打开已有目录，点「自选」建群。
+2. 在「账号登录」按提示完成授权，或在原生客户端完成登录和模型配置，回工作台刷新模型。新建项目或打开已有目录，点「自选」建群。
 3. 打开「工作流」，载入预制流程或自行编排。核对执行成员与权限后，点击「运行」。也可以设为本群默认，在「讨论」里选「全群」发送需求。
 
 ### 客户端与本地数据

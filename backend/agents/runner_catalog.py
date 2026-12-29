@@ -305,12 +305,42 @@ def _gemini_sign_in(argv):
                 proc.kill()
 
 
-def run_login(actor, *, account=False):
+# Only the installed adapter chooses the command. Web requests select a method ID.
+LOGIN_METHODS = {
+    "gpt": {"default": {"args": ["login"]}, "device": {"args": ["login", "--device-auth"], "name": "设备码登录"}},
+    "claude": {"default": {"args": ["auth", "login"], "menu_enabled": True}},
+    "gemini": {"default": {"args": ["--acp"], "acp_method": "oauth-personal",
+                           "env": {"GEMINI_CLI_NO_RELAUNCH": "true", "NO_BROWSER": "true"}}},
+    "antigravity": {"default": {"args": ["login", "--no-browser"], "fallback": ["acp", "--login"],
+                               "hosts": ("accounts.google.com", "antigravity.google"), "check": ["login", "--status"]}},
+}
+
+
+def login_methods(client):
+    return [{"id": key, "name": spec["name"]} for key, spec in LOGIN_METHODS.get(client, {}).items() if key != "default"]
+
+
+def run_login(actor, *, account=False, interaction=None, method_id=None, env=None):
     """Open the installed provider's own browser sign-in, without a model prompt."""
     google_account = actor == "gemini" and account
     argv = antigravity.launcher() if google_account else drivers._launcher(actor)
     if not argv:
         raise FileNotFoundError("agy" if google_account else drivers.NAMES[actor])
+    if interaction:
+        spec = LOGIN_METHODS["antigravity" if google_account else actor][method_id or "default"]
+        if google_account:
+            env = antigravity.account_env()
+        if "env" in spec:
+            env = {**(env if env is not None else os.environ), **spec["env"]}
+        used_primary = interaction.run(
+            [*argv, *spec["args"]], drivers.ROOT, env, timeout=LOGIN_TIMEOUT,
+            acp_method=spec.get("acp_method"), menu_enabled=spec.get("menu_enabled", False),
+            hosts=spec.get("hosts"), fallback=[*argv, *spec["fallback"]] if "fallback" in spec else None,
+        )
+        if used_primary and "check" in spec:
+            interaction.check_command = [*argv, *spec["check"]]
+            interaction.check_env = env
+        return
     if actor == "gemini" and not google_account:
         return _gemini_sign_in(argv)
     args = {"gemini": ["acp", "--login"], "claude": ["auth", "login"], "gpt": ["login"]}[actor]

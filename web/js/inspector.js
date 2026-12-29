@@ -1,7 +1,8 @@
 'use strict';
 
 import { api, openSseStream, uploadDraftFiles } from './api.js';
-import { bindLocalControls, codexQuotaHtml, localLoginControls, localRefreshButton, readCodexQuota } from './hub.js';
+import { bindLocalControls, codexQuotaHtml, localLoginControls, localRefreshButton, readCodexQuota, resumeLoginButton } from './hub.js';
+import {openNativeLoginDialog} from './login_dialog.js';
 import { openAttachmentPreviewModal, openForwardModal, openProjectLibraryModal } from './library.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 import { bindRoundLimit, roundLimitField } from './round_limit.js';
@@ -325,7 +326,7 @@ export function renderInspector(force = false) {
     state.discussion,
     state.chatData?.runs?.map((r) => [r.id, r.status, r.model_used]),
     state.agents.map((a) => [a.id, a.name, a.client_name, a.model, a.effort]),
-    state.accounts.map((a) => [a.id, a.status, a.detail]),
+    state.accounts.map((a) => [a.id, a.status, a.detail, a.login_input?.status]),
     state.projectNativeSessions.get(state.activeProjectId)?.sessions?.length,
   ]);
   if (!force && sig === state.inspectorSig) return;
@@ -553,7 +554,7 @@ function renderSeatsTab(body) {
                 <div style="display:flex;gap:5px;flex-shrink:0">
                   ${
                     loginAccId
-                      ? `<button type="button" class="link-btn" data-seat-login-acc="${escapeHtml(loginAccId)}" data-seat-id="${escapeHtml(
+                      ? resumeLoginButton(loginAcc) || resumeLoginButton(catalog) || `<button type="button" class="link-btn" data-seat-login-acc="${escapeHtml(loginAccId)}" data-seat-id="${escapeHtml(
                           seat.id,
                         )}" ${loginStatus === 'logging_in' ? 'disabled' : ''}>${
                           loginStatus === 'logging_in'
@@ -565,7 +566,7 @@ function renderSeatsTab(body) {
                         <button type="button" class="link-btn" data-seat-check-acc="${escapeHtml(loginAccId)}" data-seat-id="${escapeHtml(
                           seat.id,
                         )}" ${loginStatus === 'logging_in' ? 'disabled' : ''}>刷新模型</button>`
-                      : catalog.can_refresh_models ? localLoginControls(catalog) + localRefreshButton(catalog.agent_id, catalog) : catalog.provider_id
+                      : (catalog.can_refresh_models || catalog.login_input) ? localLoginControls(catalog) + localRefreshButton(catalog.agent_id, catalog) : catalog.provider_id
                         ? `<button type="button" class="link-btn" data-seat-test-prov="${escapeHtml(
                             catalog.provider_id,
                           )}" data-seat-id="${escapeHtml(seat.id)}">刷新提供方模型</button>`
@@ -828,7 +829,8 @@ function renderSeatsTab(body) {
       const seatId = btn.dataset.seatId;
       btn.disabled = true;
       try {
-        await api.accountLogin(accId);
+        const result = await api.accountLogin(accId);
+        openNativeLoginDialog(result.login_input);
         await hooks.onRefreshSources();
         await reloadSeatCatalog(seatId);
         toast('已发起客户端登录，授权完成后将自动刷新模型目录');

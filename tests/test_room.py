@@ -1041,7 +1041,7 @@ class RoomHTTPTests(unittest.TestCase):
         profile = self.request("/api/agents", {"name": "审查员", "runner": "claude"})
         status = "needs_login"
         release = threading.Event()
-        def sign_in(actor):
+        def sign_in(actor, **kwargs):
             self.assertEqual(actor, "claude")
             release.wait(5)
 
@@ -1055,7 +1055,9 @@ class RoomHTTPTests(unittest.TestCase):
                     pending = list(pool.map(lambda aid: self.request(f"/api/agents/{aid}/login", {}),
                                             ("claude", profile["id"])))
                 self.assertTrue(all(item["login_pending"] for item in pending))
-                launch.assert_called_once_with("claude")
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args, ("claude",))
+                self.assertEqual(pending[0]["login_input"]["attempt_id"], pending[1]["login_input"]["attempt_id"])
             finally:
                 release.set()
             self.wait_until(lambda _: not self.request(route)["login_pending"])
@@ -1096,7 +1098,7 @@ class RoomHTTPTests(unittest.TestCase):
 
     def test_google_credentials_survive_a_cli_access_failure_and_recheck_skips_oauth(self):
         status = "needs_login"
-        def authorize(actor):
+        def authorize(actor, **kwargs):
             nonlocal status
             status = "logged_in"
             raise ValueError("private native diagnostic")
@@ -1121,7 +1123,7 @@ class RoomHTTPTests(unittest.TestCase):
 
     def test_failed_login_can_be_retried_without_leaking_native_diagnostics(self):
         status = "needs_login"
-        def retry(actor):
+        def retry(actor, **kwargs):
             nonlocal status
             status = "logged_in"
 
@@ -1263,7 +1265,9 @@ class RoomHTTPTests(unittest.TestCase):
             self.request(route, {})
             self.wait_until(lambda _: not self.request(route)["login_pending"])
             self.assertTrue(self.request(route)["login_error"])
-            login.assert_called_once_with("gemini", account=True)
+            login.assert_called_once()
+            self.assertEqual(login.call_args.args, ("gemini",))
+            self.assertTrue(login.call_args.kwargs["account"])
             quota.return_value = ("logged_in", "ready", "五小时额度剩余 90%")
             external = self.request("/api/agents/gemini/check", {})
             self.assertEqual((external["login"], external["login_error"]), ("logged_in", None))
@@ -1278,7 +1282,7 @@ class RoomHTTPTests(unittest.TestCase):
         available = {"opus[1m]": {"max": "max", "xhigh": "xhigh"}}
         with patch("backend.agents.runner_catalog.login_status", return_value="needs_login") as auth, \
              patch("backend.agents.runner_catalog.scan_models", return_value=("claude", available)) as scan, \
-             patch("backend.agents.runner_catalog.run_login", side_effect=lambda actor: setattr(auth, "return_value", "logged_in")):
+             patch("backend.agents.runner_catalog.run_login", side_effect=lambda actor, **kw: setattr(auth, "return_value", "logged_in")):
             self.request(route + "/login")
             self.assertEqual(self.request(route + "/models")["models"], [])
             scan.assert_not_called()
@@ -1342,7 +1346,7 @@ class RoomHTTPTests(unittest.TestCase):
     def test_newly_authenticated_account_can_speak_before_native_login_exits(self):
         statuses = {"gemini": "needs_login", "claude": "needs_login", "gpt": "configured"}
         signed_in, release = threading.Event(), threading.Event()
-        def wait_for_console(actor):
+        def wait_for_console(actor, **kwargs):
             statuses[actor] = "logged_in"
             signed_in.set()
             release.wait(8)
@@ -1838,6 +1842,90 @@ class RoomHTTPTests(unittest.TestCase):
         self.service.runner = runner
         self.send("删除废弃后端代码。")
         self.assertEqual(self.wait_idle()["room"]["phase"], "done")
+
+    def review_outputs(self, files, *, tracked=(), change_again=False, switch_session=False):
+        from backend.projects.worktree_runs import git
+
+        root = self.service.workspace(self.room)
+        git(root, "init", "-q")
+        (root / ".gitignore").write_text(".logs/\n.venv*/\n", "utf8")
+        reviews = []
+        original = self.service.runner
+
+        def runner(actor, role, prompt, session_id, cwd, on_event, cancel, **options):
+            if role == "backend":
+                for name in files:
+                    path = cwd / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("1", "utf8")
+                if tracked:
+                    git(root, "add", "-f", "--", *tracked)
+            if role == "review":
+                reviews.append(prompt)
+                if switch_session and len(reviews) > 1:
+                    return "通过\n[[APPROVED]]", "other-reviewer"
+                if len(reviews) == 1 or change_again:
+                    for name in files:
+                        (cwd / name).write_text(str(1 + len(reviews)), "utf8")
+            return original(actor, role, prompt, session_id, cwd, on_event, cancel)
+
+        self.service.runner = runner
+        self.send("实现前后端并复测。")
+        return self.wait_idle(), reviews
+
+    def test_review_ignores_only_untracked_runtime_logs_and_numbered_virtualenv(self):
+        state, reviews = self.review_outputs([".logs/hidden-blur.csv", ".logs/hidden-escape.json",
+                                              ".venv312/pyvenv.cfg", ".venv312/Lib/site-packages/x.py"])
+        self.assertEqual((state["room"]["phase"], len(reviews)), ("done", 1))
+        self.assertNotIn(".venv312/", reviews[0])
+        self.assertNotIn("hidden-blur.csv", reviews[0])
+        self.assertIn("api.py", reviews[0])
+
+    def test_review_rechecks_changed_reports_once_without_restarting_backend(self):
+        state, reviews = self.review_outputs([".logs/hidden-blur.csv", "reports/hidden-exit.json",
+                                              "reports/visual/metrics.json"])
+        self.assertEqual((state["room"]["phase"], len(reviews)), ("done", 2))
+        self.assertIn("reports/visual/metrics.json", reviews[1])
+        self.assertIn("reports/hidden-exit.json", reviews[1])
+        self.assertNotIn(".logs/", reviews[1])
+        self.assertEqual(sum(r["role"] == "backend" for r in state["runs"]), 1)
+        self.assertEqual(sum(r["role"] == "review" for r in state["runs"]), 1)
+        with self.service.condition:
+            hashes = json.loads(self.service.find(self.service.db, self.room)["backend_hashes"])
+        self.assertEqual(hashes["reports/hidden-exit.json"], hashlib.sha256(b"2").hexdigest())
+
+    def test_review_still_blocks_code_data_and_tracked_outputs(self):
+        protected = [".logs/schema.py", "data/metrics.csv", "api.py", ".logs/tracked.csv", "reports/golden.json"]
+        state, reviews = self.review_outputs([".logs/hidden-blur.csv", "reports/metrics.json", *protected],
+                                             tracked=protected[-2:])
+        self.assertEqual((state["room"]["phase"], len(reviews)), ("paused", 1))
+        self.assertTrue(state["runs"][-1]["review_action_required"])
+        for name in protected:
+            self.assertIn(name, state["runs"][-1]["error"])
+        self.assertNotIn("hidden-blur.csv", state["runs"][-1]["error"])
+
+    def test_review_repeated_report_drift_cannot_approve_a_newer_version(self):
+        state, reviews = self.review_outputs(["reports/metrics.json"], change_again=True)
+        self.assertEqual((state["room"]["phase"], len(reviews)), ("paused", 2))
+        self.assertIn("reports/metrics.json", state["runs"][-1]["error"])
+
+    def test_review_existing_manifest_with_ignored_logs(self):
+        from backend.projects import review_files
+
+        protected = review_files.protected
+        # Simulate the pre-upgrade backend saving all generated files as deliverables.
+        with patch.object(review_files, "protected") as old:
+            def before_review(*args):
+                old.side_effect = protected
+                return set(args[1])
+            old.side_effect = before_review
+            state, reviews = self.review_outputs([".logs/old.csv", "reports/metrics.json"])
+        self.assertEqual((state["room"]["phase"], len(reviews)), ("done", 2))
+
+    def test_review_changed_session_cannot_approve_new_report(self):
+        state, reviews = self.review_outputs(["reports/metrics.json"], switch_session=True)
+        self.assertEqual((state["room"]["phase"], len(reviews)), ("paused", 2))
+        self.assertIn("会话", state["runs"][-1]["error"])
 
     def test_frontend_cannot_finish_after_overwriting_reviewed_backend(self):
         original = self.service.runner

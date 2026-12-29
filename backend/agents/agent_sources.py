@@ -387,6 +387,8 @@ class Sources:
                 if client == "antigravity":
                     result["dispatch_ready"] = antigravity.can_dispatch(info["login"], login["cli_status"],
                                                                          info["installed"], login["login_pending"])
+            result["login_methods"] = runner_catalog.login_methods(client)
+            result.update(wb.login_sessions.fields(("account", target)))
             if result["status"] not in ("logged_in", "quota_exhausted") and not result.get("catalog_stale"):
                 result["models"] = {}
         return result
@@ -490,6 +492,7 @@ class Sources:
                           auth_methods=methods, login_agent_id=aid, login_url=self.local_login_urls.get(aid),
                           login_status="logging_in" if aid in self.local_logins else cached.get("dispatch_status") or cached.get("login_status", "unknown"),
                           login_error=cached.get("login_error") or cached.get("dispatch_error"))
+            result.update(self.s.workbench.login_sessions.fields(("agent", aid)))
             if desktop:
                 status, result["workbuddy_auth"] = workbuddy_auth.present(cached)
                 if aid not in self.local_logins:
@@ -706,19 +709,22 @@ class Sources:
         )
         return self.one("agents", agent["id"])
 
-    def account_action(self, aid, start):
+    def account_action(self, aid, start, method_id=None):
         with self.s.condition:
-            runner = self.one("auth_accounts", aid)["runner"]
+            account = self.one("auth_accounts", aid)
+            runner = account["runner"]
+            if method_id is not None and (not start or not any(m["id"] == method_id for m in account["login_methods"])):
+                raise ApiError(400, "此账号没有该登录方式")
         with self.s.workbench.login_locks[runner]:
-            return self._account_action(aid, start)
+            return self._account_action(aid, start, method_id)
 
-    def _account_action(self, aid, start):
+    def _account_action(self, aid, start, method_id):
         with self.s.condition:
             account = self.one("auth_accounts", aid)
         if aid != account["login_account_id"]:
-            return dict(self.account_action(account["login_account_id"], start), id=aid, mode=account["mode"])
+            return dict(self.account_action(account["login_account_id"], start, method_id), id=aid, mode=account["mode"])
         runner = account["runner"]
-        info = self.s.workbench.login(runner, start=start, check_cli=not start, account_id=aid)
+        info = self.s.workbench.login(runner, start=start, check_cli=not start, account_id=aid, method_id=method_id)
         if info is not None:
             with self.s.condition:
                 return dict(self.one("auth_accounts", aid), native=info)
@@ -733,9 +739,12 @@ class Sources:
                 )
                 return self.one("auth_accounts", aid)
 
-        def probe(login):
-            args = [sys.executable, "-X", "utf8", "-m", "backend.agents.agent_sources", runner, account["mode"], "login" if login else "check"]
-            env = {k: v for k, v in {**os.environ, **profile_env(account)}.items() if v is not None}
+        env = {k: v for k, v in {**os.environ, **profile_env(account)}.items() if v is not None}
+        sessions = self.s.workbench.login_sessions
+        key = ("account", aid)
+
+        def probe(completed_login=None):
+            args = [sys.executable, "-X", "utf8", "-m", "backend.agents.agent_sources", runner, account["mode"], "check"]
             child = subprocess.run(
                 args,
                 env=env,
@@ -744,25 +753,37 @@ class Sources:
                 capture_output=True,
                 encoding="utf8",
                 errors="replace",
-                timeout=390 if login else 60,
+                timeout=60,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if child.returncode:
                 return update("unknown", "原生账号检查未完成，请重试。", {})
             result = json.loads(child.stdout.strip().splitlines()[-1])
+            if result["status"] == "unknown" and completed_login and completed_login.confirmed():
+                result.update(status="logged_in", models=antigravity.model_catalog()[0])
             return update(result["status"], result.get("detail", ""), result.get("models", {}))
 
         if not start:
             with self.login_lock:
                 if aid in self.logins:
                     return account
-            return probe(False)
+            return probe()
 
-        def finish():
+        def finish(interactive):
             try:
-                probe(True)
-            except Exception:
-                update("needs_login", "原生登录未完成")
+                try:
+                    runner_catalog.run_login(runner, account=account["mode"] == "account", env=env,
+                                             interaction=interactive, method_id=method_id)
+                finally:
+                    sessions.finish(key, interactive)
+                if not self.s.stop.is_set():
+                    probe(interactive)
+            except Exception as exc:
+                if not self.s.stop.is_set():
+                    if account["status"] in ("logged_in", "quota_exhausted"):
+                        update(account["status"], runner_catalog.login_failure(exc) + "已保留原账号信息，请刷新核对。")
+                    else:
+                        update("needs_login", runner_catalog.login_failure(exc))
             finally:
                 with self.login_lock:
                     self.logins.pop(aid, None)
@@ -771,7 +792,9 @@ class Sources:
             if aid in self.logins:
                 return account
             state = update("logging_in")
-            worker = threading.Thread(target=finish, daemon=True)
+            interactive = sessions.begin(key, account["label"])
+            state.update(sessions.fields(key))
+            worker = threading.Thread(target=finish, args=(interactive,), daemon=True)
             self.logins[aid] = worker
             worker.start()
             return state
@@ -973,7 +996,7 @@ class Sources:
             if start:
                 if driver == "dsh":
                     raise ApiError(409, "请在 DeepSeek Harness 配置提供方，然后刷新模型")
-                raise ApiError(409, "Pi 请直接选择 API 提供方或本机已配置的模型")
+                raise ApiError(409, "请在 Pi 客户端配置模型，然后刷新模型")
             if check:
                 catalog = self.refresh_local_catalog(agent)
             return dict(login=catalog["login_status"], login_pending=False, methods=[], login_url=None,
@@ -992,11 +1015,15 @@ class Sources:
         status = catalog["login_status"]
         response = dict(login=status, login_pending=status == "logging_in", methods=methods,
                         login_url=catalog["login_url"], detail=catalog["login_error"] or catalog.get("catalog_error"))
+        sessions = self.s.workbench.login_sessions
+        key = ("agent", aid)
+        response.update(sessions.fields(key))
         if not start or response["login_pending"]:
             return response
         if not method_id and len(methods) == 1:
             method_id = methods[0]["id"]
-        if not any(m["id"] == method_id for m in methods):
+        selected = next((m for m in methods if m["id"] == method_id), None)
+        if not selected:
             raise ApiError(400, "请选择客户端提供的登录方式")
         cancel = threading.Event()
         dismissed = threading.Event()
@@ -1009,7 +1036,13 @@ class Sources:
         def finish():
             authenticated = False
             try:
-                installations.authenticate(agent, method_id, cancel, publish_url)
+                if interactive:
+                    try:
+                        installations.authenticate(agent, method_id, cancel, publish_url, interaction=interactive)
+                    finally:
+                        sessions.finish(key, interactive)
+                else:
+                    installations.authenticate(agent, method_id, cancel, publish_url)
                 with self.s.condition:
                     if dismissed.is_set():
                         return
@@ -1023,9 +1056,10 @@ class Sources:
                 self.refresh_local_catalog(latest, cancel=cancel)
             except Exception as exc:
                 with self.s.condition:
-                    if self.s.stop.is_set() or dismissed.is_set():
+                    if self.s.stop.is_set() or dismissed.is_set() or cancel.is_set():
                         return
-                    detail = re.sub(r"https?://\S+", "[授权链接]", str(exc), flags=re.I)
+                    detail = (runner_catalog.login_failure(exc) if interactive and not isinstance(exc, RuntimeError) else
+                              re.sub(r"https?://\S+", "[授权链接]", str(exc), flags=re.I))
                     self.save_local_catalog(agent, dict(login_status="logged_in" if authenticated else "unknown",
                                                         login_error=drivers._diagnostic(detail)))
             finally:
@@ -1040,11 +1074,13 @@ class Sources:
                 current = self.one("agents", aid)
                 if current["source_config"].get("command") != agent["source_config"]["command"]:
                     raise ApiError(409, "Agent 接入已更改，请重新选择")
+                interactive = sessions.begin(key, agent["name"], cancel) if selected.get("type") == "terminal" else None
                 worker = threading.Thread(target=finish, daemon=True)
                 # A separate login check can still see the previous account during a switch.
                 switching = status in ("logged_in", "quota_exhausted") or catalog.get("workbuddy_auth", {}).get("account_status") == "logged_in"
                 self.local_logins[aid] = PendingLogin(cancel, worker, dismissed, switching)
                 worker.start()
+            response.update(sessions.fields(key))
         return dict(response, login="logging_in", login_pending=True, detail=None)
 
     def close_local_logins(self):
@@ -1063,13 +1099,14 @@ class Sources:
             agent = self.one("agents", aid)
         if installations.catalog_driver(agent):
             return self.local_login(agent, start=start, check=check, method_id=method_id)
-        if method_id is not None:
-            raise ApiError(400, "此账号没有该登录方式")
         with self.s.condition:
             account_id = self.agent_catalog(aid)["login_account_id"]
             if not account_id:
                 raise ApiError(409, "此 Agent 使用其来源的认证方式，没有原生 CLI 登录入口。")
             account = self.one("auth_accounts", account_id)
+        if method_id is not None:
+            result = self.account_action(account_id, start, method_id)
+            return dict(result, login=result["status"], login_pending=result["status"] == "logging_in")
         info = self.s.workbench.login(account["runner"], start=start, check_cli=check, account_id=account_id)
         if info is not None:
             return info
@@ -1140,6 +1177,7 @@ class Sources:
                         catalog = self.agent_catalog(agent["id"])
                         groups.append(dict(client_id=agent["id"], client_name=catalog["client_name"], agent_id=agent["id"],
                                            account_ids=[], login_status=catalog["login_status"], login_url=catalog.get("login_url"),
+                                           **self.s.workbench.login_sessions.fields(("agent", agent["id"])),
                                            catalog_stale=catalog.get("catalog_stale", False),
                                            source=catalog["source"], provider_id=catalog.get("provider_id"),
                                            can_refresh_models=bool(catalog.get("can_refresh_models"))))
@@ -1174,7 +1212,8 @@ class Sources:
                     self.ensure_account_agents()
                     return 201, self.one("auth_accounts", aid)
             case "POST", ["accounts", aid, ("login" | "check") as op]:
-                return 200, self.account_action(aid, op == "login")
+                fields(data, ("method_id",) if op == "login" else ())
+                return 200, self.account_action(aid, op == "login", data.get("method_id"))
             case "GET", ["accounts", aid, "quota"]:
                 with s.condition:
                     account = self.one("auth_accounts", aid)

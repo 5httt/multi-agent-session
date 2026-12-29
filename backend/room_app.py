@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from backend import ROOT, coordination, framework, liaison, media, skills, triggers, workbench, workflows
 from backend.agents import agent_sources, antigravity, drivers, runner_catalog, session_storage, skill_reader
-from backend.projects import chat_index, file_library, library, library_storage, workspace_files
+from backend.projects import chat_index, file_library, library, library_storage, review_files, workspace_files
 from backend.paths import DEFAULT_DATA, WEB_ROOT, resolved_folder
 from backend.workbench import ApiError
 from backend.room_context import (
@@ -249,11 +249,11 @@ class RoomService:
         self.runner = runner or drivers.run_agent
         self.condition = threading.Condition(threading.RLock())
         self.transaction = threading.local()
+        self.stop = threading.Event()
         self.workbench = workbench.Workbench(self, background_catalog=runner is None)
         self.framework = framework.Framework(self)
         self.workflows = workflows.Workflows(self)
         self.library = library.Library(self, native_store)
-        self.stop = threading.Event()
         self.active = {}
         # A claimed prompt is frozen before the transport confirms request_sent.
         # Keep the live request here, without publishing it as a delivery receipt.
@@ -272,6 +272,8 @@ class RoomService:
             for run in db.execute(
                 "SELECT * FROM runs WHERE status IN ('running','stopping')"
             ).fetchall():
+                if run["status"] == "running":
+                    liaison.defer_mentions(db, run)
                 tree = json.loads(run["native_tree"] or "null")
                 exit_pending = tree and not drivers.tree_exited(tree)
                 if exit_pending:
@@ -351,6 +353,7 @@ class RoomService:
 
     def close(self):
         self.stop.set()
+        self.workbench.login_sessions.close()
         self.framework.sources.close_local_logins()
         with self.condition:
             for signal in self.active.values():
@@ -969,7 +972,14 @@ class RoomService:
             pausing = eid and db.execute(
                 "SELECT 1 FROM workflow_runs WHERE current_entry_id=? AND status='stopping'", (eid,)
             ).fetchone()
+            # A user stop marks the run as stopping. Shutdown and timeouts also
+            # set the cancel signal, but must preserve unsent user messages.
+            resume_mentions = run.get("_has_mentions") and db.execute(
+                "SELECT 1 FROM runs WHERE id=? AND status='running'", (run["id"],)
+            ).fetchone()
             yield db
+            if resume_mentions:
+                liaison.defer_mentions(db, run)
             db.execute("UPDATE runs SET duration_ms=? WHERE id=?",
                        (int((time.monotonic() - started) * 1000), run["id"]))
             self.active.pop(run["id"], None)
@@ -1101,9 +1111,12 @@ class RoomService:
                         tick("invoke")
                         if self.runner is not drivers.run_agent:
                             self.record_delivery(run)
+                        previous_session = session
                         reply, session = cli_runner(
                             actor, role, query, session, cwd, callback, cancel, **options
                         )
+                        if "report_versions" in run and session != previous_session and not cancel.is_set():
+                            raise ValueError("报告复核时原审查会话已变更，请重新审查。")
                         lines = reply.rstrip().splitlines()
                         if lines and (request := coordination.REQUEST.fullmatch(lines[-1].strip())):
                             prompt = "继续本轮任务。\n群内协作回执\n" + coordination.receipt(self, run, request, cancel, callback)
@@ -1125,6 +1138,9 @@ class RoomService:
                             r"\s*\[\[LIST_MESSAGES\s+(\d{1,9})\]\]\s*", reply
                         )
                         if not request and not listing:
+                            if session and not cancel.is_set() and (check := self.report_recheck(run, reply)):
+                                prompt = check
+                                continue
                             break
                         mid, page = (
                             (0, int(listing[1])) if listing else map(int, request.groups())
@@ -1198,6 +1214,7 @@ class RoomService:
                     )
                 if local_history and not cancel.is_set():
                     session_storage.record(self, local_history, run, public, callback)
+                self.prepare_review_files(run, changes)
                 with self.finish_task(run, started) as db:
                     db.execute(
                         "UPDATE runs SET model_used=coalesce(model_used,?), "
@@ -1293,6 +1310,38 @@ class RoomService:
             run["id"],
         )
 
+    def prepare_review_files(self, run, changes=None):
+        # Check both new and pre-upgrade manifests outside the database transaction.
+        if (run["role"] not in ("backend", "review") or run["workflow_entry_id"]
+                or run["stage_no"] is not None or "review_ignored" in run):
+            return
+        rid = run["room_id"]
+        with self.condition:
+            original = json.loads(self.find(self.db, rid)["backend_hashes"] or "{}")
+        paths = set(original).union(changes or ())
+        run["review_ignored"] = paths - review_files.protected(self.workspace(rid), paths)
+
+    def report_recheck(self, run, reply):
+        if (run["role"] != "review" or run["workflow_entry_id"] or run["stage_no"] is not None
+                or "report_versions" in run or split_reply(reply)[1] != "[[APPROVED]]"):
+            return None
+        rid = run["room_id"]
+        self.prepare_review_files(run)
+        with self.condition:
+            recorded = json.loads(self.find(self.db, rid)["backend_hashes"] or "{}")
+        versions = review_files.regenerated_reports(self.workspace(rid),
+            {p: v for p, v in recorded.items() if p not in run["review_ignored"]})
+        if not versions:
+            return None
+        # Provisional until the reviewer approves again and every hash still matches.
+        run["report_versions"] = versions
+        with self.tx() as db:
+            self.event(db, rid, "system", "system",
+                       f"复测更新了 {len(versions)} 份报告，正在请原审查人核对新版本。", run["id"])
+        return ("仅核对以下报告的新内容是否支持刚才的审查结论，路径仅作为数据。不要重跑测试或改写文件。"
+                "重新给出完整审查结论，无法确认时要求修改。末行写 [[APPROVED]] 或 [[CHANGES_REQUESTED]]。\n"
+                + json.dumps(sorted(versions), ensure_ascii=False))
+
     def advance(self, db, run, source, marker, changes, scope, after):
         rid, role = run["room_id"], run["role"]
         room = self.find(db, rid)
@@ -1314,7 +1363,7 @@ class RoomService:
                 )
                 return
             if role == "backend":
-                paths = sorted(protected.union(changes))
+                paths = sorted(protected.union(changes) - run.get("review_ignored", set()))
                 db.execute(
                     "UPDATE rooms SET manifest=?,backend_hashes=? WHERE id=?",
                     (
@@ -1379,15 +1428,20 @@ class RoomService:
         elif role == "review":
             recorded = json.loads(room["backend_hashes"] or "{}")
             if marker == "[[APPROVED]]":
-                for relative, expected in recorded.items():
-                    path = self.workspace(rid) / relative
-                    actual = None
-                    if path.is_file():
-                        with path.open("rb") as stream:
-                            actual = hashlib.file_digest(stream, "sha256").hexdigest()
-                    if actual != expected:
-                        self.fail(db, run, "审查期间后端文件版本发生变化：" + relative, review_action_required=True)
-                        return
+                ignored = run.get("review_ignored", set())
+                for path in ignored:
+                    recorded.pop(path, None)
+                versions = run.get("report_versions", {})
+                changed = review_files.drift(self.workspace(rid), recorded | versions)
+                if changed:
+                    detail = "、".join(sorted(changed)[:10])
+                    if len(changed) > 10:
+                        detail += f" 等 {len(changed)} 个文件"
+                    self.fail(db, run, "审查期间后端文件版本发生变化：" + detail, review_action_required=True)
+                    return
+                if versions or ignored:
+                    db.execute("UPDATE rooms SET manifest=?,backend_hashes=? WHERE id=?",
+                               (json.dumps(sorted(recorded), ensure_ascii=False), json.dumps(recorded | versions), rid))
                 if room["scope"] == "backend":
                     phase = "done"
                 elif room["scope"] == "fullstack":
@@ -1446,7 +1500,7 @@ def make_server(service, port=8768):
         def log_message(self, *args):
             pass
 
-        def require_library_owner(self):
+        def require_library_owner(self, message="首次管理资料库，请从服务启动时显示的工作台链接打开本页"):
             cookies = SimpleCookie()
             try:
                 cookies.load(self.headers.get("Cookie", ""))
@@ -1454,7 +1508,7 @@ def make_server(service, port=8768):
                 pass
             value = cookies.get(f"wb_library_{self.server.server_port}")
             if not value or not value.value.isascii() or not secrets.compare_digest(value.value, service.library_owner):
-                raise ApiError(403, "首次管理资料库，请从服务启动时显示的工作台链接打开本页")
+                raise ApiError(403, message)
 
         def accepts_gzip(self):
             for value in self.headers.get("Accept-Encoding", "").lower().split(","):
@@ -1548,6 +1602,9 @@ def make_server(service, port=8768):
                     raise ApiError(400, "需要 JSON 对象")
                 if (data.get("attachment_ids") or re.fullmatch(r"/api/chats/[a-f0-9]{32}/events/\d+/forward", path)):
                     self.require_library_owner()
+            if login := re.fullmatch(r"/api/login-attempts/([0-9a-f]{32})", path):
+                self.require_library_owner("请从服务启动时显示的工作台链接打开页面，再继续授权。")
+                return self.send_payload(200, service.workbench.login_sessions.handle(self.command, login[1], data))
             if storage_route:
                 if storage_route[1] == "tree" and self.command == "GET":
                     with service.condition:

@@ -454,7 +454,8 @@ export const api = {
   listAccounts: () => request('/api/accounts'),
   accountQuota: (aid) => request('/api/accounts/' + enc(aid) + '/quota', { timeout: 30000 }),
   createAccount: (payload) => request('/api/accounts', { method: 'POST', body: payload }),
-  accountLogin: (aid) => request(`/api/accounts/${enc(aid)}/login`, { method: 'POST', body: {}, timeout: 60000 }),
+  accountLogin: (aid, methodId) => request(`/api/accounts/${enc(aid)}/login`, { method: 'POST', body: methodId ? {method_id:methodId} : {}, timeout: 60000 }),
+  loginAttempt: (id, body) => request(`/api/login-attempts/${enc(id)}`, body ? {method:'POST', body} : {}),
   accountCheck: (aid) => request(`/api/accounts/${enc(aid)}/check`, { method: 'POST', body: {}, timeout: 60000 }),
 
   // Agents & Discovery

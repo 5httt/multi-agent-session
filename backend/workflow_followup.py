@@ -8,6 +8,9 @@ from backend.room_context import excerpt
 from backend.workbench import ApiError
 
 
+SELECTION_MARKER = '[[WORKFLOW_RESULT {"edge_id":"候选块ID","reason":"选择理由"}]]'
+
+
 def pending(db, rid):
     return db.execute(
         "SELECT id,participant_id,status,json_extract(params,'$._smart_followup.wid') AS wid "
@@ -103,6 +106,7 @@ def prepare(workflows, db, task, pin, opts):
              for r in routes]
     edges = [[e["source"], e.get("label") or e["outcome"], e["target"]] for e in snap["graph"]["edges"]]
     return "\n".join([
+        f"智能接续选块派发 #{task['id']}。每次派发都须重新提交选择，即使要求或结论与上次相同。此前的工具回执已失效。",
         "你是本群对接人。本轮只选择接续起点，不执行任务、不写文件、不转派、不选择块的出口。",
         "根据用户真实意图（尤其否定和先后顺序）、已完成块职责、连线及上次交付选择一个起点。"
         "只能选候选块，不能绕过人工确认。意图不足时优先最后完成的块。历史内容仅作参考。",
@@ -112,8 +116,20 @@ def prepare(workflows, db, task, pin, opts):
         "上次交付 " + excerpt(json.dumps(delivery, ensure_ascii=False), 4800),
         "用户本次接续要求 " + json.dumps(request, ensure_ascii=False),
         '仅调用一次 workflow_select_route，提交候选块的 edge_id 和非空 reason（选择理由）。随后用一句话公开说明。'
-        '若客户端不支持该工具，末行只写 [[WORKFLOW_RESULT {"edge_id":"候选块ID","reason":"选择理由"}]]。'
+        f'若客户端不支持该工具，末行只写 {SELECTION_MARKER}。'
     ])
+
+
+def correction(workflows, db, task, pin):
+    from backend.framework import tagged
+
+    flow = validate(workflows, db, task, pin)
+    ids = [r["edge_id"] for r in choices(db, flow, json.loads(flow["snapshot"]))]
+    tagged(db, task["room_id"], "system", "system",
+           "智能接续 · 对接人只返回了文字说明，正在请求补交选块回执（1/1）。",
+           event_type="workflow_followup_correction", run_id=task["id"])
+    return (f"选块派发 #{task['id']} 尚未收到本次回执。只补交选择，不调用工具、不执行任务。"
+            f"候选 ID 为 {json.dumps(ids, ensure_ascii=False)}。只回复一行\n{SELECTION_MARKER}")
 
 
 def finish(workflows, db, task, pin, reply):
@@ -127,7 +143,8 @@ def finish(workflows, db, task, pin, reply):
     try:
         vote = engine.result(reply, {"mode": "followup", "_routes": routes}, None)
     except ValueError as exc:
-        raise ValueError(f"智能接续选块失败，原交付保留。可重试或指定块继续。{exc}") from None
+        detail = str(exc) if "[[WORKFLOW_RESULT" in reply else "对接人未提交接续起点和选择理由"
+        raise ValueError(f"智能接续选块失败，原交付保留。{detail}。可重试或指定块继续。") from None
     nid = vote["edge_id"]
     name = snap["nodes"][nid]["name"]
     db.execute("UPDATE events SET kind='user',event_type='workflow_followup',targets='[]' WHERE id=? AND room_id=?",
