@@ -2,7 +2,7 @@
 
 **让不同的 AI 助手在同一个项目群里讨论方案、并行工作、交叉审查。** 在本机浏览器里接入 Codex、Antigravity、Claude Code 等客户端，用画布安排分工，决定每一步由谁执行、谁来复核、何时需要你确认。
 
-[下载启动](#下载启动) · [界面与功能](#界面与功能) · [18 套工作流](GUIDE.md#预制工作流) · [使用指南](GUIDE.md) · [MIT 许可](LICENSE)
+[下载启动](#下载启动) · [更新与回滚](#更新与回滚) · [界面与功能](#界面与功能) · [18 套工作流](GUIDE.md#预制工作流) · [使用指南](GUIDE.md) · [MIT 许可](LICENSE)
 
 ![工作流画布，可拖入步骤并连接讨论、实现、审查、返修和人工确认等路线](assets/workflow-editor.png)
 
@@ -35,7 +35,7 @@
 
 **Windows x64** 可直接[下载最新版（含 Python）](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-Windows-x64.zip)，完整解压后双击 `workbench.cmd`。[版本说明和校验文件](https://github.com/5httt/multi-agent-session/releases/latest)
 
-**Windows、Linux、macOS 共用同一份源码。** [下载源码 ZIP](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip) 并解压，或在终端克隆项目。
+**Windows、Linux、macOS 共用同一份源码。** [下载源码 ZIP](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-source.zip) 并解压，或在终端克隆项目。
 
 ```sh
 git clone https://github.com/5httt/multi-agent-session.git
@@ -49,6 +49,20 @@ cd multi-agent-session
 
 首次运行优先使用本机 Python 3.12+，缺少时自动下载并校验。浏览器会打开[本机工作台](http://127.0.0.1:8768/)。保留终端，按 `Ctrl+C` 停止。使用 WSL 时在同一个 Linux 发行版里安装和配置 Agent。[启动与检测说明](GUIDE.md#下载启动)
 
+### 更新与回滚
+
+在 **模型与账号 → 下载与更新** 点 **检查工作台更新**。发现新版后，先看更新说明，再选 **备份并更新**。工作台会等待任务结束，备份当前存档，在原端口重启。也可以在这里关闭启动检查。断网不影响启动。
+
+| 在原目录执行 | 作用 |
+| --- | --- |
+| `./workbench update --check` | 查看本机版本和 GitHub 最新正式版 |
+| `./workbench update` | 停止服务后，备份并安装新版 |
+| `./workbench rollback` | 停止服务后，切回上一次备份的程序，保留当前存档 |
+
+Windows PowerShell 将 `./workbench` 换成 `.\workbench.cmd`。使用自选存档时，更新和回滚都加上原来的 `--data` 路径。
+
+**已经下载过 v0.2.3？** 这次沿用原版本号。旧副本如果没有 `VERSION` 文件，请先按[首次接入更新](GUIDE.md#首次接入更新)手动升级一次。以后可以直接在工作台里更新。
+
 ### 接入成员并启动工作流
 
 1. 在左下角「模型与账号」里扫描本机客户端，或进入「下载与更新」选择客户端并检查版本。
@@ -58,6 +72,6 @@ cd multi-agent-session
 ### 客户端与本地数据
 
 - **接入方式**　工作台不附带 Agent 客户端、模型或账号。网页暂不支持直接导入模型 API。已有服务地址和密钥时，先在支持该服务的客户端里配置。模型调用可能产生费用，插话、文件和终端能力以所选客户端为准。
-- **存档与更新**　群聊和运行记录默认在 `.room-data/`，项目内的原生会话位于 `.agent/sessions/`。分享代码时请排除这些目录。更新前关闭工作台并备份存档，源码版可用 `git pull --ff-only` 更新。
+- **存档与更新**　群聊和运行记录默认在 `.room-data/`，项目内的原生会话位于 `.agent/sessions/`。分享代码时请排除这些目录。新版本的自动备份放在 `.workbench-updates/`，也请勿分享。[备份范围与恢复方法](GUIDE.md#工作台更新与回滚)
 
 [客户端安装与配置](GUIDE.md#环境依赖与下载) · [搭建工作流](GUIDE.md#工作流画布) · [接入与权限](GUIDE.md#接入与权限) · [备份与恢复](GUIDE.md#本地存档) · [常见问题](GUIDE.md#常见问题) · [开发与验证](GUIDE.md#验证)

@@ -459,6 +459,9 @@ export const api = {
   accountCheck: (aid) => request(`/api/accounts/${enc(aid)}/check`, { method: 'POST', body: {}, timeout: 60000 }),
 
   // Agents & Discovery
+  workbenchVersion: () => request('/api/workbench-update', { timeout: 4000 }),
+  checkWorkbench: () => request('/api/workbench-update/check', { method: 'POST', body: {} }),
+  updateWorkbench: version => request('/api/workbench-update/apply', { method: 'POST', body: { version }, timeout: 300000 }),
   listClientReleases: () => request('/api/client-releases'),
   checkClientReleases: (ids) => request('/api/client-releases/check', { method: 'POST', body: { ids }, timeout: 60000 }),
   listAgents: () => request('/api/agents'),

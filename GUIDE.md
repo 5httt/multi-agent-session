@@ -1,6 +1,6 @@
 # Agent Workbench 使用指南
 
-[返回首页](README.md) · [下载启动](#下载启动) · [预制工作流](#预制工作流) · [客户端安装](#环境依赖与下载) · [权限](#接入与权限) · [常见问题](#常见问题) · [本地存档](#本地存档) · [验证](#验证)
+[返回首页](README.md) · [下载启动](#下载启动) · [工作台更新与回滚](#工作台更新与回滚) · [预制工作流](#预制工作流) · [客户端安装](#环境依赖与下载) · [权限](#接入与权限) · [常见问题](#常见问题) · [本地存档](#本地存档) · [验证](#验证)
 
 ## 下载启动
 
@@ -11,7 +11,7 @@
 
 ### 下载 ZIP
 
-[下载当前代码](https://github.com/5httt/multi-agent-session/archive/refs/heads/main.zip)，完整解压到可写目录。进入 `multi-agent-session-main`，Windows 双击 `workbench.cmd`，Linux 和 macOS 在终端运行 `sh workbench`。Windows x64 也可[下载内含 Python 的最新版](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-Windows-x64.zip)。[查看版本说明和校验文件](https://github.com/5httt/multi-agent-session/releases/latest)
+[下载正式版源码](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-source.zip)，完整解压到可写目录。进入 `Agent-Workbench`，Windows 双击 `workbench.cmd`，Linux 和 macOS 在终端运行 `sh workbench`。Windows x64 也可[下载内含 Python 的最新版](https://github.com/5httt/multi-agent-session/releases/latest/download/Agent-Workbench-Windows-x64.zip)。[查看版本说明和校验文件](https://github.com/5httt/multi-agent-session/releases/latest)
 
 ### 从 GitHub 克隆
 
@@ -31,7 +31,7 @@ cd multi-agent-session
 ./workbench
 ```
 
-- **下次启动**　进入同一目录，只需最后一行。更新前停止服务，在仓库内运行 `git pull --ff-only`，再重新启动。
+- **下次启动**　进入同一目录，只需最后一行。需要新版本时，按[更新与回滚](#工作台更新与回滚)操作。
 - **WSL**　在 Ubuntu 等发行版的终端内克隆、启动，并在同一环境里配置客户端。需要在 Windows 浏览器查看时，可运行 `./workbench --no-open`，再打开终端打印的完整链接。
 - **运行环境**　源码版可使用现有的 Python 3.12+。找不到合适版本时，启动器从 [Astral 的 Python 独立发行版](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215) 下载运行时，校验 SHA-256 后放入当前目录的 `.runtime/`，无需管理员权限。自动下载支持 Windows、macOS、Linux（glibc）的 x64 和 ARM64，需要 curl 和 tar，Linux 和 macOS 另需 sha256sum 或 shasum。保留原有 `python -X utf8 -B main.py --open` 入口。
 
@@ -49,6 +49,42 @@ cd multi-agent-session
 仓库不附带 Agent 客户端、模型或登录信息。使用在线模型可能产生费用。交给成员改代码前，先核对[文件和终端权限](#接入与权限)。
 
 输入区的「公约」和工作流启动弹窗里的「编码公约」都可以查看或编辑项目根目录的 `AGENTS.md`。只有点「保存到项目」或「保存公约」后才会更新现有文件。没有正文且只有工作台生成的标题，或文件不存在时，代码实现会采用[默认编码公约](docx/AGENTS.md)。点击「使用默认公约」可先修改再保存。已有公约优先，明确保存空文件可停用默认公约。工作台不会为此自动创建提交或推送。
+
+## 工作台更新与回滚
+
+### 首次接入更新
+
+v0.2.3 补发了更新功能，版本号保持不变。打开包含 `main.py` 的原安装目录，看到 `VERSION` 和 `updater.py` 就可以直接使用下面的更新入口。
+
+旧副本需要先停服。等任务结束，保存编辑内容，在终端按 `Ctrl+C`。把完整的 [存档目录](#本地存档)、外部项目和资料库备份到安装目录之外。选用与安装方式对应的步骤。
+
+- **Git 克隆版**　在原仓库用 `git status --short` 检查本地修改。工作区干净时运行 `git pull --ff-only origin main`，再从原目录启动。已有旧标签的仓库可以用 `git rev-parse HEAD` 核对实际提交。
+- **ZIP 或 Windows 便携版**　从[正式发布页](https://github.com/5httt/multi-agent-session/releases/latest)下载新版。将它解压到空目录，先别启动。把包内与 `main.py` 同级的程序文件和子目录合并到原目录，保留原目录本身以及 `.room-data/`、`.git/` 和自选的项目文件。**不要用已经启动过的另一份工作台的存档覆盖原存档。** 如果改过程序源码，先单独保存差异。
+- **新窗口里项目为空**　检查启动位置和 `--data`。在新目录运行会打开另一份存档。停服后回到原目录，或显式指定旧存档的绝对路径。
+
+### 从网页更新
+
+打开 **模型与账号 → 下载与更新**。最上方显示工作台版本，下面的列表仍然用于各家 Agent 客户端。默认在浏览器打开服务时向 GitHub 检查一次正式版，可关闭 **启动时检查更新**。联网失败时仍可使用工作台。点 **稍后提醒** 会关闭本次提示，**跳过此版本** 只影响自动提示，手动检查仍能安装。偏好保存在当前浏览器。
+
+点 **备份并更新** 前保存未提交的输入。若提示需要授权，请用启动终端中打印的完整链接进入。等待期间可以取消，前往群里处理排队、运行中或等待答复的任务。下载校验通过后保持终端开启，更新完成会在原端口重启并刷新页面。浏览器等待超时时先看终端日志，避免重复启动。
+
+### 从终端更新
+
+仅检查版本时可以保持服务运行。安装或回滚前请先停服，在原目录运行对应命令，再用原命令启动。
+
+| 功能 | Linux、macOS、WSL | Windows PowerShell |
+| --- | --- | --- |
+| 检查版本 | `./workbench update --check` | `.\workbench.cmd update --check` |
+| 安装正式版 | `./workbench update` | `.\workbench.cmd update` |
+| 切回上一版程序 | `./workbench rollback` | `.\workbench.cmd rollback` |
+
+有自选存档时始终传入同一路径，例如 `./workbench update --data "../workbench-data"`。自动更新沿用现有 Python 环境。Git 版只在干净的 `main` 分支上快进到正式发布标签，分支有分歧会停止。ZIP 版校验发布附件的 SHA-256 和程序文件清单。发现本地修改、同名文件冲突或包不完整时会停止。应用会保留已有的 Python 运行时和清单以外的个人文件。
+
+### 备份与故障恢复
+
+每次切换程序前，工作台把当前存档复制到安装目录下的 `.workbench-updates/backup-日期-时间-编号/data/`。ZIP 版另存原程序，Git 版记录原提交。这里可能有账号配置和私密聊天，请勿上传。请保留最近一次备份和 `last.json`。外部项目、链接指向的文件和自选资料库仍需另行备份。
+
+更新会在存档副本上检查数据库和本地 HTTP 服务。替换或试启动失败时自动恢复原程序。手动执行 `rollback` 前也会备份当前存档，保留升级后产生的内容。旧程序无法读取当前数据时会停止回滚。断电或手动中断后，先保留现场，核对备份中的 `restore.json`。确实需要恢复旧数据时，停服并另存当前目录，将备份中的整个 `data/` 还原到原存档路径。还原旧数据后，之后的消息只在另存的副本里。
 
 ## 先商量，再交给全群
 
@@ -581,9 +617,12 @@ python3 -X utf8 -B -m tests.verify_room
 
 </details>
 
-## Windows x64 离线发布（维护者）
+## 正式版打包（维护者）
 
-在有 Git 和 Python 的仓库根目录运行 `python -X utf8 -B -m tests.package_windows`。脚本从当前提交打包，核对文件清单和启动器指定的 Python 校验值，在 `dist/` 生成 ZIP 和对应的 `.sha256` 文件。首次构建需要下载运行时。未提交的改动不会进入发布包。
+1. 修改根目录 `VERSION`，例如 `0.2.4`。暂存本次发布的程序、测试和文档，确认没有存档、凭据或本地依赖。
+2. 运行 `python -X utf8 -B -m tests.package_windows --manifest`，从 Git 暂存区刷新清单。暂存 `UPDATE_FILES.json` 并一起提交。变更发布文件后需要重新生成。
+3. 运行 `python -X utf8 -B -m tests.package_windows`，从当前提交生成源码包和 Windows x64 便携包，输出到 `dist/`。首次打包会下载并校验 Python。只制作源码包可加 `--source-only`。
+4. 安装 Playwright 和 Chromium 后，运行 `python -X utf8 -B -m tests.verify_update`，用临时工作台模拟网页升级、重启和回滚。为提交创建与 `VERSION` 对应的正式版标签，把两个 ZIP 和各自的 `.sha256` 附到同一 Release。更新器从 GitHub 发布接口读取附件校验值。
 
 ## 许可证
 

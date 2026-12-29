@@ -4,6 +4,10 @@
 
 原生 Codex 和 Claude Code 的 Fast 由 [native_modes.py](backend/agents/native_modes.py) 按项目和群席位合并。Codex 先查询当前模型能力再传单轮服务档位，Claude Code 合并进本次进程设置。借用客户端的 API 连接不继承该选项。验证见 [协议测试](tests/test_driver_events.py) 和 [权限面板测试](tests/test_native_approval_ui.cjs)。
 
+## 工作台自更新
+
+[版本查询和网页交接](backend/self_update.py)只访问固定仓库的正式发布页。[更新器](updater.py)负责 Git 快进、ZIP 清单校验、存档备份、试启动和回滚。[网页入口](web/js/self_update.js)与第三方客户端版本检查分开。保留原端口、存档路径和用户文件。试启动只能使用副本、系统分配的端口，禁用任务派发及外部资料库清理。回归见 [更新测试](tests/test_self_update.py)、[浏览器联调](tests/verify_update.py)。提交发布文件前按[打包步骤](GUIDE.md#正式版打包维护者)刷新清单。
+
 ## 从一条消息到一次执行
 
 1. HTTP 服务将用户发言写入群聊时间线。全群新任务由 [workflows.py](backend/workflows.py) 的 `start_revision` 判断是否采用本群保存的画布。未设计画布的群由 [room_app.py](backend/room_app.py) 和 [framework.py](backend/framework.py) 按基础配置调度。

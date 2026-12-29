@@ -88,3 +88,6 @@ pytest-of-*/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# 工作台本机升级、回滚副本
+/.workbench-updates/

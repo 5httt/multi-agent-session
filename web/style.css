@@ -6122,3 +6122,23 @@ body > svg.activity-trail { position: fixed; z-index: 25; }
 [data-project-seat] { min-width: 0; overflow-wrap: anywhere; }
 [data-project-seat] .link-btn { flex-shrink: 0; }
 [data-project-seat] .kv-val { white-space: normal; }
+
+/* Workbench updates are separate from third-party client downloads. */
+.wb-update { margin-bottom: 22px; gap: 8px; font-size: 13px; }
+.wb-update-row, .wb-update-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.wb-update-row strong, .wb-update-actions [data-skip] { margin-right: auto; }
+.wb-update-row label, .wb-update [role=status], .wb-update-dialog p { color: var(--text-secondary); font-size: 12px; }
+.wb-update-row label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.wb-update-dialog {
+  width: min(490px, calc(100vw - 32px)); padding: 24px; margin: auto; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow-lg);
+}
+.wb-update-dialog::backdrop { background: var(--scrim); }
+.wb-update-label { color: var(--gemini); font-weight: 600; font-size: 12px; }
+.wb-update-dialog h2 { font-size: 18px; margin: 6px 0 16px; }
+.wb-update-notes {
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 35vh;
+  background: var(--surface-subtle); padding: 14px; border-radius: 10px; font-size: 13px; line-height: 1.65;
+}
+.wb-update-dialog p { line-height: 1.6; margin: 14px 0 20px; }
+.wb-update-dialog [hidden] { display: none; }

@@ -1,3 +1,4 @@
+import { mountWorkbenchUpdate } from './self_update.js';
 import { api } from './api.js';
 import { escapeHtml as esc } from './markdown.js';
 import { actorBadgeHtml, copyText } from './state.js';
@@ -59,7 +60,9 @@ function releaseRow(item, selected, opened, busy) {
 // A tab visit owns its requests. Re-entering creates a fresh root, so a response
 // from a previous visit cannot replace the new content.
 export function mountClientDownloads(body, scan) {
-  body.innerHTML = '<section class="hub-wrap releases"></section>';
+  body.innerHTML = '<section class="hub-wrap wb-update"></section><section class="hub-wrap releases"></section>';
+  const updates = body.querySelector('.wb-update');
+  if (updates?.classList) void mountWorkbenchUpdate(updates);
   const root = body.querySelector('.releases');
   let clients = [], revision = 0, error = '', loading = false;
   const busy = new Set(), selected = new Set(), opened = new Set();

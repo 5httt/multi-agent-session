@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from backend import ROOT, coordination, framework, liaison, media, skills, triggers, workbench, workflows
+from backend import ROOT, coordination, framework, liaison, media, self_update, skills, triggers, workbench, workflows
 from backend.agents import agent_sources, antigravity, drivers, runner_catalog, session_storage, skill_reader
 from backend.projects import chat_index, file_library, library, library_storage, review_files, workspace_files
 from backend.paths import DEFAULT_DATA, WEB_ROOT, resolved_folder
@@ -108,7 +108,8 @@ def gemini_access_error(run):
 
 
 class RoomService:
-    def __init__(self, root, runner=None, *, native_store=None):
+    def __init__(self, root, runner=None, *, native_store=None, verify_only=False):
+        self.updating = False
         self.root = resolved_folder(root)
         self.download_key = os.urandom(32)
         self.download_port = None
@@ -236,7 +237,7 @@ class RoomService:
             workbench.migrate(self.db, self.root)
             framework.migrate(self.db)
             workflows.migrate(self.db)
-            self.library_owner = file_library.migrate(self.db, self.root)
+            self.library_owner = file_library.migrate(self.db, self.root, collect=not verify_only)
             self.db.execute("DROP VIEW IF EXISTS node_runs")
             self.db.execute(
                 "CREATE VIEW node_runs AS SELECT id,room_id AS group_chat_id,"
@@ -246,6 +247,8 @@ class RoomService:
                 f"process_ms,first_output_ms,visible_ms,clock_error_ms,workflow_entry_id,{WORKFLOW_NODE_NAME} FROM runs"
             )
         triggers.install(self.db)
+        if verify_only:
+            return
         self.runner = runner or drivers.run_agent
         self.condition = threading.Condition(threading.RLock())
         self.transaction = threading.local()
@@ -804,7 +807,7 @@ class RoomService:
 
     def claim(self):
         with self.condition:
-            while not self.stop.is_set():
+            while not self.stop.is_set() and not self.updating:
                 exit_check_delay = self.refresh_process_exits()
                 run = self.db.execute(
                     "SELECT r.* FROM runs r JOIN rooms c ON c.id=r.room_id JOIN projects p ON p.id=c.project_id "
@@ -1482,8 +1485,10 @@ def instance_id(root):
     return hashlib.sha256(os.path.normcase(str(resolved_folder(root))).encode()).hexdigest()
 
 
-def make_server(service, port=8768):
+def make_server(service, port=8768, *, allow_updates=False):
+    updates = self_update.WebUpdate(service) if allow_updates else None
     setup_key = secrets.token_urlsafe(32)
+    boot = secrets.token_hex(12)
     instance = instance_id(service.root)
     web_types = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
                  ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml"}
@@ -1602,6 +1607,25 @@ def make_server(service, port=8768):
                     raise ApiError(400, "需要 JSON 对象")
                 if (data.get("attachment_ids") or re.fullmatch(r"/api/chats/[a-f0-9]{32}/events/\d+/forward", path)):
                     self.require_library_owner()
+            if path == "/api/workbench-update" and self.command == "GET":
+                return self.send_payload(200, {"version": self_update.version(), "enabled": bool(updates), "boot": boot,
+                                               "method": self_update.installation(ROOT)})
+            if path in ("/api/workbench-update/check", "/api/workbench-update/apply") and post:
+                if not updates:
+                    raise ApiError(409, "本次启动未启用工作台更新")
+                if path.endswith("/apply"):
+                    self.require_library_owner("请从终端启动工作台时显示的完整链接打开页面，再更新。")
+                    if not origin:
+                        raise ApiError(403, "仅允许本机工作台页面发起更新")
+                result = updates.request(path.rsplit("/", 1)[1], data)
+                result["boot"] = boot
+                if result["status"] == "restarting":
+                    try:
+                        self.send_payload(202, result)
+                    finally:
+                        self.server.shutdown()
+                    return
+                return self.send_payload(200, result)
             if login := re.fullmatch(r"/api/login-attempts/([0-9a-f]{32})", path):
                 self.require_library_owner("请从服务启动时显示的工作台链接打开页面，再继续授权。")
                 return self.send_payload(200, service.workbench.login_sessions.handle(self.command, login[1], data))
@@ -1777,6 +1801,12 @@ def make_server(service, port=8768):
                 heartbeat = time.monotonic() + 12
 
         def handle_api(self):
+            writing = updates and self.command != "GET"
+            if writing:
+                with service.condition:
+                    if service.updating:
+                        return self.send_payload(503, {"error": "工作台正在升级，请稍后重试"})
+                    updates.writers += 1
             try:
                 self.route()
             except ApiError as exc:
@@ -1790,6 +1820,10 @@ def make_server(service, port=8768):
 
                 traceback.print_exc()
                 self.send_payload(500, {"error": "服务异常，请检查服务日志"})
+            finally:
+                if writing:
+                    with service.condition:
+                        updates.writers -= 1
 
         do_GET = handle_api
         do_POST = handle_api
@@ -1798,6 +1832,7 @@ def make_server(service, port=8768):
         do_DELETE = handle_api
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.updates = updates
     service.download_port = server.server_port
     server.workbench_url = f"http://127.0.0.1:{server.server_port}/?library_setup={setup_key}"
     return server
@@ -1840,7 +1875,14 @@ def main():
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="存档目录，默认使用工作台根目录下的 .room-data")
     parser.add_argument("--open", action=argparse.BooleanOptionalAction, default=False,
                         help="在浏览器打开工作台，已启动时复用。短命令默认打开，--no-open 只启动服务")
+    parser.add_argument("action", nargs="?", choices=("update", "rollback"), help="升级工作台或回到上一版程序")
+    parser.add_argument("--check", action="store_true", help="配合 update 只检查正式版，不安装")
     args = parser.parse_args()
+    if args.action:
+        import updater
+        return updater.cli(args)
+    if args.check:
+        parser.error("--check 需要配合 update 使用")
     if args.open and args.port and open_existing(args.port, args.data):
         return
     if os.name == "posix":
@@ -1849,7 +1891,7 @@ def main():
         os.environ["PATH"] = search_path()
     service = RoomService(args.data)
     try:
-        server = make_server(service, args.port)
+        server = make_server(service, args.port, allow_updates=True)
         print(f"工作台 {server.workbench_url}", flush=True)
         try:
             if args.open:
@@ -1862,6 +1904,8 @@ def main():
             server.server_close()
     finally:
         service.close()
+    if server.updates.pending:
+        server.updates.restart(server.server_port)
 
 
 if __name__ == "__main__":

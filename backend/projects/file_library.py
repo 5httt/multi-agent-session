@@ -58,7 +58,7 @@ def write_chunks(db, fid, stream):
     return size, digest.hexdigest()
 
 
-def migrate(db, root):
+def migrate(db, root, *, collect=True):
     # Keep IDs, message visibility and historical delivery receipts when importing the disk-backed format.
     if not db.in_transaction:
         db.execute("BEGIN")
@@ -97,7 +97,8 @@ def migrate(db, root):
             db.execute("DELETE FROM attachment_chunks WHERE file_id=?", (row["id"],))
     db.execute("INSERT OR IGNORE INTO file_library_owner VALUES(1,lower(hex(randomblob(32))))")
     library_storage.configure(db, root)
-    library_storage.collect(db)
+    if collect:
+        library_storage.collect(db)
     return db.execute("SELECT token FROM file_library_owner WHERE id=1").fetchone()[0]
 
 

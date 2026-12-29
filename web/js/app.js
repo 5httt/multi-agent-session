@@ -1,5 +1,6 @@
 'use strict';
 
+import { checkWorkbenchOnStartup } from './self_update.js';
 import { api, openSseStream, uploadDraftFiles } from './api.js';
 import { activityEvent, clearMotion, initActivityMotion } from './activity_motion.js';
 import { bindRulesField, openRulesEditor, renderRulesButton, rulesField } from './project_rules.js';
@@ -4609,6 +4610,7 @@ async function reconnect() {
 }
 
 async function bootstrap() {
+  void checkWorkbenchOnStartup();
   syncThemeIcon();
   initActivityMotion();
   if (storage('workbench.sidebar-collapsed') === '1' && window.innerWidth > 840) {
